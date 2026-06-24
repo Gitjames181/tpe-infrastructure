@@ -31,20 +31,24 @@
   changed_when: "'Connected' in netbird_up.stdout or netbird_up.rc == 0"
   failed_when: false
 
+- name: Set VPN enrolled fact
+  set_fact:
+    netbird_enrolled: "{{ netbird_up.rc == 0 or 'already connected' in netbird_up.stderr | default('') }}"
+
 - name: Warn if VPN enrollment failed
   debug:
     msg: "NetBird enrollment failed — run 'netbird up' manually once setup key is available from the control panel."
-  when: netbird_up.rc != 0 and 'already connected' not in netbird_up.stderr | default('')
+  when: not netbird_enrolled
 
 - name: Wait for nb0 interface to be available
   wait_for:
     timeout: 30
   delegate_to: localhost
   become: false
-  when: netbird_up.rc == 0
+  when: netbird_enrolled
 
 - name: Verify VPN connection
   command: netbird status
   register: netbird_status
   changed_when: false
-  when: netbird_up.rc == 0
+  when: netbird_enrolled

@@ -77,6 +77,15 @@ After all playbooks complete, verify each service is healthy:
 - [ ] Switch `ansible_host` values in `inventory/hosts.yml` back to VPN IPs
 - [ ] Commit updated inventory to Git
 
+## SSH Lockdown Behaviour
+
+SSH access is controlled dynamically based on NetBird enrollment state:
+
+- **Before enrollment** — SSH is open on all interfaces (port 22 unrestricted). Safe during initial bootstrap when no VPN exists yet.
+- **After enrollment** — SSH is restricted to `172.20.0.0/16` (VPN only). Public SSH access is closed automatically.
+
+This means re-running the bootstrap playbook after NetBird enrolls will tighten the firewall without any manual steps. Until enrollment succeeds, re-runs remain accessible over the public IP.
+
 ## NetBird Enrollment
 
 NetBird is installed by bootstrap but enrollment is deferred — the management server (`netbird.tpe-px1.internal`) doesn't exist until after the full stack is deployed. Bootstrap will print a warning and continue if enrollment fails.
