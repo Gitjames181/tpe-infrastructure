@@ -50,7 +50,7 @@ ansible-playbook playbooks/tpe-dbx1.yml
 After all playbooks complete, verify each service is healthy:
 
 ### All Servers
-- [ ] NetBird VPN enrolled — `netbird status` shows `Connected`
+- [ ] NetBird VPN enrolled — `netbird status` shows `Connected` (see note below)
 - [ ] VPN IPs reachable — `ping 172.20.1.1`, `172.20.2.1`, `172.20.3.1`
 - [ ] UFW active — `ufw status` shows default deny with expected rules
 - [ ] Fail2ban running — `systemctl status fail2ban`
@@ -76,6 +76,23 @@ After all playbooks complete, verify each service is healthy:
 ### Final
 - [ ] Switch `ansible_host` values in `inventory/hosts.yml` back to VPN IPs
 - [ ] Commit updated inventory to Git
+
+## NetBird Enrollment
+
+NetBird is installed by bootstrap but enrollment is deferred — the management server (`netbird.tpe-px1.internal`) doesn't exist until after the full stack is deployed. Bootstrap will print a warning and continue if enrollment fails.
+
+Once the NetBird control panel is available and you have a setup key, either:
+
+**Option A — re-run the playbook** (updates vault and re-enrolls automatically):
+```bash
+sops ansible/vars/vault.yml  # set vault_netbird_setup_key
+ansible-playbook playbooks/bootstrap.yml
+```
+
+**Option B — enroll manually on each server:**
+```bash
+netbird up --management-url https://netbird.tpe-px1.internal:443 --setup-key <key> --hostname <hostname>
+```
 
 ## Key Principle
 
