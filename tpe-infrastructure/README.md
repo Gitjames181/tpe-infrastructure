@@ -45,6 +45,38 @@ ansible-playbook playbooks/tpe-dbx1.yml
 - `ansible/` — Host configuration (roles run on each server)
 - `stacks/control/` — Control Stack compose (managed by Komodo)
 
+## Post-Deployment Checklist
+
+After all playbooks complete, verify each service is healthy:
+
+### All Servers
+- [ ] NetBird VPN enrolled — `netbird status` shows `Connected`
+- [ ] VPN IPs reachable — `ping 172.20.1.1`, `172.20.2.1`, `172.20.3.1`
+- [ ] UFW active — `ufw status` shows default deny with expected rules
+- [ ] Fail2ban running — `systemctl status fail2ban`
+- [ ] CrowdSec running — `cscli metrics` returns data
+- [ ] Netdata accessible at `http://<vpn-ip>:19999`
+
+### tpe-px1 (Control Plane)
+- [ ] Komodo Core UI accessible at `http://172.20.1.1:9090`
+- [ ] Komodo MongoDB healthy — `docker ps` shows `komodo-mongo` running
+- [ ] Technitium DNS accessible at `http://172.20.1.1:5380`
+- [ ] DNS resolving — `dig @172.20.1.1 google.com` returns results
+
+### tpe-dbx1 (Database)
+- [ ] Postgres healthy — `docker exec postgres pg_isready`
+- [ ] pgBouncer healthy — `docker ps` shows `pgbouncer` running
+- [ ] Redis healthy — `docker exec redis redis-cli ping` returns `PONG`
+- [ ] WAL-G backup test — `docker exec postgres wal-g backup-list`
+
+### tpe-px1-rmt1 (Compute)
+- [ ] Komodo Periphery registered in Komodo UI
+- [ ] Netdata streaming — metrics from tpe-px1 and tpe-dbx1 visible in parent dashboard
+
+### Final
+- [ ] Switch `ansible_host` values in `inventory/hosts.yml` back to VPN IPs
+- [ ] Commit updated inventory to Git
+
 ## Key Principle
 
 Git is the source of truth. Ansible owns host config. Komodo owns stacks.
