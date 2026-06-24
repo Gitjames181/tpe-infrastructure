@@ -21,13 +21,6 @@
     update_cache: true
   when: not ansible_check_mode
 
-- name: Install SSH and Linux system collections
-  command: "{{ item }}"
-  loop:
-    - cscli collections install crowdsecurity/sshd
-    - cscli collections install crowdsecurity/linux
-  ignore_errors: true
-
 - name: Enable Prometheus metrics for Netdata
   shell: |
     python3 - <<'EOF'
@@ -47,6 +40,13 @@
     executable: /bin/bash
   notify: restart crowdsec
   when: not ansible_check_mode
+
+- name: Install SSH and Linux system collections
+  command: "{{ item }}"
+  loop:
+    - cscli collections install crowdsecurity/sshd
+    - cscli collections install crowdsecurity/linux
+  ignore_errors: true
 
 - name: Ensure CrowdSec is started and enabled
   systemd:
