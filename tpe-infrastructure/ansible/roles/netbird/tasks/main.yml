@@ -17,6 +17,7 @@
     name: netbird
     enabled: true
     state: started
+  when: not ansible_check_mode
 
 - name: Enroll server in TPE VPN overlay
   command: >

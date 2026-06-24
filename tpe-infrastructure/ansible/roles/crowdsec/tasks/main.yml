@@ -19,6 +19,7 @@
       - crowdsec-firewall-bouncer-iptables
     state: present
     update_cache: true
+  when: not ansible_check_mode
 
 - name: Install SSH and Linux system collections
   command: "{{ item }}"
@@ -38,15 +39,18 @@
         listen_addr: 127.0.0.1
         listen_port: 6060
   notify: restart crowdsec
+  when: not ansible_check_mode
 
 - name: Ensure CrowdSec is started and enabled
   systemd:
     name: crowdsec
     state: started
     enabled: true
+  when: not ansible_check_mode
 
 - name: Ensure firewall bouncer is started and enabled
   systemd:
     name: crowdsec-firewall-bouncer
     state: started
     enabled: true
+  when: not ansible_check_mode

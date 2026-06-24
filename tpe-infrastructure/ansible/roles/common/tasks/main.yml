@@ -13,12 +13,17 @@
   timezone:
     name: "{{ timezone }}"
 
-- name: Update apt cache and upgrade packages
+- name: Update apt cache
   apt:
     update_cache: true
+  changed_when: false
+  check_mode: false
+
+- name: Upgrade packages
+  apt:
     upgrade: dist
     autoremove: true
-    cache_valid_time: 3600
+  when: not ansible_check_mode
 
 - name: Install base packages
   apt:
@@ -26,13 +31,10 @@
       - curl
       - wget
       - git
-      - unzip
       - gnupg2
       - ca-certificates
       - lsb-release
       - htop
-      - iotop
-      - ncdu
       - jq
       - age
       - ufw
@@ -97,15 +99,15 @@
       file:
         path: /swapfile
         mode: '0600'
-      when: not swap_file.stat.exists
+      when: not swap_file.stat.exists and not ansible_check_mode
 
     - name: Format swap
       command: mkswap /swapfile
-      when: not swap_file.stat.exists
+      when: not swap_file.stat.exists and not ansible_check_mode
 
     - name: Enable swap
       command: swapon /swapfile
-      when: not swap_file.stat.exists
+      when: not swap_file.stat.exists and not ansible_check_mode
 
     - name: Persist swap in fstab
       lineinfile:

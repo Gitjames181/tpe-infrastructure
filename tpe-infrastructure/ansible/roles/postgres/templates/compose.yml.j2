@@ -19,6 +19,7 @@ services:
       - db
     ports:
       - "172.20.3.1:5432:5432"
+    env_file: .env
     environment:
       POSTGRES_USER: ${PG_SUPERUSER}
       POSTGRES_PASSWORD: ${PG_PASSWORD}
@@ -56,6 +57,7 @@ services:
       - db
     ports:
       - "172.20.3.1:6432:6432"
+    env_file: .env
     environment:
       POSTGRESQL_HOST: postgres
       POSTGRESQL_PORT: 5432

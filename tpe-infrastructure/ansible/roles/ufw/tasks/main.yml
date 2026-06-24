@@ -49,10 +49,6 @@
     src: "10.0.1.0/24"
     comment: "Hetzner internal network"
 
-- name: Apply server-role-specific rules
-  include_tasks: "roles/{{ server_role }}.yml"
-  when: server_role is defined
-
 - name: Enable UFW
   ufw:
     state: enabled

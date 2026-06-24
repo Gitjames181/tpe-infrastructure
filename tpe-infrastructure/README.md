@@ -9,22 +9,27 @@ Company No. 15624052 | Incorporated in England and Wales
 # 1. Generate age key (once only)
 age-keygen -o ~/.age/tpe.key
 
-# 2. Add public key to .sops.yaml, then fill vault
+# 2. Add public key to .sops.yaml, fill in vault secrets, then encrypt
 sops ansible/vars/vault.yml
 
-# 3. Provision servers on Hetzner
-cd terraform && terraform init && terraform apply
+# 3. Install required Ansible collections
+cd ansible && ansible-galaxy collection install -r requirements.yml
 
-# 4. Note public IPs, set in inventory, run bootstrap
-cd ansible && ansible-playbook playbooks/bootstrap.yml
+# 4. Provision servers on Hetzner
+cd ../terraform && terraform init && terraform apply
 
-# 5. Switch inventory to VPN IPs (172.20.x.1), configure each server
+# 5. Set public IPs from Terraform output in ansible/inventory/hosts.yml, run bootstrap
+cd ../ansible && ansible-playbook playbooks/bootstrap.yml
+
+# 6. Switch inventory ansible_host values to VPN IPs (172.20.x.1), configure each server
 ansible-playbook playbooks/tpe-px1.yml
 ansible-playbook playbooks/tpe-px1-rmt1.yml
 ansible-playbook playbooks/tpe-dbx1.yml
 
-# 6. Register Periphery in Komodo UI, deploy Control Stack via Komodo
+# 7. Register Periphery in Komodo UI, deploy Control Stack via Komodo
 ```
+
+> All playbooks must be run from the `ansible/` directory so that `ansible.cfg` is picked up correctly.
 
 ## Server Map
 

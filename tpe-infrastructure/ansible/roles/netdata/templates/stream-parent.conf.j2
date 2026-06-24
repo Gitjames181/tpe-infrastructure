@@ -1,0 +1,10 @@
+# Parent node streaming config — receives streams from child nodes
+[stream]
+    enabled = no
+
+[{{ vault_netdata_stream_key }}]
+    enabled = yes
+    allow from = 172.20.0.0/16
+    default history = 3600
+    default memory mode = ram
+    health enabled by default = auto

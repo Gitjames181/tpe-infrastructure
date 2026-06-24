@@ -29,6 +29,14 @@
   notify: restart netdata
   when: inventory_hostname != 'tpe-px1-rmt1'
 
+- name: Deploy stream.conf (parent node — tpe-px1-rmt1)
+  template:
+    src: stream-parent.conf.j2
+    dest: /etc/netdata/stream.conf
+    mode: '0640'
+  notify: restart netdata
+  when: inventory_hostname == 'tpe-px1-rmt1'
+
 - name: Deploy CrowdSec Prometheus collector
   copy:
     dest: /etc/netdata/go.d/prometheus.conf
@@ -44,3 +52,4 @@
     name: netdata
     state: started
     enabled: true
+  when: not ansible_check_mode
