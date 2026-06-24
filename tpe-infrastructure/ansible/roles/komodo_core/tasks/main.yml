@@ -1,0 +1,31 @@
+---
+# =============================================================================
+# ROLE: komodo_core
+# Deploys Komodo Core + MongoDB on tpe-px1.
+# Web UI accessible at komodo.tpe (172.20.1.1:9090) over VPN only.
+# MongoDB state is reconstructable from Git — not backed up separately.
+# =============================================================================
+
+- name: Create Komodo directory
+  file:
+    path: /opt/komodo
+    state: directory
+    mode: '0750'
+
+- name: Deploy Komodo Core compose file
+  template:
+    src: compose.yml.j2
+    dest: /opt/komodo/compose.yml
+    mode: '0640'
+
+- name: Deploy Komodo environment file
+  template:
+    src: .env.j2
+    dest: /opt/komodo/.env
+    mode: '0600'
+
+- name: Pull and start Komodo Core
+  community.docker.docker_compose_v2:
+    project_src: /opt/komodo
+    state: present
+    pull: always

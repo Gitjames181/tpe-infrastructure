@@ -1,0 +1,25 @@
+# Technitium DNS Server — tpe-px1
+# Admin UI: http://172.20.1.1:5380 (VPN only)
+# DNS port: 172.20.1.1:53
+
+volumes:
+  technitium_data:
+
+services:
+  technitium:
+    image: technitium/dns-server:latest
+    container_name: technitium-dns
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - technitium_data:/etc/dns
+    environment:
+      DNS_SERVER_DOMAIN: ns1.tpe
+      DNS_SERVER_ADMIN_PASSWORD: {{ vault_technitium_admin_password }}
+      DNS_SERVER_FORWARDERS: "1.1.1.1,8.8.8.8"
+      DNS_SERVER_LOG_USING_LOCAL_TIME: "true"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5380"]
+      interval: 30s
+      timeout: 10s
+      retries: 5

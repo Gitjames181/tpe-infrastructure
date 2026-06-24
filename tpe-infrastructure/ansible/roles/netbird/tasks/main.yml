@@ -1,0 +1,42 @@
+---
+# =============================================================================
+# ROLE: netbird
+# VPN overlay agent. Enrolls server into TPE 172.20.0.0/16 network.
+# Auto-reconnects via DERP relay on reboot or connection drop.
+# Set and forget — no manual intervention required after enrollment.
+# =============================================================================
+
+- name: Install NetBird
+  shell: |
+    curl -fsSL https://pkgs.netbird.io/install.sh | sh
+  args:
+    creates: /usr/bin/netbird
+
+- name: Ensure NetBird service is enabled
+  systemd:
+    name: netbird
+    enabled: true
+    state: started
+
+- name: Enroll server in TPE VPN overlay
+  command: >
+    netbird up
+    --management-url {{ netbird_management_url }}
+    --setup-key {{ vault_netbird_setup_key }}
+    --hostname {{ inventory_hostname }}
+  environment:
+    NB_INTERFACE_NAME: nb0
+  register: netbird_up
+  changed_when: "'Connected' in netbird_up.stdout or netbird_up.rc == 0"
+  failed_when: netbird_up.rc != 0 and 'already connected' not in netbird_up.stderr
+
+- name: Wait for nb0 interface to be available
+  wait_for:
+    timeout: 30
+  delegate_to: localhost
+  become: false
+
+- name: Verify VPN connection
+  command: netbird status
+  register: netbird_status
+  changed_when: false

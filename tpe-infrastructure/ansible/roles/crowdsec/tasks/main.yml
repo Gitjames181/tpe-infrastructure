@@ -1,0 +1,52 @@
+---
+# =============================================================================
+# ROLE: crowdsec
+# Community-powered IDS. Analyses logs, bans malicious IPs via UFW bouncer.
+# Exposes Prometheus metrics on localhost:6060 for Netdata integration.
+# Set and forget — community blocklist updates automatically.
+# =============================================================================
+
+- name: Add CrowdSec apt repository
+  shell: |
+    curl -s https://packagecloud.io/install/repositories/crowdsec/crowdsec/script.deb.sh | bash
+  args:
+    creates: /etc/apt/sources.list.d/crowdsec_crowdsec.list
+
+- name: Install CrowdSec and firewall bouncer
+  apt:
+    name:
+      - crowdsec
+      - crowdsec-firewall-bouncer-iptables
+    state: present
+    update_cache: true
+
+- name: Install SSH and Linux system collections
+  command: "{{ item }}"
+  loop:
+    - cscli collections install crowdsecurity/sshd
+    - cscli collections install crowdsecurity/linux
+  ignore_errors: true
+
+- name: Enable Prometheus metrics for Netdata
+  blockinfile:
+    path: /etc/crowdsec/config.yaml
+    marker: "# {mark} TPE PROMETHEUS"
+    block: |
+      prometheus:
+        enabled: true
+        level: full
+        listen_addr: 127.0.0.1
+        listen_port: 6060
+  notify: restart crowdsec
+
+- name: Ensure CrowdSec is started and enabled
+  systemd:
+    name: crowdsec
+    state: started
+    enabled: true
+
+- name: Ensure firewall bouncer is started and enabled
+  systemd:
+    name: crowdsec-firewall-bouncer
+    state: started
+    enabled: true

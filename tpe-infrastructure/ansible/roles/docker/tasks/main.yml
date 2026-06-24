@@ -1,0 +1,72 @@
+---
+# =============================================================================
+# ROLE: docker
+# Installs Docker Engine and Docker Compose v2.
+# Configured for production: log rotation, live restore, metrics endpoint.
+# Runs on all three servers.
+# =============================================================================
+
+- name: Remove old Docker packages if present
+  apt:
+    name:
+      - docker
+      - docker-engine
+      - docker.io
+      - containerd
+      - runc
+    state: absent
+  ignore_errors: true
+
+- name: Add Docker GPG key
+  shell: |
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | \
+    gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+  args:
+    creates: /usr/share/keyrings/docker-archive-keyring.gpg
+
+- name: Add Docker apt repository
+  shell: |
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] \
+    https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | \
+    tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+- name: Install Docker Engine
+  apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Deploy Docker daemon config
+  copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "50m",
+          "max-file": "5"
+        },
+        "live-restore": true,
+        "metrics-addr": "127.0.0.1:9323",
+        "experimental": true,
+        "default-ulimits": {
+          "nofile": {
+            "name": "nofile",
+            "hard": 64000,
+            "soft": 64000
+          }
+        }
+      }
+    mode: '0644'
+  notify: restart docker
+
+- name: Ensure Docker is started and enabled
+  systemd:
+    name: docker
+    state: started
+    enabled: true

@@ -1,0 +1,15 @@
+[global]
+    hostname = {{ inventory_hostname }}
+    history = 3600
+    update every = 1
+
+[web]
+    # Bind to VPN interface and localhost only — never public internet
+    bind to = {{ vpn_ip }}:19999 127.0.0.1:19999
+    allow connections from = localhost 172.20.0.0/16
+
+[plugins]
+    go.d = yes
+    apps = yes
+    proc = yes
+    diskspace = yes

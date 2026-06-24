@@ -1,0 +1,38 @@
+---
+# =============================================================================
+# ROLE: technitium_dns
+# Internal DNS server on tpe-px1. Serves .tpe zone over VPN.
+# All servers point resolv.conf to 172.20.1.1 for .tpe resolution.
+# External DNS forwarded upstream to 1.1.1.1 / 8.8.8.8.
+# =============================================================================
+
+- name: Create Technitium directory
+  file:
+    path: /opt/technitium
+    state: directory
+    mode: '0750'
+
+- name: Deploy Technitium compose file
+  template:
+    src: compose.yml.j2
+    dest: /opt/technitium/compose.yml
+    mode: '0640'
+
+- name: Start Technitium DNS
+  community.docker.docker_compose_v2:
+    project_src: /opt/technitium
+    state: present
+    pull: always
+
+- name: Configure all servers to use internal DNS
+  copy:
+    dest: /etc/resolv.conf
+    content: |
+      # TPE Internal DNS — Technitium on tpe-px1
+      nameserver 172.20.1.1
+      nameserver 1.1.1.1
+      nameserver 8.8.8.8
+      search tpe
+    mode: '0644'
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['tpe_all'] }}"

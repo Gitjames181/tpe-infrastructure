@@ -1,0 +1,58 @@
+---
+# =============================================================================
+# ROLE: ufw
+# Firewall rules — default deny, VPN-only service exposure.
+# Public interface: only NetBird UDP 51820 open.
+# All services accessible only via 172.20.0.0/16 VPN overlay.
+# =============================================================================
+
+- name: Reset UFW to clean state
+  ufw:
+    state: reset
+
+- name: Set default incoming policy to deny
+  ufw:
+    default: deny
+    direction: incoming
+
+- name: Set default outgoing policy to allow
+  ufw:
+    default: allow
+    direction: outgoing
+
+- name: Allow NetBird WireGuard (VPN formation — public interface)
+  ufw:
+    rule: allow
+    port: "51820"
+    proto: udp
+    comment: "NetBird WireGuard VPN"
+
+- name: Allow SSH from VPN subnet only
+  ufw:
+    rule: allow
+    src: "172.20.0.0/16"
+    port: "22"
+    proto: tcp
+    comment: "SSH — VPN only"
+
+- name: Allow Netdata from VPN subnet only
+  ufw:
+    rule: allow
+    src: "172.20.0.0/16"
+    port: "19999"
+    proto: tcp
+    comment: "Netdata — VPN only"
+
+- name: Allow internal Hetzner network
+  ufw:
+    rule: allow
+    src: "10.0.1.0/24"
+    comment: "Hetzner internal network"
+
+- name: Apply server-role-specific rules
+  include_tasks: "roles/{{ server_role }}.yml"
+  when: server_role is defined
+
+- name: Enable UFW
+  ufw:
+    state: enabled
