@@ -1,7 +1,7 @@
 # =============================================================================
 # TPE CONTROL STACK
-# Host: tpe-px1-rmt1 (172.20.2.1) — managed by Komodo Periphery
-# All services bind to VPN interface only (172.20.2.1)
+# Host: tpe-px1-rmt1 (100.64.2.1) — managed by Komodo Periphery
+# All services bind to VPN interface only (100.64.2.1)
 # Git is the source of truth — edit here, push, Komodo reconciles
 # =============================================================================
 
@@ -35,8 +35,8 @@ services:
     networks:
       - control
     ports:
-      - "172.20.2.1:9092:9092"
-      - "172.20.2.1:9093:9093"
+      - "100.64.2.1:9092:9092"
+      - "100.64.2.1:9093:9093"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -68,7 +68,7 @@ services:
     networks:
       - control
     ports:
-      - "172.20.2.1:8081:8081"
+      - "100.64.2.1:8081:8081"
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
@@ -110,9 +110,9 @@ services:
     networks:
       - control
     ports:
-      - "172.20.2.1:9080:9080"
-      - "172.20.2.1:9443:9443"
-      - "172.20.2.1:9180:9180"
+      - "100.64.2.1:9080:9080"
+      - "100.64.2.1:9443:9443"
+      - "100.64.2.1:9180:9180"
     volumes:
       - apisix_data:/usr/local/apisix/conf
       - ./config/apisix.yml:/usr/local/apisix/conf/config.yaml:ro
@@ -171,7 +171,7 @@ services:
     networks:
       - control
     ports:
-      - "172.20.2.1:8080:8080"
+      - "100.64.2.1:8080:8080"
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-db/airflow
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -253,7 +253,7 @@ services:
     networks:
       - control
     ports:
-      - "172.20.2.1:8088:8088"
+      - "100.64.2.1:8088:8088"
     environment:
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
       DATABASE_URL: postgresql+psycopg2://superset:${SUPERSET_DB_PASSWORD}@superset-db/superset
@@ -284,7 +284,7 @@ services:
     networks:
       - control
     ports:
-      - "172.20.2.1:8090:8090"
+      - "100.64.2.1:8090:8090"
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       SCHEMA_REGISTRY_URL: http://schema-registry:8081
@@ -301,3 +301,55 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+
+# =============================================================================
+# AUTHENTIK — Identity Provider / OIDC
+# =============================================================================
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:2024.6
+    container_name: tpe-authentik-server
+    restart: unless-stopped
+    command: server
+    networks:
+      - control
+    ports:
+      - "100.64.2.1:9000:9000"
+      - "100.64.2.1:9444:9443"
+    environment:
+      AUTHENTIK_REDIS__HOST: redis.tpe
+      AUTHENTIK_REDIS__PORT: "6379"
+      AUTHENTIK_REDIS__PASSWORD: ${REDIS_PASSWORD}
+      AUTHENTIK_POSTGRESQL__HOST: db.tpe
+      AUTHENTIK_POSTGRESQL__PORT: "6432"
+      AUTHENTIK_POSTGRESQL__USER: ${PG_APP_USER}
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${PG_APP_PASSWORD}
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY}
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    healthcheck:
+      test: ["CMD", "ak", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:2024.6
+    container_name: tpe-authentik-worker
+    restart: unless-stopped
+    command: worker
+    networks:
+      - control
+    environment:
+      AUTHENTIK_REDIS__HOST: redis.tpe
+      AUTHENTIK_REDIS__PORT: "6379"
+      AUTHENTIK_REDIS__PASSWORD: ${REDIS_PASSWORD}
+      AUTHENTIK_POSTGRESQL__HOST: db.tpe
+      AUTHENTIK_POSTGRESQL__PORT: "6432"
+      AUTHENTIK_POSTGRESQL__USER: ${PG_APP_USER}
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${PG_APP_PASSWORD}
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

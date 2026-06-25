@@ -2,7 +2,7 @@
 # =============================================================================
 # ROLE: technitium_dns
 # Internal DNS server on tpe-px1. Serves .tpe zone over VPN.
-# All servers point resolv.conf to 172.20.1.1 for .tpe resolution.
+# All servers point resolv.conf to tpe-px1 VPN IP for .tpe resolution.
 # External DNS forwarded upstream to 1.1.1.1 / 8.8.8.8.
 # =============================================================================
 
@@ -29,7 +29,7 @@
     dest: /etc/resolv.conf
     content: |
       # TPE Internal DNS — Technitium on tpe-px1
-      nameserver 172.20.1.1
+      nameserver {{ hostvars[groups['control'][0]]['vpn_ip'] }}
       nameserver 1.1.1.1
       nameserver 8.8.8.8
       search tpe

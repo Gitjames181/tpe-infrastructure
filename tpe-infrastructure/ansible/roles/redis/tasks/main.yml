@@ -30,9 +30,10 @@
     pull: always
 
 - name: Verify Redis is responding
-  command: docker exec redis redis-cli ping
+  command: docker exec redis redis-cli -a {{ vault_redis_password }} ping
   register: redis_ping
   until: redis_ping.stdout == "PONG"
   retries: 10
   delay: 3
   changed_when: false
+  no_log: true

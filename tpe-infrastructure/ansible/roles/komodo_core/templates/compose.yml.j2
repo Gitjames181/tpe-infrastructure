@@ -1,5 +1,5 @@
 # Komodo Core + MongoDB — tpe-px1
-# Web UI: http://172.20.1.1:9090 (VPN only)
+# Web UI: http://{{ vpn_ip }}:9120 (VPN only)
 
 networks:
   komodo:
@@ -27,15 +27,15 @@ services:
       retries: 5
 
   komodo-core:
-    image: ghcr.io/moghtech/komodo:latest
+    image: moghtech/komodo-core:latest
     container_name: komodo-core
     restart: unless-stopped
     networks:
       - komodo
     ports:
-      - "172.20.1.1:9090:9090"
+      - "{{ vpn_ip }}:9120:9120"
     environment:
-      KOMODO_HOST: http://172.20.1.1:9090
+      KOMODO_HOST: http://{{ vpn_ip }}:9120
       KOMODO_PASSKEY: {{ vault_komodo_passkey }}
       KOMODO_SECRET_KEY: {{ vault_komodo_secret_key }}
       KOMODO_MONGO_ADDRESS: komodo-mongo:27017
@@ -45,7 +45,7 @@ services:
       komodo-mongo:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9090/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:9120/"]
       interval: 30s
       timeout: 10s
       retries: 5

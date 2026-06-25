@@ -3,7 +3,7 @@
 # ROLE: ufw
 # Firewall rules — default deny, VPN-only service exposure.
 # Public interface: only NetBird UDP 51820 open.
-# All services accessible only via 172.20.0.0/16 VPN overlay.
+# All services accessible only via 100.64.0.0/10 NetBird VPN overlay.
 # =============================================================================
 
 - name: Reset UFW to clean state
@@ -27,10 +27,48 @@
     proto: udp
     comment: "NetBird WireGuard VPN"
 
+- name: Allow NetBird management API (peers connect to tpe-px1 management)
+  ufw:
+    rule: allow
+    port: "8090"
+    proto: tcp
+    comment: "NetBird management API"
+  when: inventory_hostname in groups['control']
+
+- name: Allow NetBird signal server (peers connect to tpe-px1 signal)
+  ufw:
+    rule: allow
+    port: "10000"
+    proto: tcp
+    comment: "NetBird signal server"
+  when: inventory_hostname in groups['control']
+
+- name: Allow NetBird relay server (peers connect to tpe-px1 relay)
+  ufw:
+    rule: allow
+    port: "33080"
+    proto: tcp
+    comment: "NetBird relay server"
+  when: inventory_hostname in groups['control']
+
+- name: Allow NetBird STUN/TURN (peer NAT traversal)
+  ufw:
+    rule: allow
+    port: "3478"
+    proto: udp
+    comment: "NetBird STUN/TURN"
+
+- name: Allow NetBird TURN relay range
+  ufw:
+    rule: allow
+    port: "49152:65535"
+    proto: udp
+    comment: "NetBird TURN relay range"
+
 - name: Allow SSH from VPN subnet only
   ufw:
     rule: allow
-    src: "172.20.0.0/16"
+    src: "100.64.0.0/10"
     port: "22"
     proto: tcp
     comment: "SSH — VPN only"
@@ -38,7 +76,7 @@
 - name: Allow Netdata from VPN subnet only
   ufw:
     rule: allow
-    src: "172.20.0.0/16"
+    src: "100.64.0.0/10"
     port: "19999"
     proto: tcp
     comment: "Netdata — VPN only"

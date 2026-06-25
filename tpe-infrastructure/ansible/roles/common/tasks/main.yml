@@ -19,6 +19,11 @@
   changed_when: false
   check_mode: false
 
+- name: Wait for apt lock to be released
+  shell: while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 2; done
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Upgrade packages
   apt:
     upgrade: dist

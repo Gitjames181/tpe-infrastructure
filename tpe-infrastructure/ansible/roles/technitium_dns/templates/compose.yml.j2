@@ -1,6 +1,6 @@
 # Technitium DNS Server — tpe-px1
-# Admin UI: http://172.20.1.1:5380 (VPN only)
-# DNS port: 172.20.1.1:53
+# Admin UI: http://{{ vpn_ip }}:5380 (VPN only)
+# DNS port: {{ vpn_ip }}:53
 
 volumes:
   technitium_data:
@@ -19,7 +19,7 @@ services:
       DNS_SERVER_FORWARDERS: "1.1.1.1,8.8.8.8"
       DNS_SERVER_LOG_USING_LOCAL_TIME: "true"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5380"]
+      test: ["CMD-SHELL", "nslookup localhost ::1 > /dev/null 2>&1"]
       interval: 30s
       timeout: 10s
       retries: 5

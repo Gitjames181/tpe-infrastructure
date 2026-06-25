@@ -52,10 +52,19 @@
 
 - name: Create application database user
   command: >
-    docker exec postgres psql -U {{ vault_pg_superuser }} -c
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -c
     "DO $$ BEGIN
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ vault_pg_app_user }}') THEN
         CREATE ROLE {{ vault_pg_app_user }} LOGIN PASSWORD '{{ vault_pg_app_password }}';
       END IF;
     END $$;"
+  changed_when: false
+
+- name: Create authentik database
+  shell: >
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -tc
+    "SELECT 1 FROM pg_database WHERE datname = 'authentik'" |
+    grep -q 1 ||
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -c
+    "CREATE DATABASE authentik OWNER {{ vault_pg_app_user }};"
   changed_when: false

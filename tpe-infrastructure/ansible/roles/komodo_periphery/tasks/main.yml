@@ -2,7 +2,7 @@
 # =============================================================================
 # ROLE: komodo_periphery
 # Deploys Komodo Periphery agent on tpe-px1-rmt1.
-# Registers with Komodo Core on tpe-px1 (172.20.1.1:9090) over VPN.
+# Registers with Komodo Core on tpe-px1 (100.64.1.1:9090) over VPN.
 # Receives stack deployment instructions from Core and executes them.
 # All business stacks (control stack) run here via this agent.
 # =============================================================================

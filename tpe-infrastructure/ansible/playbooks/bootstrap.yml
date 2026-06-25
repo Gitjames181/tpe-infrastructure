@@ -14,8 +14,10 @@
   become: true
   gather_facts: true
 
-  vars_files:
-    - ../vars/vault.yml
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
 
   roles:
     - common

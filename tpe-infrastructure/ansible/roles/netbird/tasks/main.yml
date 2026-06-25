@@ -1,7 +1,7 @@
 ---
 # =============================================================================
 # ROLE: netbird
-# VPN overlay agent. Enrolls server into TPE 172.20.0.0/16 network.
+# VPN overlay agent. Enrolls server into TPE 100.64.0.0/10 network.
 # Auto-reconnects via DERP relay on reboot or connection drop.
 # Set and forget — no manual intervention required after enrollment.
 # =============================================================================

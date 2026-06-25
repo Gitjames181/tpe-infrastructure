@@ -21,26 +21,6 @@
     update_cache: true
   when: not ansible_check_mode
 
-- name: Enable Prometheus metrics for Netdata
-  shell: |
-    python3 - <<'EOF'
-    import yaml, sys
-    with open('/etc/crowdsec/config.yaml', 'r') as f:
-        cfg = yaml.safe_load(f)
-    cfg.setdefault('prometheus', {}).update({
-        'enabled': True,
-        'level': 'full',
-        'listen_addr': '127.0.0.1',
-        'listen_port': 6060,
-    })
-    with open('/etc/crowdsec/config.yaml', 'w') as f:
-        yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
-    EOF
-  args:
-    executable: /bin/bash
-  notify: restart crowdsec
-  when: not ansible_check_mode
-
 - name: Install SSH and Linux system collections
   command: "{{ item }}"
   loop:

@@ -2,7 +2,7 @@
 # =============================================================================
 # PLAYBOOK: tpe-px1.yml
 # Control Plane — Komodo Core, MongoDB, Technitium DNS
-# Run over VPN IP (172.20.1.1) after bootstrap is complete.
+# Run over VPN IP (100.64.1.1) after bootstrap is complete.
 #
 # Usage:
 #   ansible-playbook playbooks/tpe-px1.yml
@@ -13,8 +13,13 @@
   become: true
   gather_facts: true
 
-  vars_files:
-    - ../vars/vault.yml
+  vars:
+    ansible_host: "{{ vpn_ip }}"
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
 
   roles:
     - common
@@ -24,5 +29,6 @@
     - crowdsec
     - netdata
     - docker
+    - netbird_server
     - technitium_dns
     - komodo_core

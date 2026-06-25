@@ -40,6 +40,8 @@ services:
     restart: unless-stopped
     networks:
       - netbird
+    ports:
+      - "10000:80"
     volumes:
       - netbird_signal:/var/lib/netbird
     command:
@@ -60,7 +62,19 @@ services:
       NETBIRD_MGMT_API_ENDPOINT: https://{{ ansible_host }}
       NETBIRD_MGMT_GRPC_API_ENDPOINT: https://{{ ansible_host }}
 
-  # ── TURN / STUN ───────────────────────────────────────────────────────────────
+  # ── Relay (NetBird v0.73+ native relay for NAT traversal) ────────────────────
+  netbird-relay:
+    image: netbirdio/relay:latest
+    container_name: netbird-relay
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NB_LOG_LEVEL: info
+      NB_LISTEN_ADDRESS: ":33080"
+      NB_EXPOSED_ADDRESS: "rels://{{ ansible_host }}:33080"
+      NB_AUTH_SECRET: "{{ vault_netbird_turn_secret }}"
+
+  # ── TURN / STUN (coturn — legacy NAT traversal fallback) ─────────────────────
   netbird-coturn:
     image: coturn/coturn:latest
     container_name: netbird-coturn
@@ -70,8 +84,8 @@ services:
       - --log-file=stdout
       - --external-ip={{ ansible_host }}
       - --relay-threads=4
-      - --lt-cred-mech
-      - --secret={{ vault_netbird_turn_secret }}
+      - --use-auth-secret
+      - --static-auth-secret={{ vault_netbird_turn_secret }}
       - --realm=netbird.tpe-px1.internal
       - --no-multicast-peers
       - --no-cli

@@ -1,5 +1,5 @@
 # Redis 7 — tpe-dbx1
-# Port: 172.20.3.1:6379 (VPN only)
+# Port: {{ vpn_ip }}:6379 (VPN only)
 
 volumes:
   redis_data:
@@ -10,7 +10,7 @@ services:
     container_name: redis
     restart: unless-stopped
     ports:
-      - "172.20.3.1:6379:6379"
+      - "{{ vpn_ip }}:6379:6379"
     env_file: .env
     command: >
       redis-server

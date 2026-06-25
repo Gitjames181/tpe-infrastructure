@@ -1,0 +1,21 @@
+---
+# =============================================================================
+# PLAYBOOK: deploy.yml
+# One-shot TPE infrastructure deployment.
+#
+# Stages:
+#   1. netbird-init.yml  — deploy management, seed DB, enroll all servers (public IPs)
+#   2. bootstrap.yml     — UFW lockdown, user accounts, system hardening (public IPs)
+#   3. tpe-dbx1.yml      — Postgres, Redis, pgBouncer, WAL-G (switches to VPN IP)
+#   4. tpe-px1.yml       — Technitium DNS, Komodo Core (switches to VPN IP)
+#   5. tpe-px1-rmt1.yml  — Komodo Periphery, control stack .env (switches to VPN IP)
+#
+# Usage:
+#   ansible-playbook playbooks/deploy.yml
+# =============================================================================
+
+- import_playbook: netbird-init.yml
+- import_playbook: bootstrap.yml
+- import_playbook: tpe-dbx1.yml
+- import_playbook: tpe-px1.yml
+- import_playbook: tpe-px1-rmt1.yml

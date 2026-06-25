@@ -11,8 +11,10 @@
 - name: Install WAL-G binary
   shell: |
     WALG_VERSION=$(curl -s https://api.github.com/repos/wal-g/wal-g/releases/latest | grep tag_name | cut -d'"' -f4)
-    curl -fsSL "https://github.com/wal-g/wal-g/releases/download/${WALG_VERSION}/wal-g-pg-ubuntu-20.04-amd64.tar.gz" \
+    UBUNTU_VERSION=$(lsb_release -rs)
+    curl -fsSL -L "https://github.com/wal-g/wal-g/releases/download/${WALG_VERSION}/wal-g-pg-${UBUNTU_VERSION}-amd64.tar.gz" \
     | tar xz -C /usr/local/bin/
+    mv /usr/local/bin/wal-g-pg-${UBUNTU_VERSION}-amd64 /usr/local/bin/wal-g
     chmod +x /usr/local/bin/wal-g
   args:
     creates: /usr/local/bin/wal-g

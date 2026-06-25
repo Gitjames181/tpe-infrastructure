@@ -2,7 +2,7 @@
 # =============================================================================
 # PLAYBOOK: tpe-px1-rmt1.yml
 # Compute / Runtime — Komodo Periphery, Docker, Control Stack host
-# Run over VPN IP (172.20.2.1) after bootstrap is complete.
+# Run over VPN IP (100.64.2.1) after bootstrap is complete.
 #
 # Usage:
 #   ansible-playbook playbooks/tpe-px1-rmt1.yml
@@ -13,8 +13,13 @@
   become: true
   gather_facts: true
 
-  vars_files:
-    - ../vars/vault.yml
+  vars:
+    ansible_host: "{{ vpn_ip }}"
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
 
   roles:
     - common
@@ -25,3 +30,16 @@
     - netdata
     - docker
     - komodo_periphery
+
+  tasks:
+    - name: Create control stack directory
+      file:
+        path: /opt/stacks/control
+        state: directory
+        mode: '0750'
+
+    - name: Deploy control stack environment file
+      template:
+        src: ../../stacks/control/.env.j2
+        dest: /opt/stacks/control/.env
+        mode: '0600'
