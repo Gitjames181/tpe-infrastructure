@@ -1,0 +1,142 @@
+---
+# =============================================================================
+# PLAYBOOK: netbird-init.yml
+# Cold-start NetBird bootstrap. Run ONCE before bootstrap.yml on a fresh infra.
+#
+# What it does:
+#   1. Installs Docker on tpe-px1
+#   2. Deploys self-hosted NetBird management stack on tpe-px1
+#   3. Opens bootstrap firewall ports on tpe-px1 (443, 3478, 10000, TURN range)
+#   4. Generates a reusable setup key via the management API
+#   5. Enrolls all three servers against the self-hosted management
+#
+# After this playbook, run bootstrap.yml — VPN will be active and SSH locks
+# down to VPN only.
+#
+# Usage:
+#   ansible-playbook playbooks/netbird-init.yml
+# =============================================================================
+
+# ── Step 1: Deploy NetBird management on tpe-px1 ────────────────────────────
+- name: Deploy NetBird management server on tpe-px1
+  hosts: control
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - ../vars/vault.yml
+
+  tasks:
+    - name: Open bootstrap firewall ports on tpe-px1
+      ufw:
+        rule: allow
+        port: "{{ item.port }}"
+        proto: "{{ item.proto }}"
+        comment: "{{ item.comment }}"
+      loop:
+        - { port: "443",   proto: tcp, comment: "NetBird management — bootstrap window" }
+        - { port: "8080",  proto: tcp, comment: "NetBird dashboard — bootstrap window" }
+        - { port: "10000", proto: tcp, comment: "NetBird signal — bootstrap window" }
+        - { port: "3478",  proto: udp, comment: "NetBird STUN/TURN" }
+        - { port: "49152:65535", proto: udp, comment: "NetBird TURN relay range" }
+
+    - name: Ensure UFW is enabled
+      ufw:
+        state: enabled
+
+  roles:
+    - docker
+    - netbird_server
+
+# ── Step 2: Enroll all servers ───────────────────────────────────────────────
+- name: Enroll all servers in self-hosted NetBird
+  hosts: tpe_all
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - ../vars/vault.yml
+
+  tasks:
+    - name: Install NetBird client
+      shell: |
+        curl -fsSL https://pkgs.netbird.io/install.sh | sh
+      args:
+        creates: /usr/bin/netbird
+
+    - name: Ensure NetBird service is started
+      systemd:
+        name: netbird
+        enabled: true
+        state: started
+
+    - name: Enroll against self-hosted management
+      command: >
+        netbird up
+        --management-url https://{{ hostvars[groups['control'][0]]['ansible_host'] }}
+        --setup-key {{ hostvars[groups['control'][0]]['netbird_generated_setup_key'] }}
+        --hostname {{ inventory_hostname }}
+        --management-insecure
+      environment:
+        NB_INTERFACE_NAME: nb0
+      register: netbird_up
+      changed_when: netbird_up.rc == 0
+      failed_when: netbird_up.rc != 0 and 'already connected' not in netbird_up.stderr | default('')
+
+    - name: Verify VPN connection
+      command: netbird status
+      register: netbird_status
+      changed_when: false
+      failed_when: "'Connected' not in netbird_status.stdout"
+
+# ── Step 3: Close public bootstrap ports on tpe-px1 ─────────────────────────
+- name: Lock down tpe-px1 bootstrap ports now that VPN is active
+  hosts: control
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Remove public bootstrap access to management port
+      ufw:
+        rule: allow
+        port: "443"
+        proto: tcp
+        delete: true
+
+    - name: Remove public bootstrap access to dashboard port
+      ufw:
+        rule: allow
+        port: "8080"
+        proto: tcp
+        delete: true
+
+    - name: Remove public bootstrap access to signal port
+      ufw:
+        rule: allow
+        port: "10000"
+        proto: tcp
+        delete: true
+
+    - name: Allow NetBird management from VPN only
+      ufw:
+        rule: allow
+        src: "172.20.0.0/16"
+        port: "443"
+        proto: tcp
+        comment: "NetBird management — VPN only"
+
+    - name: Allow NetBird dashboard from VPN only
+      ufw:
+        rule: allow
+        src: "172.20.0.0/16"
+        port: "8080"
+        proto: tcp
+        comment: "NetBird dashboard — VPN only"
+
+    - name: Allow NetBird signal from VPN only
+      ufw:
+        rule: allow
+        src: "172.20.0.0/16"
+        port: "10000"
+        proto: tcp
+        comment: "NetBird signal — VPN only"

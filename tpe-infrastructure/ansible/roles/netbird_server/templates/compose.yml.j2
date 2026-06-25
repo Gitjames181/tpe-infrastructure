@@ -1,0 +1,109 @@
+# NetBird self-hosted management stack — tpe-px1
+# Management API + Signal + Dashboard + TURN + Caddy TLS
+
+networks:
+  netbird:
+    driver: bridge
+
+volumes:
+  netbird_management:
+  netbird_signal:
+  caddy_data:
+  caddy_config:
+
+services:
+  # ── Management ──────────────────────────────────────────────────────────────
+  netbird-management:
+    image: netbirdio/management:latest
+    container_name: netbird-management
+    restart: unless-stopped
+    networks:
+      - netbird
+    volumes:
+      - netbird_management:/var/lib/netbird
+      - {{ netbird_server_dir }}/management.json:/etc/netbird/management.json:ro
+    environment:
+      NETBIRD_STORE_ENGINE_TYPE: sqlite
+    command:
+      - --port=80
+      - --log-file=console
+      - --log-level=info
+      - --disable-anonymous-metrics=true
+      - --single-account-mode-domain=netbird.tpe-px1.internal
+      - --dns-domain=netbird.tpe-px1.internal
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:80/api/users"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Signal ───────────────────────────────────────────────────────────────────
+  netbird-signal:
+    image: netbirdio/signal:latest
+    container_name: netbird-signal
+    restart: unless-stopped
+    networks:
+      - netbird
+    volumes:
+      - netbird_signal:/var/lib/netbird
+    command:
+      - --port=80
+      - --log-file=console
+      - --log-level=info
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:80/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ── Dashboard ────────────────────────────────────────────────────────────────
+  netbird-dashboard:
+    image: netbirdio/dashboard:latest
+    container_name: netbird-dashboard
+    restart: unless-stopped
+    networks:
+      - netbird
+    environment:
+      AUTH_AUDIENCE: netbird
+      AUTH_CLIENT_ID: netbird-client
+      NETBIRD_MGMT_API_ENDPOINT: https://{{ ansible_host }}
+      NETBIRD_MGMT_GRPC_API_ENDPOINT: https://{{ ansible_host }}
+
+  # ── TURN / STUN ───────────────────────────────────────────────────────────────
+  netbird-coturn:
+    image: coturn/coturn:latest
+    container_name: netbird-coturn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - --log-file=stdout
+      - --external-ip={{ ansible_host }}
+      - --relay-threads=4
+      - --lt-cred-mech
+      - --secret={{ vault_netbird_turn_secret }}
+      - --realm=netbird.tpe-px1.internal
+      - --no-multicast-peers
+      - --no-cli
+      - --min-port={{ netbird_turn_min_port }}
+      - --max-port={{ netbird_turn_max_port }}
+
+  # ── Caddy TLS ─────────────────────────────────────────────────────────────────
+  netbird-caddy:
+    image: caddy:2
+    container_name: netbird-caddy
+    restart: unless-stopped
+    networks:
+      - netbird
+    ports:
+      - "{{ ansible_host }}:443:443"
+      - "{{ vpn_ip }}:443:443"
+      - "{{ ansible_host }}:8080:8080"
+      - "{{ vpn_ip }}:8080:8080"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      - {{ netbird_server_dir }}/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      netbird-management:
+        condition: service_healthy

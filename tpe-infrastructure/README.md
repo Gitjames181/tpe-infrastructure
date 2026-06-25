@@ -18,15 +18,19 @@ cd ansible && ansible-galaxy collection install -r requirements.yml
 # 4. Provision servers on Hetzner
 cd ../terraform && terraform init && terraform apply
 
-# 5. Set public IPs from Terraform output in ansible/inventory/hosts.yml, run bootstrap
-cd ../ansible && ansible-playbook playbooks/bootstrap.yml
+# 5. Set public IPs from Terraform output in ansible/inventory/hosts.yml
+#    Deploy NetBird management server and enroll all servers into VPN
+cd ../ansible && ansible-playbook playbooks/netbird-init.yml
 
-# 6. Switch inventory ansible_host values to VPN IPs (172.20.x.1), configure each server
+# 6. Run full bootstrap (SSH locks down to VPN after this)
+ansible-playbook playbooks/bootstrap.yml
+
+# 7. Switch inventory ansible_host values to VPN IPs (172.20.x.1), configure each server
 ansible-playbook playbooks/tpe-px1.yml
 ansible-playbook playbooks/tpe-px1-rmt1.yml
 ansible-playbook playbooks/tpe-dbx1.yml
 
-# 7. Register Periphery in Komodo UI, deploy Control Stack via Komodo
+# 8. Register Periphery in Komodo UI, deploy Control Stack via Komodo
 ```
 
 > All playbooks must be run from the `ansible/` directory so that `ansible.cfg` is picked up correctly.
@@ -77,31 +81,17 @@ After all playbooks complete, verify each service is healthy:
 - [ ] Switch `ansible_host` values in `inventory/hosts.yml` back to VPN IPs
 - [ ] Commit updated inventory to Git
 
-## SSH Lockdown Behaviour
+## NetBird Bootstrap
 
-SSH access is controlled dynamically based on NetBird enrollment state:
+On a cold start, run `netbird-init.yml` first. This deploys the self-hosted NetBird management server on tpe-px1, generates a setup key, and enrolls all three servers automatically — before `bootstrap.yml` locks down SSH to VPN only.
 
-- **Before enrollment** — SSH is open on all interfaces (port 22 unrestricted). Safe during initial bootstrap when no VPN exists yet.
-- **After enrollment** — SSH is restricted to `172.20.0.0/16` (VPN only). Public SSH access is closed automatically.
-
-This means re-running the bootstrap playbook after NetBird enrolls will tighten the firewall without any manual steps. Until enrollment succeeds, re-runs remain accessible over the public IP.
-
-## NetBird Enrollment
-
-NetBird is installed by bootstrap but enrollment is deferred — the management server (`netbird.tpe-px1.internal`) doesn't exist until after the full stack is deployed. Bootstrap will print a warning and continue if enrollment fails.
-
-Once the NetBird control panel is available and you have a setup key, either:
-
-**Option A — re-run the playbook** (updates vault and re-enrolls automatically):
 ```bash
-sops ansible/vars/vault.yml  # set vault_netbird_setup_key
-ansible-playbook playbooks/bootstrap.yml
+# Cold start — run in order:
+ansible-playbook playbooks/netbird-init.yml   # deploy management + enroll all servers
+ansible-playbook playbooks/bootstrap.yml       # full hardening (VPN already up, SSH locks down)
 ```
 
-**Option B — enroll manually on each server:**
-```bash
-netbird up --management-url https://netbird.tpe-px1.internal:443 --setup-key <key> --hostname <hostname>
-```
+After this, all subsequent runs go over VPN and SSH is never exposed publicly again.
 
 ## Key Principle
 

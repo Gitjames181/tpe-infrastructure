@@ -27,22 +27,13 @@
     proto: udp
     comment: "NetBird WireGuard VPN"
 
-- name: Allow SSH from anywhere (NetBird not yet enrolled)
-  ufw:
-    rule: allow
-    port: "22"
-    proto: tcp
-    comment: "SSH — open until VPN enrolled"
-  when: not netbird_enrolled | default(false)
-
-- name: Allow SSH from VPN subnet only (NetBird enrolled)
+- name: Allow SSH from VPN subnet only
   ufw:
     rule: allow
     src: "172.20.0.0/16"
     port: "22"
     proto: tcp
     comment: "SSH — VPN only"
-  when: netbird_enrolled | default(false)
 
 - name: Allow Netdata from VPN subnet only
   ufw:
