@@ -47,24 +47,3 @@
   delay: 10
   when: not ansible_check_mode
 
-- name: Generate NetBird setup key via API
-  uri:
-    url: "http://localhost:8090/api/setup-keys"
-    method: POST
-    headers:
-      Content-Type: "application/json"
-    body_format: json
-    body:
-      name: "ansible-bootstrap"
-      type: "reusable"
-      expires_in: 86400
-      auto_groups: []
-      usage_limit: 0
-    status_code: 201
-  register: netbird_key_response
-  when: not ansible_check_mode
-
-- name: Set setup key fact
-  set_fact:
-    netbird_generated_setup_key: "{{ netbird_key_response.json.key }}"
-  when: not ansible_check_mode

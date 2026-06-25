@@ -76,7 +76,6 @@
       command: >
         netbird up
         --management-url https://{{ hostvars[groups['control'][0]]['ansible_host'] }}
-        --setup-key {{ hostvars[groups['control'][0]]['netbird_generated_setup_key'] | default('check-mode') }}
         --hostname {{ inventory_hostname }}
         --management-insecure
       environment:
