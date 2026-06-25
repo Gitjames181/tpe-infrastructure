@@ -31,13 +31,6 @@ services:
       - --disable-anonymous-metrics=true
       - --single-account-mode-domain=netbird.tpe-px1.internal
       - --dns-domain=netbird.tpe-px1.internal
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/api/users"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-
   # ── Signal ───────────────────────────────────────────────────────────────────
   netbird-signal:
     image: netbirdio/signal:latest
@@ -51,11 +44,6 @@ services:
       - --port=80
       - --log-file=console
       - --log-level=info
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:80/healthz"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
 
   # ── Dashboard ────────────────────────────────────────────────────────────────
   netbird-dashboard:
@@ -105,5 +93,4 @@ services:
       - caddy_config:/config
       - {{ netbird_server_dir }}/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:
-      netbird-management:
-        condition: service_healthy
+      - netbird-management
