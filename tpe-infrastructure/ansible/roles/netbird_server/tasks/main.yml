@@ -39,8 +39,7 @@
 
 - name: Wait for management API to be healthy
   uri:
-    url: "https://{{ ansible_host }}/api/users"
-    validate_certs: false
+    url: "http://localhost:8090/api/users"
     status_code: [200, 401]
   register: netbird_api
   until: netbird_api.status in [200, 401]
@@ -50,9 +49,8 @@
 
 - name: Generate NetBird setup key via API
   uri:
-    url: "https://{{ ansible_host }}/api/setup-keys"
+    url: "http://localhost:8090/api/setup-keys"
     method: POST
-    validate_certs: false
     headers:
       Content-Type: "application/json"
     body_format: json
