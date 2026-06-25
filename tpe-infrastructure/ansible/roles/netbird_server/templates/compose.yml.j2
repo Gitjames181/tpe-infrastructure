@@ -21,7 +21,7 @@ services:
       - netbird
     volumes:
       - netbird_management:/var/lib/netbird
-      - {{ netbird_server_dir }}/management.json:/etc/netbird/management.json:ro
+      - {{ netbird_server_dir }}/management.json:/etc/netbird/management.json
     environment:
       NETBIRD_STORE_ENGINE_TYPE: sqlite
     command:
