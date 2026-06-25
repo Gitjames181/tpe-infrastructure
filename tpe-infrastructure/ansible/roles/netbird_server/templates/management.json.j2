@@ -1,0 +1,47 @@
+{
+  "Stuns": [
+    {
+      "Proto": "udp",
+      "URI": "stun:{{ ansible_host }}:{{ netbird_turn_port }}",
+      "Username": "",
+      "Password": null
+    }
+  ],
+  "TURNConfig": {
+    "Turns": [
+      {
+        "Proto": "udp",
+        "URI": "turn:{{ ansible_host }}:{{ netbird_turn_port }}",
+        "Username": "netbird",
+        "Password": "{{ vault_netbird_turn_secret }}"
+      }
+    ],
+    "CredentialsTTL": "12h",
+    "Secret": "{{ vault_netbird_turn_secret }}",
+    "TimeBasedCredentials": true
+  },
+  "Relay": {
+    "Addresses": ["rels://{{ ansible_host }}:33080"],
+    "CredentialsTTL": "24h",
+    "Secret": "{{ vault_netbird_turn_secret }}"
+  },
+  "Signal": {
+    "Proto": "http",
+    "URI": "{{ ansible_host }}:10000",
+    "Username": "",
+    "Password": null
+  },
+  "Datadir": "/var/lib/netbird/",
+  "HttpConfig": {
+    "LetsEncryptDomain": "",
+    "CertFile": "",
+    "CertKey": "",
+    "AuthAudience": "netbird",
+    "AuthIssuer": "",
+    "AuthKeysLocation": "",
+    "OIDCConfigEndpoint": ""
+  },
+  "IdpManagerConfig": null,
+  "DeviceAuthorizationFlow": null,
+  "PKCEAuthorizationFlow": null
+}

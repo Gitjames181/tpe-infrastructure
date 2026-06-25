@@ -1,0 +1,25 @@
+# Komodo Periphery Agent — tpe-px1-rmt1
+# Registers with Core at {{ hostvars[groups['control'][0]]['vpn_ip'] }}:9090 over VPN
+# Executes all stack deployments on behalf of Core
+
+services:
+  komodo-periphery:
+    image: moghtech/komodo-periphery:latest
+    container_name: komodo-periphery
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /proc:/proc
+      - /opt/stacks:/opt/stacks
+    environment:
+      PERIPHERY_PASSKEY: {{ vault_komodo_passkey }}
+      PERIPHERY_CORE_URL: http://{{ hostvars[groups['control'][0]]['vpn_ip'] }}:9090
+      PERIPHERY_ALLOWED_IPS: {{ hostvars[groups['control'][0]]['vpn_ip'] }}
+      PERIPHERY_REPO_DIR: /opt/stacks
+    ports:
+      - "{{ vpn_ip }}:8120:8120"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk https://localhost:8120/ | grep -q 'not allowed'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5

@@ -1,0 +1,52 @@
+# Komodo Core + MongoDB — tpe-px1
+# Web UI: http://{{ vpn_ip }}:9120 (VPN only)
+
+networks:
+  komodo:
+    driver: bridge
+
+volumes:
+  mongo_data:
+
+services:
+  komodo-mongo:
+    image: mongo:7
+    container_name: komodo-mongo
+    restart: unless-stopped
+    networks:
+      - komodo
+    volumes:
+      - mongo_data:/data/db
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: komodo
+      MONGO_INITDB_ROOT_PASSWORD: {{ vault_komodo_passkey }}
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  komodo-core:
+    image: moghtech/komodo-core:latest
+    container_name: komodo-core
+    restart: unless-stopped
+    networks:
+      - komodo
+    ports:
+      - "{{ vpn_ip }}:9120:9120"
+    environment:
+      KOMODO_HOST: http://{{ vpn_ip }}:9120
+      KOMODO_PASSKEY: {{ vault_komodo_passkey }}
+      KOMODO_SECRET_KEY: {{ vault_komodo_secret_key }}
+      KOMODO_MONGO_ADDRESS: komodo-mongo:27017
+      KOMODO_MONGO_USERNAME: komodo
+      KOMODO_MONGO_PASSWORD: {{ vault_komodo_passkey }}
+    depends_on:
+      komodo-mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9120/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s

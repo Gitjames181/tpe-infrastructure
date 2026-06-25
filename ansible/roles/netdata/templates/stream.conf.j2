@@ -1,0 +1,9 @@
+# Child node streaming config — streams to tpe-px1-rmt1 (parent)
+[stream]
+    enabled = yes
+    destination = {{ hostvars[groups['compute'][0]]['vpn_ip'] }}:19999
+    api key = {{ vault_netdata_stream_key }}
+    timeout seconds = 60
+    buffer size bytes = 1048576
+    reconnect delay seconds = 5
+    initial clock resync iterations = 60

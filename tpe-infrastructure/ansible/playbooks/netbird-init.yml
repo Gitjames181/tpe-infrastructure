@@ -1,0 +1,136 @@
+---
+# =============================================================================
+# PLAYBOOK: netbird-init.yml
+# Cold-start NetBird bootstrap. Run ONCE before bootstrap.yml on a fresh infra.
+#
+# What it does:
+#   1. Installs Docker on tpe-px1
+#   2. Deploys self-hosted NetBird management stack on tpe-px1
+#   3. Opens bootstrap firewall ports on tpe-px1 — SSH allowed from anywhere
+#      so we never lock ourselves out before VPN is up
+#   4. Enrolls all three servers against the self-hosted management via HTTP
+#
+# After this playbook, run bootstrap.yml — VPN will be active and SSH locks
+# down to VPN only.
+#
+# Usage:
+#   ansible-playbook playbooks/netbird-init.yml
+# =============================================================================
+
+# ── Step 1: Deploy NetBird management on tpe-px1 ────────────────────────────
+- name: Deploy NetBird management server on tpe-px1
+  hosts: control
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+
+  tasks:
+    - name: Allow SSH from anywhere during bootstrap window
+      ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+        comment: "SSH — bootstrap window (locked to VPN by bootstrap.yml)"
+
+    - name: Open bootstrap firewall ports on tpe-px1
+      ufw:
+        rule: allow
+        port: "{{ item.port }}"
+        proto: "{{ item.proto }}"
+        comment: "{{ item.comment }}"
+      loop:
+        - { port: "443",   proto: tcp, comment: "NetBird management — bootstrap window" }
+        - { port: "8080",  proto: tcp, comment: "NetBird dashboard — bootstrap window" }
+        - { port: "8090",  proto: tcp, comment: "NetBird management HTTP — bootstrap window" }
+        - { port: "10000", proto: tcp, comment: "NetBird signal — bootstrap window" }
+        - { port: "3478",  proto: udp, comment: "NetBird STUN/TURN" }
+        - { port: "49152:65535", proto: udp, comment: "NetBird TURN relay range" }
+
+    - name: Ensure UFW is enabled
+      ufw:
+        state: enabled
+
+  roles:
+    - docker
+    - netbird_server
+
+# ── Step 2: Enroll all servers ───────────────────────────────────────────────
+- name: Enroll all servers in self-hosted NetBird
+  hosts: tpe_all
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+
+  tasks:
+    - name: Install NetBird client
+      shell: |
+        curl -fsSL https://pkgs.netbird.io/install.sh | sh
+      args:
+        creates: /usr/bin/netbird
+      when: not ansible_check_mode
+
+    - name: Ensure NetBird service is started
+      systemd:
+        name: netbird
+        enabled: true
+        state: started
+      when: not ansible_check_mode
+
+    - name: Reset any prior NetBird state
+      command: netbird down
+      ignore_errors: true
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Restart NetBird daemon to clear stale socket state
+      systemd:
+        name: netbird
+        state: restarted
+      when: not ansible_check_mode
+
+    - name: Wait for NetBird daemon socket to be ready
+      wait_for:
+        path: /var/run/netbird.sock
+        state: present
+        timeout: 30
+      when: not ansible_check_mode
+
+    - name: Enroll against self-hosted management
+      command: >
+        netbird up
+        --management-url http://{{ hostvars[groups['control'][0]]['ansible_host'] }}:8090
+        --setup-key {{ hostvars[groups['control'][0]]['netbird_setup_key'] | default('check-mode') }}
+        --hostname {{ inventory_hostname }}
+      environment:
+        NB_INTERFACE_NAME: nb0
+      register: netbird_up
+      changed_when: netbird_up.rc == 0
+      failed_when: netbird_up.rc != 0 and 'already connected' not in netbird_up.stderr | default('')
+      when: not ansible_check_mode
+
+    - name: Verify VPN connection
+      command: netbird status
+      register: netbird_status
+      changed_when: false
+      failed_when: "'Connected' not in netbird_status.stdout"
+      when: not ansible_check_mode
+
+    - name: Discover assigned VPN IP
+      shell: "netbird status 2>/dev/null | grep 'NetBird IP' | awk '{print $3}' | cut -d/ -f1"
+      register: netbird_assigned_ip
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Register VPN IP as host fact
+      set_fact:
+        vpn_ip: "{{ netbird_assigned_ip.stdout | trim }}"
+      when: not ansible_check_mode and netbird_assigned_ip.stdout | trim != ''
+

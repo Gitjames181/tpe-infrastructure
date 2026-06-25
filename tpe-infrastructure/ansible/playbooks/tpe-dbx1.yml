@@ -1,0 +1,34 @@
+---
+# =============================================================================
+# PLAYBOOK: tpe-dbx1.yml
+# Database Server — Postgres, Redis, WAL-G, pgBouncer
+# Run over VPN IP (100.64.3.1) after bootstrap is complete.
+#
+# Usage:
+#   ansible-playbook playbooks/tpe-dbx1.yml
+# =============================================================================
+
+- name: Configure tpe-dbx1 — Database Server
+  hosts: database
+  become: true
+  gather_facts: true
+
+  vars:
+    ansible_host: "{{ vpn_ip }}"
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+
+  roles:
+    - common
+    - netbird
+    - ufw
+    - fail2ban
+    - crowdsec
+    - netdata
+    - docker
+    - postgres
+    - redis
+    - walg

@@ -1,0 +1,70 @@
+---
+# =============================================================================
+# ROLE: postgres
+# Postgres 16 + pgBouncer on tpe-dbx1.
+# WAL-G archive_command configured in postgres — continuous WAL shipping.
+# pgBouncer on port 6432 — all app connections go through pooler.
+# Postgres direct on port 5432 — admin/WAL-G access only.
+# Both ports bound to VPN IP only.
+# =============================================================================
+
+- name: Create Postgres data directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0750'
+  loop:
+    - /opt/postgres
+    - /opt/postgres/data
+    - /opt/postgres/config
+
+- name: Deploy pg_hba.conf
+  template:
+    src: pg_hba.conf.j2
+    dest: /opt/postgres/config/pg_hba.conf
+    mode: '0640'
+
+- name: Deploy Postgres compose file
+  template:
+    src: compose.yml.j2
+    dest: /opt/postgres/compose.yml
+    mode: '0640'
+
+- name: Deploy Postgres environment file
+  template:
+    src: .env.j2
+    dest: /opt/postgres/.env
+    mode: '0600'
+
+- name: Start Postgres stack
+  community.docker.docker_compose_v2:
+    project_src: /opt/postgres
+    state: present
+    pull: always
+
+- name: Wait for Postgres to be healthy
+  command: docker exec postgres pg_isready -U {{ vault_pg_superuser }}
+  register: pg_ready
+  until: pg_ready.rc == 0
+  retries: 15
+  delay: 5
+  changed_when: false
+
+- name: Create application database user
+  command: >
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -c
+    "DO $$ BEGIN
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ vault_pg_app_user }}') THEN
+        CREATE ROLE {{ vault_pg_app_user }} LOGIN PASSWORD '{{ vault_pg_app_password }}';
+      END IF;
+    END $$;"
+  changed_when: false
+
+- name: Create authentik database
+  shell: >
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -tc
+    "SELECT 1 FROM pg_database WHERE datname = 'authentik'" |
+    grep -q 1 ||
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -c
+    "CREATE DATABASE authentik OWNER {{ vault_pg_app_user }};"
+  changed_when: false

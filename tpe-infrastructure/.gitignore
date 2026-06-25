@@ -1,0 +1,16 @@
+# Secrets — never commit plaintext
+ansible/vars/vault.yml
+terraform/terraform.tfvars
+**/.env
+**/*.key
+**/*.pem
+
+# Terraform state — keep remote or gitignored
+terraform/.terraform/
+terraform/terraform.tfstate
+terraform/terraform.tfstate.backup
+terraform/.terraform.lock.hcl
+
+# OS
+.DS_Store
+*.swp

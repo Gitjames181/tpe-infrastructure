@@ -1,0 +1,120 @@
+---
+# =============================================================================
+# ROLE: netbird_server
+# Self-hosted NetBird management stack on tpe-px1.
+# Deploys management, signal, dashboard, TURN (coturn), and Caddy TLS.
+# =============================================================================
+
+- name: Create NetBird server directory
+  file:
+    path: "{{ netbird_server_dir }}"
+    state: directory
+    mode: '0750'
+
+- name: Deploy management.json
+  template:
+    src: management.json.j2
+    dest: "{{ netbird_server_dir }}/management.json"
+    mode: '0640'
+
+- name: Deploy Caddyfile
+  template:
+    src: Caddyfile.j2
+    dest: "{{ netbird_server_dir }}/Caddyfile"
+    mode: '0644'
+
+- name: Deploy compose file
+  template:
+    src: compose.yml.j2
+    dest: "{{ netbird_server_dir }}/compose.yml"
+    mode: '0640'
+
+- name: Start NetBird management stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ netbird_server_dir }}"
+    project_name: netbird
+    pull: missing
+    state: present
+  when: not ansible_check_mode
+
+- name: Wait for management API to be healthy
+  uri:
+    url: "http://localhost:8090/api/users"
+    status_code: [200, 401]
+  register: netbird_api
+  until: netbird_api.status in [200, 401]
+  retries: 20
+  delay: 10
+  when: not ansible_check_mode
+
+- name: Check if bootstrap key already exists
+  command: >
+    docker exec netbird-management
+    sqlite3 /var/lib/netbird/store.db
+    "SELECT COUNT(*) FROM setup_keys WHERE name='tpe-bootstrap' AND revoked=0;"
+  register: netbird_key_exists
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Stop management to allow DB seed injection
+  command: docker stop netbird-management
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim == '0'
+
+- name: Run NetBird bootstrap script
+  script: ../../../scripts/netbird-bootstrap.sh
+  register: netbird_bootstrap
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim == '0'
+
+- name: Validate bootstrap script output
+  assert:
+    that:
+      - netbird_bootstrap.stdout_lines | length > 0
+      - netbird_bootstrap.stdout_lines[-1] | regex_search('^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$')
+    fail_msg: "Bootstrap script did not output a valid UUID setup key. Output: {{ netbird_bootstrap.stdout }}"
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim == '0'
+
+- name: Register setup key as Ansible fact (fresh seed)
+  set_fact:
+    netbird_setup_key: "{{ netbird_bootstrap.stdout_lines[-1] | trim }}"
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim == '0'
+
+- name: Read existing setup key from key file (re-run case)
+  command: >
+    cat /var/lib/docker/volumes/netbird_netbird_management/_data/.bootstrap_key
+  register: netbird_existing_key
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim != '0'
+
+- name: Register setup key as Ansible fact (existing key)
+  set_fact:
+    netbird_setup_key: "{{ netbird_existing_key.stdout | trim }}"
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim != '0'
+
+- name: Start management after DB seed injection
+  command: docker start netbird-management
+  when:
+    - not ansible_check_mode
+    - netbird_key_exists.stdout | default('0') | trim == '0'
+
+- name: Wait for management API after restart
+  uri:
+    url: "http://localhost:8090/api/users"
+    status_code: [200, 401]
+  register: netbird_api_post
+  until: netbird_api_post.status in [200, 401]
+  retries: 20
+  delay: 10
+  when: not ansible_check_mode

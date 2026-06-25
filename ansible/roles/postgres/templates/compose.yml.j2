@@ -1,0 +1,81 @@
+# Postgres 16 + pgBouncer — tpe-dbx1
+# Direct Postgres: {{ vpn_ip }}:5432 (admin/WAL-G only)
+# pgBouncer pool:  {{ vpn_ip }}:6432 (all app connections)
+
+networks:
+  db:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  pgbouncer_data:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    restart: unless-stopped
+    networks:
+      - db
+    ports:
+      - "{{ vpn_ip }}:5432:5432"
+    env_file: .env
+    environment:
+      POSTGRES_USER: ${PG_SUPERUSER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: tpe_primary
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - /opt/postgres/config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    command: >
+      postgres
+      -c wal_level=replica
+      -c archive_mode=on
+      -c archive_command='wal-g wal-push %p'
+      -c archive_timeout=60
+      -c max_connections=200
+      -c shared_buffers=512MB
+      -c effective_cache_size=2GB
+      -c maintenance_work_mem=128MB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${PG_SUPERUSER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: pgbouncer
+    restart: unless-stopped
+    networks:
+      - db
+    ports:
+      - "{{ vpn_ip }}:6432:6432"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: "{{ vault_pg_superuser }}"
+      DB_PASSWORD: "{{ vault_pg_password }}"
+      DB_NAME: "*"
+      LISTEN_PORT: "6432"
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "50"
+      RESERVE_POOL_SIZE: "10"
+      LOG_CONNECTIONS: "0"
+      LOG_DISCONNECTIONS: "0"
+      AUTH_TYPE: scram-sha-256
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-p", "6432"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

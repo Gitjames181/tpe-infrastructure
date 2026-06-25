@@ -1,0 +1,62 @@
+---
+# =============================================================================
+# ROLE: netbird
+# VPN overlay agent. Enrolls server into TPE 100.64.0.0/10 network.
+# Auto-reconnects via DERP relay on reboot or connection drop.
+# Set and forget — no manual intervention required after enrollment.
+# =============================================================================
+
+- name: Install NetBird
+  shell: |
+    curl -fsSL https://pkgs.netbird.io/install.sh | sh
+  args:
+    creates: /usr/bin/netbird
+
+- name: Ensure NetBird service is enabled
+  systemd:
+    name: netbird
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+
+- name: Check if already enrolled
+  command: netbird status
+  register: netbird_current_status
+  changed_when: false
+  failed_when: false
+
+- name: Enroll server in TPE VPN overlay
+  command: >
+    netbird up
+    --management-url {{ netbird_management_url }}
+    --hostname {{ inventory_hostname }}
+  environment:
+    NB_INTERFACE_NAME: nb0
+  register: netbird_up
+  changed_when: netbird_up.rc == 0
+  failed_when: false
+  when: "'Connected' not in netbird_current_status.stdout"
+
+- name: Set VPN enrolled fact
+  set_fact:
+    netbird_enrolled: >-
+      {{ 'Connected' in netbird_current_status.stdout or
+         (netbird_up is defined and netbird_up.rc is defined and netbird_up.rc == 0) }}
+
+- name: Warn if VPN enrollment failed
+  debug:
+    msg: "NetBird enrollment failed — run netbird-init.yml first, then re-run bootstrap."
+  when: not netbird_enrolled
+
+- name: Wait for nb0 interface to be available
+  wait_for:
+    timeout: 30
+  delegate_to: localhost
+  become: false
+  when: netbird_enrolled
+
+- name: Verify VPN connection
+  command: netbird status
+  register: netbird_status
+  changed_when: false
+  when: netbird_enrolled
