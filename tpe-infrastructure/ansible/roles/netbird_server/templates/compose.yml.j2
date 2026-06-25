@@ -84,10 +84,8 @@ services:
     networks:
       - netbird
     ports:
-      - "{{ ansible_host }}:443:443"
-      - "{{ vpn_ip }}:443:443"
-      - "{{ ansible_host }}:8080:8080"
-      - "{{ vpn_ip }}:8080:8080"
+      - "443:443"
+      - "8080:8080"
     volumes:
       - caddy_data:/data
       - caddy_config:/config
