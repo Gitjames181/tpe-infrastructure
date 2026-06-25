@@ -20,7 +20,7 @@ services:
     networks:
       - netbird
     ports:
-      - "127.0.0.1:8090:80"
+      - "8090:80"
     volumes:
       - netbird_management:/var/lib/netbird
       - {{ netbird_server_dir }}/management.json:/etc/netbird/management.json

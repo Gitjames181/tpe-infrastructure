@@ -6,9 +6,9 @@
 # What it does:
 #   1. Installs Docker on tpe-px1
 #   2. Deploys self-hosted NetBird management stack on tpe-px1
-#   3. Opens bootstrap firewall ports on tpe-px1 (443, 3478, 10000, TURN range)
-#   4. Generates a reusable setup key via the management API
-#   5. Enrolls all three servers against the self-hosted management
+#   3. Opens bootstrap firewall ports on tpe-px1 — SSH allowed from anywhere
+#      so we never lock ourselves out before VPN is up
+#   4. Enrolls all three servers against the self-hosted management via HTTP
 #
 # After this playbook, run bootstrap.yml — VPN will be active and SSH locks
 # down to VPN only.
@@ -27,6 +27,13 @@
     - ../vars/vault.yml
 
   tasks:
+    - name: Allow SSH from anywhere during bootstrap window
+      ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+        comment: "SSH — bootstrap window (locked to VPN by bootstrap.yml)"
+
     - name: Open bootstrap firewall ports on tpe-px1
       ufw:
         rule: allow
@@ -36,6 +43,7 @@
       loop:
         - { port: "443",   proto: tcp, comment: "NetBird management — bootstrap window" }
         - { port: "8080",  proto: tcp, comment: "NetBird dashboard — bootstrap window" }
+        - { port: "8090",  proto: tcp, comment: "NetBird management HTTP — bootstrap window" }
         - { port: "10000", proto: tcp, comment: "NetBird signal — bootstrap window" }
         - { port: "3478",  proto: udp, comment: "NetBird STUN/TURN" }
         - { port: "49152:65535", proto: udp, comment: "NetBird TURN relay range" }
@@ -75,9 +83,8 @@
     - name: Enroll against self-hosted management
       command: >
         netbird up
-        --management-url https://{{ hostvars[groups['control'][0]]['ansible_host'] }}
+        --management-url http://{{ hostvars[groups['control'][0]]['ansible_host'] }}:8090
         --hostname {{ inventory_hostname }}
-        --management-insecure
       environment:
         NB_INTERFACE_NAME: nb0
       register: netbird_up
@@ -92,54 +99,3 @@
       failed_when: "'Connected' not in netbird_status.stdout"
       when: not ansible_check_mode
 
-# ── Step 3: Close public bootstrap ports on tpe-px1 ─────────────────────────
-- name: Lock down tpe-px1 bootstrap ports now that VPN is active
-  hosts: control
-  become: true
-  gather_facts: false
-
-  tasks:
-    - name: Remove public bootstrap access to management port
-      ufw:
-        rule: allow
-        port: "443"
-        proto: tcp
-        delete: true
-
-    - name: Remove public bootstrap access to dashboard port
-      ufw:
-        rule: allow
-        port: "8080"
-        proto: tcp
-        delete: true
-
-    - name: Remove public bootstrap access to signal port
-      ufw:
-        rule: allow
-        port: "10000"
-        proto: tcp
-        delete: true
-
-    - name: Allow NetBird management from VPN only
-      ufw:
-        rule: allow
-        src: "172.20.0.0/16"
-        port: "443"
-        proto: tcp
-        comment: "NetBird management — VPN only"
-
-    - name: Allow NetBird dashboard from VPN only
-      ufw:
-        rule: allow
-        src: "172.20.0.0/16"
-        port: "8080"
-        proto: tcp
-        comment: "NetBird dashboard — VPN only"
-
-    - name: Allow NetBird signal from VPN only
-      ufw:
-        rule: allow
-        src: "172.20.0.0/16"
-        port: "10000"
-        proto: tcp
-        comment: "NetBird signal — VPN only"
