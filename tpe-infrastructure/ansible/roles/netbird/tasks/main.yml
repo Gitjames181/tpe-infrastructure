@@ -29,7 +29,6 @@
   command: >
     netbird up
     --management-url {{ netbird_management_url }}
-    --setup-key {{ vault_netbird_setup_key }}
     --hostname {{ inventory_hostname }}
   environment:
     NB_INTERFACE_NAME: nb0

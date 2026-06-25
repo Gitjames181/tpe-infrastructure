@@ -35,6 +35,7 @@
     project_name: netbird
     pull: missing
     state: present
+  when: not ansible_check_mode
 
 - name: Wait for management API to be healthy
   uri:
@@ -45,6 +46,7 @@
   until: netbird_api.status in [200, 401]
   retries: 20
   delay: 10
+  when: not ansible_check_mode
 
 - name: Generate NetBird setup key via API
   uri:
@@ -62,7 +64,9 @@
       usage_limit: 0
     status_code: 201
   register: netbird_key_response
+  when: not ansible_check_mode
 
 - name: Set setup key fact
   set_fact:
     netbird_generated_setup_key: "{{ netbird_key_response.json.key }}"
+  when: not ansible_check_mode

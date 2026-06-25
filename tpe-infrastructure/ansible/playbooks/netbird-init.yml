@@ -63,18 +63,20 @@
         curl -fsSL https://pkgs.netbird.io/install.sh | sh
       args:
         creates: /usr/bin/netbird
+      when: not ansible_check_mode
 
     - name: Ensure NetBird service is started
       systemd:
         name: netbird
         enabled: true
         state: started
+      when: not ansible_check_mode
 
     - name: Enroll against self-hosted management
       command: >
         netbird up
         --management-url https://{{ hostvars[groups['control'][0]]['ansible_host'] }}
-        --setup-key {{ hostvars[groups['control'][0]]['netbird_generated_setup_key'] }}
+        --setup-key {{ hostvars[groups['control'][0]]['netbird_generated_setup_key'] | default('check-mode') }}
         --hostname {{ inventory_hostname }}
         --management-insecure
       environment:
@@ -82,12 +84,14 @@
       register: netbird_up
       changed_when: netbird_up.rc == 0
       failed_when: netbird_up.rc != 0 and 'already connected' not in netbird_up.stderr | default('')
+      when: not ansible_check_mode
 
     - name: Verify VPN connection
       command: netbird status
       register: netbird_status
       changed_when: false
       failed_when: "'Connected' not in netbird_status.stdout"
+      when: not ansible_check_mode
 
 # ── Step 3: Close public bootstrap ports on tpe-px1 ─────────────────────────
 - name: Lock down tpe-px1 bootstrap ports now that VPN is active
