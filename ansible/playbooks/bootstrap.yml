@@ -26,3 +26,15 @@
     - fail2ban
     - crowdsec
     - netdata
+
+  post_tasks:
+    # Confirm WireGuard tunnel is still connected after UFW reset.
+    - name: Verify VPN tunnel is still connected after UFW reset
+      command: netbird status
+      register: netbird_final_status
+      changed_when: false
+      failed_when: "'Connected' not in netbird_final_status.stdout"
+      retries: 6
+      delay: 5
+      until: "'Connected' in netbird_final_status.stdout"
+      when: not ansible_check_mode

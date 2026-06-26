@@ -2,7 +2,8 @@
 # =============================================================================
 # PLAYBOOK: tpe-px1-rmt1.yml
 # Compute / Runtime — Komodo Periphery, Docker, Control Stack host
-# Run over VPN IP (100.64.2.1) after bootstrap is complete.
+# Connects via public IP (ansible_host in inventory). vpn_ip fact is used
+# only for config templates and firewall rules, not as the SSH target.
 #
 # Usage:
 #   ansible-playbook playbooks/tpe-px1-rmt1.yml
@@ -12,9 +13,6 @@
   hosts: compute
   become: true
   gather_facts: true
-
-  vars:
-    ansible_host: "{{ vpn_ip }}"
 
   pre_tasks:
     - name: Load encrypted vault variables
@@ -29,6 +27,7 @@
     - crowdsec
     - netdata
     - docker
+    - tpe_agent
     - komodo_periphery
 
   tasks:
@@ -43,3 +42,15 @@
         src: ../../stacks/control/.env.j2
         dest: /opt/stacks/control/.env
         mode: '0600'
+
+  post_tasks:
+    - name: Lock down SSH — disable TCP forwarding after all file transfers complete
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^AllowTcpForwarding'
+        line: 'AllowTcpForwarding no'
+        insertafter: 'X11Forwarding no'
+      notify: restart sshd
+
+    - name: Flush handlers
+      meta: flush_handlers

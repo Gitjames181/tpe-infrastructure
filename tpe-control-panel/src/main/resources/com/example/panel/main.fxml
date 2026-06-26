@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?import javafx.scene.layout.*?>
+<?import javafx.scene.control.*?>
+<BorderPane xmlns:fx="http://javafx.com/fxml/1"
+            fx:controller="com.example.panel.ui.MainController"
+            fx:id="rootPane">
+  <top>
+    <MenuBar>
+      <Menu text="File">
+        <MenuItem text="Settings" onAction="#openSettings"/>
+      </Menu>
+    </MenuBar>
+  </top>
+  <center>
+    <TabPane tabClosingPolicy="UNAVAILABLE">
+      <Tab text="Docker">
+        <fx:include source="docker-tab.fxml" fx:id="dockerTab"/>
+      </Tab>
+      <Tab text="Komodo">
+        <fx:include source="komodo-tab.fxml" fx:id="komodoTab"/>
+      </Tab>
+      <Tab text="Metrics">
+        <fx:include source="metrics-tab.fxml" fx:id="metricsTab"/>
+      </Tab>
+    </TabPane>
+  </center>
+  <bottom>
+    <VBox fx:id="statusBarContainer"
+          style="-fx-border-color: #30363d; -fx-border-width: 1 0 0 0;"/>
+  </bottom>
+</BorderPane>

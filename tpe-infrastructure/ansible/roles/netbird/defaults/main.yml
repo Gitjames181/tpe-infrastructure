@@ -1,4 +1,0 @@
----
-# roles/netbird/defaults/main.yml
-# Management URL points to self-hosted NetBird server on tpe-px1
-netbird_management_url: "https://netbird.tpe-px1.internal:443"

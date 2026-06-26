@@ -360,3 +360,35 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - authentik_media:/media
       - authentik_certs:/certs
+
+# =============================================================================
+# TPE AGENT — Spring Boot proxy for Docker / Komodo / Netdata
+# Build: cd tpe-agent && mvn clean package -DskipTests && docker build -t tpe-agent:1.0.0 .
+# =============================================================================
+
+  tpe-agent:
+    image: tpe-agent:1.0.0
+    container_name: tpe-agent
+    restart: unless-stopped
+    networks:
+      - control
+    ports:
+      - "${HOST_IP}:8082:8080"
+    environment:
+      SPRING_APPLICATION_JSON: >
+        {
+          "agent.api-key": "${AGENT_API_KEY}",
+          "komodo.base-url": "${KOMODO_BASE_URL}",
+          "komodo.api-key": "${KOMODO_API_KEY}",
+          "komodo.api-secret": "${KOMODO_API_SECRET}",
+          "netdata.base-url": "${NETDATA_BASE_URL}",
+          "netdata.token": "${NETDATA_TOKEN}"
+        }
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s

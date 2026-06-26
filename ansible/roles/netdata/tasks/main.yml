@@ -7,10 +7,10 @@
 # CrowdSec metrics collected via Prometheus endpoint.
 # =============================================================================
 
-- name: Install Netdata via kickstart script
+- name: Install Netdata via kickstart script (stable channel)
   shell: |
     curl https://get.netdata.cloud/kickstart.sh > /tmp/netdata-kickstart.sh
-    sh /tmp/netdata-kickstart.sh --non-interactive --dont-start-it
+    sh /tmp/netdata-kickstart.sh --non-interactive --dont-start-it --stable-channel --disable-telemetry
   args:
     creates: /usr/sbin/netdata
 

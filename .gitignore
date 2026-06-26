@@ -11,6 +11,17 @@ terraform/terraform.tfstate
 terraform/terraform.tfstate.backup
 terraform/.terraform.lock.hcl
 
+# Maven build artifacts
+target/
+dependency-reduced-pom.xml
+
+# Stray binaries / archives
+*.deb
+*.zip
+
+# Nested duplicate directory
+tpe-infrastructure/
+
 # OS
 .DS_Store
 *.swp

@@ -1,6 +1,0 @@
----
-- name: restart crowdsec
-  systemd:
-    name: crowdsec
-    state: restarted
-  when: not ansible_check_mode

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?import javafx.scene.layout.*?>
+<?import javafx.scene.control.*?>
+<VBox xmlns:fx="http://javafx.com/fxml/1"
+      spacing="8"
+      style="-fx-padding: 10;"
+      fx:controller="com.example.panel.ui.DockerTabController">
+  <HBox spacing="8">
+    <Button text="Refresh" onAction="#onRefresh"/>
+  </HBox>
+  <TableView fx:id="containerTable" VBox.vgrow="ALWAYS">
+    <columns>
+      <TableColumn fx:id="colId"     text="ID"     prefWidth="110"/>
+      <TableColumn fx:id="colName"   text="Name"   prefWidth="210"/>
+      <TableColumn fx:id="colImage"  text="Image"  prefWidth="260"/>
+      <TableColumn fx:id="colStatus" text="Status" prefWidth="170"/>
+      <TableColumn fx:id="colState"  text="State"  prefWidth="110"/>
+    </columns>
+  </TableView>
+</VBox>

@@ -65,13 +65,12 @@
     proto: udp
     comment: "NetBird TURN relay range"
 
-- name: Allow SSH from VPN subnet only
+- name: Allow SSH from anywhere
   ufw:
     rule: allow
-    src: "100.64.0.0/10"
     port: "22"
     proto: tcp
-    comment: "SSH — VPN only"
+    comment: "SSH — key-only auth, protected by fail2ban + CrowdSec"
 
 - name: Allow Netdata from VPN subnet only
   ufw:

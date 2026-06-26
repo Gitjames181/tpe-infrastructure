@@ -91,7 +91,6 @@
       PermitRootLogin prohibit-password
       MaxAuthTries 3
       X11Forwarding no
-      AllowTcpForwarding no
       ClientAliveInterval 300
       ClientAliveCountMax 2
       LoginGraceTime 30

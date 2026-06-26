@@ -4,6 +4,13 @@
 # Community-powered IDS. Analyses logs, bans malicious IPs via UFW bouncer.
 # Exposes Prometheus metrics on localhost:6060 for Netdata integration.
 # Set and forget — community blocklist updates automatically.
+#
+# Port note: CrowdSec LAPI uses 8081 across all servers.
+# The default 8080 conflicts with the NetBird Caddy container on tpe-px1.
+# Using 8081 everywhere keeps the role uniform with no per-host conditionals.
+# Both config.yaml (listen_uri) AND local_api_credentials.yaml (url) must be
+# updated together — the embedded agent uses the credentials file to reach its
+# own LAPI on startup; mismatched ports cause the service to exit immediately.
 # =============================================================================
 
 - name: Add CrowdSec apt repository
@@ -12,13 +19,97 @@
   args:
     creates: /etc/apt/sources.list.d/crowdsec_crowdsec.list
 
-- name: Install CrowdSec and firewall bouncer
+# Install crowdsec alone first so we can reconfigure ports before it binds.
+# The bouncer post-install script registers against the live LAPI, so it must
+# run after CrowdSec is already up on the correct port.
+- name: Install CrowdSec
   apt:
-    name:
-      - crowdsec
-      - crowdsec-firewall-bouncer-iptables
+    name: crowdsec
     state: present
     update_cache: true
+  when: not ansible_check_mode
+
+# config.yaml: move the LAPI server listen address off default 8080.
+- name: Set CrowdSec LAPI listen URI to port 8081
+  lineinfile:
+    path: /etc/crowdsec/config.yaml
+    regexp: '^(\s+listen_uri:)\s+.*'
+    line: '\1 127.0.0.1:8081'
+    backrefs: yes
+  when: not ansible_check_mode
+
+# local_api_credentials.yaml: the embedded crowdsec agent uses this file to
+# connect to its own LAPI. Must match listen_uri or the service exits on start.
+- name: Set CrowdSec agent credentials URL to port 8081
+  lineinfile:
+    path: /etc/crowdsec/local_api_credentials.yaml
+    regexp: '^url:'
+    line: 'url: http://127.0.0.1:8081'
+  when: not ansible_check_mode
+
+- name: Enable CrowdSec Prometheus metrics for Netdata
+  lineinfile:
+    path: /etc/crowdsec/config.yaml
+    regexp: '^(\s+enabled:)\s+(true|false)'
+    line: '\1 true'
+    backrefs: yes
+  when: not ansible_check_mode
+
+- name: Set Prometheus listen address
+  lineinfile:
+    path: /etc/crowdsec/config.yaml
+    regexp: '^(\s+listen_addr:)\s+.*'
+    line: '\1 127.0.0.1'
+    backrefs: yes
+  when: not ansible_check_mode
+
+- name: Set Prometheus listen port
+  lineinfile:
+    path: /etc/crowdsec/config.yaml
+    regexp: '^(\s+listen_port:)\s+.*'
+    line: '\1 6060'
+    backrefs: yes
+  when: not ansible_check_mode
+
+# Clear any failed state left by the post-install service start attempt
+# (happens on tpe-px1 where 8080 is held by the NetBird Caddy container).
+- name: Clear CrowdSec failed state from post-install
+  command: systemctl reset-failed crowdsec
+  ignore_errors: true
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Start CrowdSec on port 8081
+  systemd:
+    name: crowdsec
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Wait for CrowdSec LAPI to be ready on port 8081
+  wait_for:
+    host: 127.0.0.1
+    port: 8081
+    timeout: 30
+  when: not ansible_check_mode
+
+# Install bouncer now that CrowdSec is running on 8081 so the post-install
+# registration script connects to the correct LAPI port.
+- name: Install CrowdSec firewall bouncer
+  apt:
+    name: crowdsec-firewall-bouncer-iptables
+    state: present
+  when: not ansible_check_mode
+
+# The bouncer package writes api_url based on what it discovers at install
+# time, but force 8081 explicitly to be safe.
+- name: Set firewall bouncer API URL to port 8081
+  lineinfile:
+    path: /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml
+    regexp: '^api_url:'
+    line: 'api_url: http://127.0.0.1:8081'
+  notify: restart crowdsec-bouncer
   when: not ansible_check_mode
 
 - name: Install SSH and Linux system collections
@@ -27,34 +118,6 @@
     - cscli collections install crowdsecurity/sshd
     - cscli collections install crowdsecurity/linux
   ignore_errors: true
-
-- name: Enable CrowdSec Prometheus metrics for Netdata
-  lineinfile:
-    path: /etc/crowdsec/config.yaml
-    regexp: '^\s*enabled:\s*(true|false)'
-    line: "  enabled: true"
-    insertafter: '^prometheus:'
-    backrefs: false
-  notify: restart crowdsec
-  when: not ansible_check_mode
-
-- name: Set Prometheus listen address
-  lineinfile:
-    path: /etc/crowdsec/config.yaml
-    regexp: '^\s*listen_addr:'
-    line: "  listen_addr: 127.0.0.1"
-    insertafter: '^prometheus:'
-  notify: restart crowdsec
-  when: not ansible_check_mode
-
-- name: Set Prometheus listen port
-  lineinfile:
-    path: /etc/crowdsec/config.yaml
-    regexp: '^\s*listen_port:'
-    line: "  listen_port: 6060"
-    insertafter: '^prometheus:'
-  notify: restart crowdsec
-  when: not ansible_check_mode
 
 - name: Ensure CrowdSec is started and enabled
   systemd:

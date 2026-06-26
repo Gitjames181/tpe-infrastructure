@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?import javafx.scene.layout.*?>
+<?import javafx.scene.control.*?>
+<ScrollPane xmlns:fx="http://javafx.com/fxml/1"
+            fitToWidth="true"
+            fx:controller="com.example.panel.ui.MetricsTabController">
+  <GridPane fx:id="metricsGrid"
+            hgap="40"
+            vgap="6"
+            style="-fx-padding: 10;"/>
+</ScrollPane>

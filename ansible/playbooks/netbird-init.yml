@@ -123,5 +123,15 @@
       failed_when: "'Connected' not in netbird_status.stdout"
       when: not ansible_check_mode
 
-    # vpn_ip is defined as a static inventory host_var — no discovery needed
+    # Discover the IP actually assigned by this management instance.
+    # NetBird assigns from a CGNAT pool dynamically — it differs on every fresh
+    # management DB. The inventory vpn_ip is a placeholder; this fact overrides
+    # it for all subsequent plays in the same deploy run.
+    - name: Set vpn_ip fact from NetBird assigned address
+      set_fact:
+        vpn_ip: "{{ netbird_status.stdout | regex_search('NetBird IP:\\s+(\\S+?)/', '\\1') | first }}"
+      when:
+        - not ansible_check_mode
+        - netbird_status.stdout is defined
+        - "'NetBird IP:' in netbird_status.stdout"
 

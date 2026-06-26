@@ -18,7 +18,10 @@
     set -e
     WALG_VERSION=$(curl -s https://api.github.com/repos/wal-g/wal-g/releases/latest | grep tag_name | cut -d'"' -f4)
     UBUNTU_VERSION=$(lsb_release -rs)
-    TARBALL="wal-g-pg-ubuntu-${UBUNTU_VERSION}-amd64.tar.gz"
+    # WAL-G uses aarch64 for ARM, amd64 for x86 — map from dpkg arch names
+    DPKG_ARCH=$(dpkg --print-architecture)
+    if [ "$DPKG_ARCH" = "arm64" ]; then ARCH="aarch64"; else ARCH="$DPKG_ARCH"; fi
+    TARBALL="wal-g-pg-${UBUNTU_VERSION}-${ARCH}.tar.gz"
     curl -fsSL "https://github.com/wal-g/wal-g/releases/download/${WALG_VERSION}/${TARBALL}" \
       -o /tmp/walg.tar.gz
     tar xz -C /tmp/ -f /tmp/walg.tar.gz

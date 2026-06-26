@@ -1,8 +1,0 @@
----
-netbird_server_dir: /opt/netbird
-netbird_signal_port: 10000
-netbird_management_port: 443
-netbird_dashboard_port: 8080
-netbird_turn_port: 3478
-netbird_turn_min_port: 49152
-netbird_turn_max_port: 65535

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?import javafx.scene.layout.*?>
+<?import javafx.scene.control.*?>
+<VBox xmlns:fx="http://javafx.com/fxml/1"
+      spacing="8"
+      style="-fx-padding: 10;"
+      fx:controller="com.example.panel.ui.KomodoTabController">
+  <HBox spacing="8">
+    <Button fx:id="btnGetDeployment" text="GetDeployment" onAction="#onGetDeployment"/>
+    <Button fx:id="btnDeployStack"   text="DeployStack"   onAction="#onDeployStack"/>
+  </HBox>
+  <TextArea fx:id="resultArea"
+            editable="false"
+            VBox.vgrow="ALWAYS"
+            style="-fx-font-family: 'Monospace'; -fx-font-size: 12px;"
+            promptText="Response will appear here..."/>
+</VBox>

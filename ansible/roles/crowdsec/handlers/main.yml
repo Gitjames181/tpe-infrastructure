@@ -4,3 +4,9 @@
     name: crowdsec
     state: restarted
   when: not ansible_check_mode
+
+- name: restart crowdsec-bouncer
+  systemd:
+    name: crowdsec-firewall-bouncer
+    state: restarted
+  when: not ansible_check_mode

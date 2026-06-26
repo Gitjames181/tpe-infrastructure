@@ -2,7 +2,8 @@
 # =============================================================================
 # PLAYBOOK: tpe-dbx1.yml
 # Database Server — Postgres, Redis, WAL-G, pgBouncer
-# Run over VPN IP (100.64.3.1) after bootstrap is complete.
+# Connects via public IP (ansible_host in inventory). vpn_ip fact is used
+# only for config templates and firewall rules, not as the SSH target.
 #
 # Usage:
 #   ansible-playbook playbooks/tpe-dbx1.yml
@@ -12,9 +13,6 @@
   hosts: database
   become: true
   gather_facts: true
-
-  vars:
-    ansible_host: "{{ vpn_ip }}"
 
   pre_tasks:
     - name: Load encrypted vault variables
@@ -32,3 +30,15 @@
     - postgres
     - redis
     - walg
+
+  post_tasks:
+    - name: Lock down SSH — disable TCP forwarding after all file transfers complete
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^AllowTcpForwarding'
+        line: 'AllowTcpForwarding no'
+        insertafter: 'X11Forwarding no'
+      notify: restart sshd
+
+    - name: Flush handlers
+      meta: flush_handlers

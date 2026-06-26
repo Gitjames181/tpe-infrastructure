@@ -1,0 +1,4 @@
+.git
+target/*.original
+src/test
+*.md
