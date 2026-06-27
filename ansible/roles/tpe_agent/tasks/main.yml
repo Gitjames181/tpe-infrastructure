@@ -30,12 +30,11 @@
   command: mvn clean package -DskipTests
   args:
     chdir: /opt/tpe-agent
-    creates: /opt/tpe-agent/target/tpe-agent-1.0.0.jar
 
-- name: Check tpe-agent Docker image exists
-  community.docker.docker_image_info:
-    name: tpe-agent:1.0.0
-  register: tpe_agent_image
+- name: Get docker group GID
+  command: getent group docker
+  register: docker_group_entry
+  changed_when: false
 
 - name: Build tpe-agent Docker image
   community.docker.docker_image:
@@ -43,6 +42,8 @@
     tag: "1.0.0"
     build:
       path: /opt/tpe-agent
+      buildargs:
+        DOCKER_GID: "{{ docker_group_entry.stdout.split(':')[2] }}"
     source: build
+    force_source: true
     state: present
-  when: tpe_agent_image.images | length == 0

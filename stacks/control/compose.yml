@@ -372,8 +372,10 @@ services:
     restart: unless-stopped
     networks:
       - control
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
-      - "${HOST_IP}:8082:8080"
+      - "0.0.0.0:8082:8080"
     environment:
       AGENT_API_KEY: "${AGENT_API_KEY}"
       KOMODO_BASE_URL: "${KOMODO_BASE_URL}"
