@@ -42,7 +42,7 @@
     tag: "1.0.0"
     build:
       path: /opt/tpe-agent
-      buildargs:
+      args:
         DOCKER_GID: "{{ docker_group_entry.stdout.split(':')[2] }}"
     source: build
     force_source: true
