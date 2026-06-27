@@ -375,12 +375,12 @@ services:
     ports:
       - "${HOST_IP}:8082:8080"
     environment:
-      SPRING_APPLICATION_JSON: >
-        {
-          "agent": {"api-key": "${AGENT_API_KEY}"},
-          "komodo": {"base-url": "${KOMODO_BASE_URL}", "api-key": "${KOMODO_API_KEY}", "api-secret": "${KOMODO_API_SECRET}"},
-          "netdata": {"base-url": "${NETDATA_BASE_URL}", "token": "${NETDATA_TOKEN}"}
-        }
+      AGENT_API_KEY: "${AGENT_API_KEY}"
+      KOMODO_BASE_URL: "${KOMODO_BASE_URL}"
+      KOMODO_API_KEY: "${KOMODO_API_KEY}"
+      KOMODO_API_SECRET: "${KOMODO_API_SECRET}"
+      NETDATA_BASE_URL: "${NETDATA_BASE_URL}"
+      NETDATA_TOKEN: "${NETDATA_TOKEN}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
