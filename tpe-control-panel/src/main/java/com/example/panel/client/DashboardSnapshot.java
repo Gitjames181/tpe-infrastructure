@@ -7,9 +7,11 @@ import java.util.Map;
 
 /**
  * Aggregated result of a single polling cycle.
- * Either field may be null if that endpoint failed — the UI shows partial data rather than nothing.
+ * Either data field may be null if that endpoint failed; the corresponding error field holds the reason.
  */
 public record DashboardSnapshot(
     List<ContainerDto> containers,
-    Map<String, Object> metrics
+    Map<String, Object> metrics,
+    String containerError,
+    String metricsError
 ) {}

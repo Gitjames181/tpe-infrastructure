@@ -36,6 +36,10 @@ public class DockerTabController implements Initializable {
         containerTable.setPlaceholder(new Label("Waiting for data..."));
     }
 
+    private Runnable refreshCallback;
+
+    public void setRefreshCallback(Runnable r) { this.refreshCallback = r; }
+
     /** Called from MainController.onSucceeded — runs on the FX thread. */
     public void update(DashboardSnapshot snap) {
         if (snap == null || snap.containers() == null) return;
@@ -45,5 +49,6 @@ public class DockerTabController implements Initializable {
     @FXML
     private void onRefresh() {
         containerTable.setPlaceholder(new Label("Refreshing..."));
+        if (refreshCallback != null) refreshCallback.run();
     }
 }

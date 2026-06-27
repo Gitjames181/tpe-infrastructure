@@ -13,6 +13,8 @@ import javafx.util.Duration;
 import java.net.URL;
 import java.time.LocalTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.ResourceBundle;
 
 public class MainController implements Initializable {
@@ -50,7 +52,17 @@ public class MainController implements Initializable {
             DashboardSnapshot snap = poller.getValue();
             if (dockerTabController  != null) dockerTabController.update(snap);
             if (metricsTabController != null) metricsTabController.update(snap);
-            statusBar.setConnected("Updated " + LocalTime.now().truncatedTo(ChronoUnit.SECONDS));
+
+            List<String> errors = new ArrayList<>();
+            if (snap.containerError() != null) errors.add("containers: " + snap.containerError());
+            if (snap.metricsError()   != null) errors.add("metrics: "    + snap.metricsError());
+
+            String timestamp = "Updated " + LocalTime.now().truncatedTo(ChronoUnit.SECONDS);
+            if (errors.isEmpty()) {
+                statusBar.setConnected(timestamp);
+            } else {
+                statusBar.setError(timestamp + " — " + String.join("; ", errors));
+            }
         });
 
         poller.setOnFailed(e -> {
@@ -59,6 +71,10 @@ public class MainController implements Initializable {
         });
 
         poller.start();
+
+        if (dockerTabController != null) {
+            dockerTabController.setRefreshCallback(() -> poller.restart());
+        }
     }
 
     @FXML

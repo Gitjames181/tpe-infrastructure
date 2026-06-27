@@ -1,5 +1,5 @@
 # Secrets — never commit plaintext
-ansible/vars/vault.yml
+#ansible/vars/vault.yml
 terraform/terraform.tfvars
 **/.env
 **/*.key
@@ -20,7 +20,7 @@ dependency-reduced-pom.xml
 *.zip
 
 # Nested duplicate directory
-tpe-infrastructure/
+# tpe-infrastructure/
 
 # OS
 .DS_Store

@@ -62,14 +62,14 @@ public class AgentClient {
 
     /**
      * Fetches containers and metrics in one call for the ScheduledService poller.
-     * Partial failures return a snapshot with the available field populated and the other null.
+     * Partial failures return a snapshot with the error field set so the UI can surface the reason.
      */
     public DashboardSnapshot fetchSnapshot() {
-        List<ContainerDto> containers = null;
-        Map<String, Object> metrics   = null;
-        try { containers = listContainers(); } catch (Exception ignored) {}
-        try { metrics    = fetchMetrics();   } catch (Exception ignored) {}
-        return new DashboardSnapshot(containers, metrics);
+        List<ContainerDto> containers = null; String containerError = null;
+        Map<String, Object> metrics   = null; String metricsError   = null;
+        try { containers = listContainers(); } catch (Exception e) { containerError = e.getMessage(); }
+        try { metrics    = fetchMetrics();   } catch (Exception e) { metricsError   = e.getMessage(); }
+        return new DashboardSnapshot(containers, metrics, containerError, metricsError);
     }
 
     /**
