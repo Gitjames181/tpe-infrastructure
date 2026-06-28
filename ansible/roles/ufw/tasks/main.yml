@@ -27,20 +27,20 @@
     proto: udp
     comment: "NetBird WireGuard VPN"
 
-- name: Allow NetBird management API (peers connect to tpe-px1 management)
+- name: Allow HTTP (ACME challenge + HTTPS redirect)
   ufw:
     rule: allow
-    port: "8090"
+    port: "80"
     proto: tcp
-    comment: "NetBird management API"
+    comment: "HTTP — ACME challenge + redirect to HTTPS"
   when: inventory_hostname in groups['control']
 
-- name: Allow NetBird signal server (peers connect to tpe-px1 signal)
+- name: Allow HTTPS (NetBird management API + signal + dashboard)
   ufw:
     rule: allow
-    port: "10000"
+    port: "443"
     proto: tcp
-    comment: "NetBird signal server"
+    comment: "NetBird management API + signal + dashboard HTTPS"
   when: inventory_hostname in groups['control']
 
 - name: Allow NetBird relay server (peers connect to tpe-px1 relay)

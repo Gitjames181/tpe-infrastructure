@@ -1,0 +1,9 @@
+---
+- name: Restart netbird stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ netbird_server_dir }}"
+    project_name: netbird
+    pull: missing
+    state: present
+    recreate: always
+  when: not ansible_check_mode

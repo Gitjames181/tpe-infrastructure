@@ -31,14 +31,14 @@
     - technitium_dns
     - komodo_core
 
-  post_tasks:
-    - name: Lock down SSH — disable TCP forwarding after all file transfers complete
-      lineinfile:
-        path: /etc/ssh/sshd_config
-        regexp: '^AllowTcpForwarding'
-        line: 'AllowTcpForwarding no'
-        insertafter: 'X11Forwarding no'
-      notify: restart sshd
-
-    - name: Flush handlers
-      meta: flush_handlers
+  # post_tasks:
+  #   - name: Lock down SSH — disable TCP forwarding after all file transfers complete
+  #     lineinfile:
+  #       path: /etc/ssh/sshd_config
+  #       regexp: '^AllowTcpForwarding'
+  #       line: 'AllowTcpForwarding no'
+  #       insertafter: 'X11Forwarding no'
+  #     notify: restart sshd
+  # 
+  #   - name: Flush handlers
+  #     meta: flush_handlers

@@ -91,6 +91,8 @@
       PermitRootLogin prohibit-password
       MaxAuthTries 3
       X11Forwarding no
+      # AllowTcpForwarding enabled for VS Code Remote SSH and dynamic port forwarding
+      AllowTcpForwarding yes
       ClientAliveInterval 300
       ClientAliveCountMax 2
       LoginGraceTime 30

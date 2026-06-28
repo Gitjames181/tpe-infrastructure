@@ -2,12 +2,14 @@
 # =============================================================================
 # ROLE: netbird_server
 # Self-hosted NetBird management stack on tpe-px1.
-# Deploys management, signal, dashboard, TURN (coturn), and Caddy TLS.
+# Deploys management, signal, dashboard, TURN (coturn), and nginx TLS.
 # =============================================================================
 
-- name: Install sqlite3 (required by netbird-bootstrap.sh)
+- name: Install prerequisites
   apt:
-    name: sqlite3
+    name:
+      - sqlite3
+      - certbot
     state: present
     update_cache: false
 
@@ -22,18 +24,61 @@
     src: management.json.j2
     dest: "{{ netbird_server_dir }}/management.json"
     mode: '0640'
+  notify: Restart netbird stack
 
-- name: Deploy Caddyfile
+- name: Deploy self-signed cert script
   template:
-    src: Caddyfile.j2
-    dest: "{{ netbird_server_dir }}/Caddyfile"
+    src: selfsigned_cert.sh.j2
+    dest: "{{ netbird_server_dir }}/selfsigned_cert.sh"
+    mode: '0750'
+
+- name: Generate self-signed cert for port 8090
+  command: "{{ netbird_server_dir }}/selfsigned_cert.sh"
+  args:
+    creates: /etc/ssl/netbird/selfsigned.crt
+  when: not ansible_check_mode
+
+- name: Create certbot webroot
+  file:
+    path: /var/www/certbot
+    state: directory
+    mode: '0755'
+
+- name: Deploy certbot script
+  template:
+    src: certbot.sh.j2
+    dest: "{{ netbird_server_dir }}/certbot.sh"
+    mode: '0750'
+
+- name: Stop nginx if running (free port 80 for certbot standalone)
+  community.docker.docker_compose_v2:
+    project_src: "{{ netbird_server_dir }}"
+    project_name: netbird
+    services:
+      - netbird-nginx
+    state: stopped
+  ignore_errors: true
+  when: not ansible_check_mode
+
+- name: Issue Let's Encrypt cert if not present
+  command: "{{ netbird_server_dir }}/certbot.sh"
+  args:
+    creates: "/etc/letsencrypt/live/{{ netbird_domain }}/fullchain.pem"
+  when: not ansible_check_mode
+
+- name: Deploy nginx config
+  template:
+    src: nginx.conf.j2
+    dest: "{{ netbird_server_dir }}/nginx.conf"
     mode: '0644'
+  notify: Restart netbird stack
 
 - name: Deploy compose file
   template:
     src: compose.yml.j2
     dest: "{{ netbird_server_dir }}/compose.yml"
     mode: '0640'
+  notify: Restart netbird stack
 
 - name: Start NetBird management stack
   community.docker.docker_compose_v2:
@@ -43,13 +88,16 @@
     state: present
   when: not ansible_check_mode
 
+- name: Flush handlers (ensure stack is running/restarted before health check)
+  meta: flush_handlers
+
 - name: Wait for management API to be healthy
   uri:
-    url: "http://localhost:8090/api/users"
+    url: "https://{{ netbird_domain }}/api/users"
     status_code: [200, 401]
   register: netbird_api
   until: netbird_api.status in [200, 401]
-  retries: 20
+  retries: 30
   delay: 10
   when: not ansible_check_mode
 
@@ -113,10 +161,17 @@
 
 - name: Wait for management API after restart
   uri:
-    url: "http://localhost:8090/api/users"
+    url: "https://{{ netbird_domain }}/api/users"
     status_code: [200, 401]
   register: netbird_api_post
   until: netbird_api_post.status in [200, 401]
-  retries: 20
+  retries: 30
   delay: 10
   when: not ansible_check_mode
+
+- name: Add certbot renewal cron
+  cron:
+    name: certbot-renew
+    minute: "0"
+    hour: "3"
+    job: "certbot renew --quiet && docker exec netbird-nginx nginx -s reload"

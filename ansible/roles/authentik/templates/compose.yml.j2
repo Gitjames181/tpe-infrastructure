@@ -1,0 +1,100 @@
+# Authentik identity provider stack — tpe-px1
+networks:
+  authentik:
+    driver: bridge
+  netbird:
+    external: true
+    name: netbird_netbird
+
+volumes:
+  authentik_pg:
+  authentik_redis:
+  authentik_media:
+  authentik_certs:
+  authentik_templates:
+
+services:
+  authentik-db:
+    image: postgres:16-alpine
+    container_name: authentik-db
+    restart: unless-stopped
+    networks:
+      - authentik
+    volumes:
+      - authentik_pg:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: "{{ authentik_db_name }}"
+      POSTGRES_USER: "{{ authentik_db_user }}"
+      POSTGRES_PASSWORD: "{{ vault_authentik_db_password }}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U {{ authentik_db_user }}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  authentik-redis:
+    image: redis:7-alpine
+    container_name: authentik-redis
+    restart: unless-stopped
+    networks:
+      - authentik
+    command: --save 60 1 --loglevel warning
+    volumes:
+      - authentik_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:2024.12.3
+    container_name: authentik-server
+    restart: unless-stopped
+    command: server
+    networks:
+      - authentik
+      - netbird
+    volumes:
+      - authentik_media:/media
+      - authentik_certs:/certs
+      - authentik_templates:/templates
+    environment:
+      AUTHENTIK_REDIS__HOST: authentik-redis
+      AUTHENTIK_POSTGRESQL__HOST: authentik-db
+      AUTHENTIK_POSTGRESQL__USER: "{{ authentik_db_user }}"
+      AUTHENTIK_POSTGRESQL__NAME: "{{ authentik_db_name }}"
+      AUTHENTIK_POSTGRESQL__PASSWORD: "{{ vault_authentik_db_password }}"
+      AUTHENTIK_SECRET_KEY: "{{ vault_authentik_secret_key }}"
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+      AUTHENTIK_LOG_LEVEL: info
+    depends_on:
+      authentik-db:
+        condition: service_healthy
+      authentik-redis:
+        condition: service_healthy
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:2024.12.3
+    container_name: authentik-worker
+    restart: unless-stopped
+    command: worker
+    networks:
+      - authentik
+    volumes:
+      - authentik_media:/media
+      - authentik_certs:/certs
+      - authentik_templates:/templates
+    environment:
+      AUTHENTIK_REDIS__HOST: authentik-redis
+      AUTHENTIK_POSTGRESQL__HOST: authentik-db
+      AUTHENTIK_POSTGRESQL__USER: "{{ authentik_db_user }}"
+      AUTHENTIK_POSTGRESQL__NAME: "{{ authentik_db_name }}"
+      AUTHENTIK_POSTGRESQL__PASSWORD: "{{ vault_authentik_db_password }}"
+      AUTHENTIK_SECRET_KEY: "{{ vault_authentik_secret_key }}"
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    depends_on:
+      authentik-db:
+        condition: service_healthy
+      authentik-redis:
+        condition: service_healthy

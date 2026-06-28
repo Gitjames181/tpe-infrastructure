@@ -43,14 +43,20 @@
         dest: /opt/stacks/control/.env
         mode: '0600'
 
-  post_tasks:
-    - name: Lock down SSH — disable TCP forwarding after all file transfers complete
-      lineinfile:
-        path: /etc/ssh/sshd_config
-        regexp: '^AllowTcpForwarding'
-        line: 'AllowTcpForwarding no'
-        insertafter: 'X11Forwarding no'
-      notify: restart sshd
+    - name: Deploy control stack compose file
+      copy:
+        src: ../../stacks/control/compose.yml
+        dest: /opt/stacks/control/compose.yml
+        mode: '0640'
 
+    - name: Start tpe-agent container
+      community.docker.docker_compose_v2:
+        project_src: /opt/stacks/control
+        services:
+          - tpe-agent
+        state: present
+        pull: never
+
+  post_tasks:
     - name: Flush handlers
       meta: flush_handlers

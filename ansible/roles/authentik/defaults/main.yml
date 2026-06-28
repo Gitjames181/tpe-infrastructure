@@ -1,0 +1,7 @@
+---
+authentik_dir: /opt/authentik
+authentik_domain: "auth.{{ base_domain }}"
+authentik_db_name: authentik
+authentik_db_user: authentik
+authentik_pg_port: 5433
+authentik_redis_port: 6380

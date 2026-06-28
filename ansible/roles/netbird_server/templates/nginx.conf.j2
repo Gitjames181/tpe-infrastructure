@@ -1,0 +1,116 @@
+events {}
+
+http {
+    # ── Port 80 — ACME HTTP-01 challenge + redirect ──────────────────────────
+    server {
+        listen 80;
+        server_name {{ netbird_domain }};
+
+        location /.well-known/acme-challenge/ {
+            root /var/www/certbot;
+        }
+        location / {
+            return 301 https://{{ netbird_domain }}$request_uri;
+        }
+    }
+
+    # ── Port 443 — Let's Encrypt cert, SNI clients ───────────────────────────
+    server {
+        listen 443 ssl;
+        http2 on;
+        server_name {{ netbird_domain }};
+
+        ssl_certificate /etc/letsencrypt/live/{{ netbird_domain }}/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/{{ netbird_domain }}/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers HIGH:!aNULL:!MD5;
+
+        location /api/ {
+            proxy_pass http://netbird-management:80;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+        location /management.ManagementService/ {
+            grpc_pass grpc://netbird-management:80;
+        }
+        location /signalexchange.SignalExchange/ {
+            grpc_pass grpc://netbird-signal:80;
+        }
+        location /signal.SignalExchange/ {
+            grpc_pass grpc://netbird-signal:80;
+        }
+        location / {
+            proxy_pass http://netbird-dashboard:80;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+    }
+
+    # ── Port 8090 — self-signed cert, no-SNI bootstrap ───────────────────────
+    server {
+        listen 8090 ssl;
+        http2 on;
+        server_name _;
+
+        ssl_certificate /etc/ssl/netbird/selfsigned.crt;
+        ssl_certificate_key /etc/ssl/netbird/selfsigned.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers HIGH:!aNULL:!MD5;
+
+        location /api/ {
+            proxy_pass http://netbird-management:80;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+        location /management.ManagementService/ {
+            grpc_pass grpc://netbird-management:80;
+        }
+        location /signalexchange.SignalExchange/ {
+            grpc_pass grpc://netbird-signal:80;
+        }
+        location /signal.SignalExchange/ {
+            grpc_pass grpc://netbird-signal:80;
+        }
+        location / {
+            proxy_pass http://netbird-dashboard:80;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+    }
+
+    # ── Authentik OIDC provider ───────────────────────────────────────────────
+    # resolver + variable proxy_pass defers DNS resolution to request time,
+    # so nginx starts successfully even if authentik-server is not yet running.
+    server {
+        listen 443 ssl;
+        http2 on;
+        server_name auth.{{ base_domain }};
+
+        ssl_certificate /etc/letsencrypt/live/{{ netbird_domain }}/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/{{ netbird_domain }}/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers HIGH:!aNULL:!MD5;
+
+        resolver 127.0.0.11 valid=10s;
+        set $authentik_upstream authentik-server:9000;
+
+        location / {
+            proxy_pass http://$authentik_upstream;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+
+# ── Relay TLS — stream proxy (rels://) ───────────────────────────────────────
+# Relay runs on host network at :33081; nginx terminates TLS and forwards.
+stream {
+    server {
+        listen 33080 ssl;
+        ssl_certificate /etc/letsencrypt/live/{{ netbird_domain }}/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/{{ netbird_domain }}/privkey.pem;
+        proxy_pass 127.0.0.1:33081;
+    }
+}

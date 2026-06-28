@@ -1,0 +1,31 @@
+---
+- name: Create Authentik directory
+  file:
+    path: "{{ authentik_dir }}"
+    state: directory
+    mode: '0750'
+
+- name: Deploy Authentik compose
+  template:
+    src: compose.yml.j2
+    dest: "{{ authentik_dir }}/compose.yml"
+    mode: '0640'
+  notify: Restart Authentik stack
+
+- name: Start Authentik stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ authentik_dir }}"
+    project_name: authentik
+    pull: missing
+    state: present
+  when: not ansible_check_mode
+
+- name: Wait for Authentik server to be healthy
+  uri:
+    url: "http://authentik-server:9000/-/health/ready/"
+    status_code: 200
+  register: authentik_health
+  until: authentik_health.status == 200
+  retries: 30
+  delay: 10
+  when: not ansible_check_mode

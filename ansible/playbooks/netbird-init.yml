@@ -43,10 +43,9 @@
         proto: "{{ item.proto }}"
         comment: "{{ item.comment }}"
       loop:
-        - { port: "443",   proto: tcp, comment: "NetBird management — bootstrap window" }
-        - { port: "8080",  proto: tcp, comment: "NetBird dashboard — bootstrap window" }
-        - { port: "8090",  proto: tcp, comment: "NetBird management HTTP — bootstrap window" }
-        - { port: "10000", proto: tcp, comment: "NetBird signal — bootstrap window" }
+        - { port: "80",    proto: tcp, comment: "HTTP — ACME challenge + redirect to HTTPS" }
+        - { port: "443",   proto: tcp, comment: "NetBird dashboard/API/signal HTTPS" }
+        - { port: "33080", proto: tcp, comment: "NetBird relay (rels://) — NAT traversal" }
         - { port: "3478",  proto: udp, comment: "NetBird STUN/TURN" }
         - { port: "49152:65535", proto: udp, comment: "NetBird TURN relay range" }
 
@@ -57,6 +56,19 @@
   roles:
     - docker
     - netbird_server
+
+  post_tasks:
+    - name: Write setup key to project root for enrolling new devices
+      copy:
+        content: "{{ netbird_setup_key }}\n"
+        dest: "{{ playbook_dir }}/../../netbird-setup-key.txt"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+      run_once: true
+      when:
+        - not ansible_check_mode
+        - netbird_setup_key is defined
 
 # ── Step 2: Enroll all servers ───────────────────────────────────────────────
 - name: Enroll all servers in self-hosted NetBird
@@ -106,7 +118,7 @@
     - name: Enroll against self-hosted management
       command: >
         netbird up
-        --management-url http://{{ hostvars[groups['control'][0]]['ansible_host'] }}:8090
+        --management-url https://{{ hostvars[groups['control'][0]]['netbird_domain'] | default('px1.thrillingpursuit.org') }}
         --setup-key {{ hostvars[groups['control'][0]]['netbird_setup_key'] | default('check-mode') }}
         --hostname {{ inventory_hostname }}
       environment:

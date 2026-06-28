@@ -1,15 +1,15 @@
 # NetBird self-hosted management stack — tpe-px1
-# Management API + Signal + Dashboard + TURN + Caddy TLS
+# Management API + Signal + Dashboard + TURN + nginx TLS
 
 networks:
   netbird:
     driver: bridge
+  authentik_authentik:
+    external: true
 
 volumes:
   netbird_management:
   netbird_signal:
-  caddy_data:
-  caddy_config:
 
 services:
   # ── Management ──────────────────────────────────────────────────────────────
@@ -19,8 +19,6 @@ services:
     restart: unless-stopped
     networks:
       - netbird
-    ports:
-      - "8090:80"
     volumes:
       - netbird_management:/var/lib/netbird
       - {{ netbird_server_dir }}/management.json:/etc/netbird/management.json
@@ -31,8 +29,9 @@ services:
       - --log-file=console
       - --log-level=info
       - --disable-anonymous-metrics=true
-      - --single-account-mode-domain=netbird.tpe-px1.internal
-      - --dns-domain=netbird.tpe-px1.internal
+      - --single-account-mode-domain={{ netbird_domain }}
+      - --dns-domain={{ netbird_domain }}
+
   # ── Signal ───────────────────────────────────────────────────────────────────
   netbird-signal:
     image: netbirdio/signal:latest
@@ -40,8 +39,6 @@ services:
     restart: unless-stopped
     networks:
       - netbird
-    ports:
-      - "10000:80"
     volumes:
       - netbird_signal:/var/lib/netbird
     command:
@@ -57,12 +54,16 @@ services:
     networks:
       - netbird
     environment:
-      AUTH_AUDIENCE: netbird
-      AUTH_CLIENT_ID: netbird-client
-      NETBIRD_MGMT_API_ENDPOINT: https://{{ ansible_host }}
-      NETBIRD_MGMT_GRPC_API_ENDPOINT: https://{{ ansible_host }}
+      AUTH_AUDIENCE: "netbird"
+      AUTH_CLIENT_ID: "netbird"
+      AUTH_AUTHORITY: "https://auth.{{ base_domain }}/application/o/netbird/"
+      AUTH_SUPPORTED_SCOPES: "openid profile email offline_access api"
+      AUTH_USE_PKCE: "true"
+      NETBIRD_MGMT_API_ENDPOINT: "https://{{ netbird_domain }}"
+      NETBIRD_MGMT_GRPC_API_ENDPOINT: "https://{{ netbird_domain }}"
 
   # ── Relay (NetBird v0.73+ native relay for NAT traversal) ────────────────────
+  # Listens on :33081 (host network); nginx stream proxy terminates TLS on :33080.
   netbird-relay:
     image: netbirdio/relay:latest
     container_name: netbird-relay
@@ -70,8 +71,8 @@ services:
     network_mode: host
     environment:
       NB_LOG_LEVEL: info
-      NB_LISTEN_ADDRESS: ":33080"
-      NB_EXPOSED_ADDRESS: "rels://{{ ansible_host }}:33080"
+      NB_LISTEN_ADDRESS: ":33081"
+      NB_EXPOSED_ADDRESS: "rels://{{ netbird_domain }}:33080"
       NB_AUTH_SECRET: "{{ vault_netbird_turn_secret }}"
 
   # ── TURN / STUN (coturn — legacy NAT traversal fallback) ─────────────────────
@@ -86,25 +87,31 @@ services:
       - --relay-threads=4
       - --use-auth-secret
       - --static-auth-secret={{ vault_netbird_turn_secret }}
-      - --realm=netbird.tpe-px1.internal
+      - --realm={{ netbird_domain }}
       - --no-multicast-peers
       - --no-cli
       - --min-port={{ netbird_turn_min_port }}
       - --max-port={{ netbird_turn_max_port }}
 
-  # ── Caddy TLS ─────────────────────────────────────────────────────────────────
-  netbird-caddy:
-    image: caddy:2
-    container_name: netbird-caddy
+  # ── Nginx TLS proxy ───────────────────────────────────────────────────────
+  netbird-nginx:
+    image: nginx:alpine
+    container_name: netbird-nginx
     restart: unless-stopped
     networks:
       - netbird
+      - authentik_authentik
     ports:
+      - "80:80"
       - "443:443"
-      - "8080:8080"
+      - "8090:8090"
+      - "33080:33080"
     volumes:
-      - caddy_data:/data
-      - caddy_config:/config
-      - {{ netbird_server_dir }}/Caddyfile:/etc/caddy/Caddyfile:ro
+      - {{ netbird_server_dir }}/nginx.conf:/etc/nginx/nginx.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - /etc/ssl/netbird:/etc/ssl/netbird:ro
+      - /var/www/certbot:/var/www/certbot:ro
     depends_on:
       - netbird-management
+      - netbird-signal
+      - netbird-dashboard

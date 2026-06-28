@@ -21,13 +21,13 @@
     "TimeBasedCredentials": true
   },
   "Relay": {
-    "Addresses": ["rels://{{ ansible_host }}:33080"],
+    "Addresses": ["rels://{{ netbird_domain }}:33080"],
     "CredentialsTTL": "24h",
     "Secret": "{{ vault_netbird_turn_secret }}"
   },
   "Signal": {
-    "Proto": "http",
-    "URI": "{{ ansible_host }}:10000",
+    "Proto": "https",
+    "URI": "{{ netbird_domain }}:443",
     "Username": "",
     "Password": null
   },
@@ -37,11 +37,23 @@
     "CertFile": "",
     "CertKey": "",
     "AuthAudience": "netbird",
-    "AuthIssuer": "",
-    "AuthKeysLocation": "",
-    "OIDCConfigEndpoint": ""
+    "AuthIssuer": "https://auth.{{ base_domain }}/application/o/netbird/",
+    "AuthKeysLocation": "https://auth.{{ base_domain }}/application/o/netbird/jwks/",
+    "OIDCConfigEndpoint": "https://auth.{{ base_domain }}/application/o/netbird/.well-known/openid-configuration"
   },
   "IdpManagerConfig": null,
   "DeviceAuthorizationFlow": null,
-  "PKCEAuthorizationFlow": null
+  "PKCEAuthorizationFlow": {
+    "ProviderConfig": {
+      "ClientID": "netbird",
+      "ClientSecret": "",
+      "Domain": "auth.{{ base_domain }}",
+      "Audience": "netbird",
+      "TokenEndpoint": "https://auth.{{ base_domain }}/application/o/token/",
+      "AuthorizationEndpoint": "https://auth.{{ base_domain }}/application/o/authorize/",
+      "Scopes": ["openid", "profile", "email", "offline_access", "api"],
+      "UseIDToken": true,
+      "RedirectURLs": ["https://{{ netbird_domain }}/callback", "http://localhost:53000"]
+    }
+  }
 }
