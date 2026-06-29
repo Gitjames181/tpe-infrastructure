@@ -64,11 +64,14 @@ These require human action in a UI after `make deploy` completes:
    - Connect the `tpe-infrastructure` Git repo
    - Deploy `stacks/control/compose.yml` to start tpe-agent and APISix
 
-2. **NetBird nameserver policy** (dashboard → Settings → Nameservers → Add):
-   - Domain: `tpe`
-   - Nameserver IP: `100.99.176.239` (tpe-px1 VPN IP)
-   - Distribution groups: All
-   - This routes `.tpe` queries from all peers (including the operator laptop) to Technitium
+2. **Authentik — NetBird admin group** (`https://auth.thrillingpursuit.org`):
+   - Directory → Groups → Create: name `netbird-admins`
+   - Add `akadmin` (and any other operators) to this group
+   - Customization → Property Mappings → Create → Scope Mapping:
+     - Name: `netbird-groups`, Scope name: `groups`
+     - Expression: `return [group.name for group in request.user.ak_groups.all()]`
+   - Admin → Applications → netbird provider → Edit → Advanced → Additional scopes: add `netbird-groups`
+   - On next login, operators in `netbird-admins` automatically receive `admin` role in NetBird
 
 3. **Komodo API keypair**:
    - Generate an API key/secret in the Komodo UI
@@ -125,6 +128,7 @@ See each subdirectory's `README.md` for detailed documentation.
 - [ ] `dig @100.99.176.239 komodo.tpe` → returns `100.99.176.239`
 - [ ] `dig @100.99.176.239 db.tpe` → returns `100.67.52.37`
 - [ ] From any server: `dig komodo.tpe` → resolves (via resolv.conf)
+- [ ] From operator laptop: `netbird status` → `Nameservers: 1/1 Available`
 - [ ] From operator laptop: `dig komodo.tpe` → resolves (via NetBird nameserver policy)
 
 ### tpe-dbx1 (Database)

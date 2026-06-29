@@ -55,6 +55,7 @@ EXPIRES=$(in30d)
 NET_ID=$(new_uuid)
 POLICY_ID=$(new_uuid)
 RULE_ID=$(new_uuid)
+NS_GROUP_ID=$(new_uuid)
 
 # ── Seed data (schema already created by management's AutoMigrate) ────────────
 sqlite3 "$DB" <<SQL
@@ -85,7 +86,7 @@ INSERT INTO accounts (
     '[]',
     0, 86400000000000,
     0, 259200000000000,
-    0, 0, 0, '', '[]', 0,
+    0, 0, 1, 'groups', '[]', 0,
     'netbird.tpe-px1.internal', '', '',
     0, '[]', 0, 0, '', '[]',
     0, 'disabled', 0, '[]', 0, ''
@@ -125,6 +126,12 @@ VALUES ('$POLICY_ID', '$ACCOUNT_ID', 'Default', 'Allow all peers bidirectional',
 
 INSERT INTO policy_rules (id, policy_id, name, description, bidirectional, enabled, protocol, action, ports, port_ranges, sources, destinations)
 VALUES ('$RULE_ID', '$POLICY_ID', 'Default', 'Allow all peers', 1, 1, 'all', 'accept', '[]', '[]', '["$GROUP_ID"]', '["$GROUP_ID"]');
+
+-- Nameserver group: route .tpe queries to Technitium on tpe-px1 VPN IP
+INSERT INTO name_server_groups (id, account_id, name, description, name_servers, groups, "primary", domains, enabled, search_domains_enabled)
+VALUES ('$NS_GROUP_ID', '$ACCOUNT_ID', 'tpe-internal', 'Internal .tpe zone',
+    '[{"IP":"100.99.176.239","NSType":"udp","Port":53}]',
+    '["$GROUP_ID"]', 0, '["tpe"]', 1, 0);
 
 COMMIT;
 SQL
