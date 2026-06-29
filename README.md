@@ -77,7 +77,7 @@ These require human action in a UI after `make deploy` completes:
    - Complete initial setup at `/if/flow/initial-setup/` — set the admin password
    - Admin → Providers → Create → OAuth2/OpenID Provider:
      - Name: `netbird`, Client ID: `netbird`, Client type: **Public**
-     - Redirect URIs: `https://px1.thrillingpursuit.org/callback` and `http://localhost:53000`
+     - Redirect URIs: `https://px1.thrillingpursuit.org/callback`, `https://px1.thrillingpursuit.org/silent-callback`, and `http://localhost:53000`
      - Scopes: `openid`, `profile`, `email`, `offline_access`
    - Admin → Applications → Create → name `netbird`, select the provider above
    - Re-run the playbook to push the OIDC config into NetBird's `management.json`:
