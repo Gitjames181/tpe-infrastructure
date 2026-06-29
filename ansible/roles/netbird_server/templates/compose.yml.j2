@@ -59,6 +59,9 @@ services:
       AUTH_AUTHORITY: "https://auth.{{ base_domain }}/application/o/netbird/"
       AUTH_SUPPORTED_SCOPES: "openid profile email offline_access api"
       AUTH_USE_PKCE: "true"
+      AUTH_REDIRECT_URI: "https://{{ netbird_domain }}/callback"
+      AUTH_SILENT_REDIRECT_URI: "https://{{ netbird_domain }}/silent-callback"
+      USE_AUTH0: "false"
       NETBIRD_MGMT_API_ENDPOINT: "https://{{ netbird_domain }}"
       NETBIRD_MGMT_GRPC_API_ENDPOINT: "https://{{ netbird_domain }}"
 
