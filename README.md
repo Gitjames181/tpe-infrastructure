@@ -70,8 +70,18 @@ These require human action in a UI after `make deploy` completes:
 3. **Komodo API keypair**:
    - Generate an API key/secret in the Komodo UI
    - Update `vault_komodo_api_key` and `vault_komodo_api_secret` in the vault
-   - Re-run: `cd ansible && SOPS_AGE_KEY_FILE=~/.age/tpe.key ansible-playbook playbooks/tpe-px1-rmt1.yml`
+   - Re-run: `cd ansible && ansible-playbook playbooks/tpe-px1-rmt1.yml`
    - Restart tpe-agent container in Komodo
+
+4. **Authentik (SSO)** (`https://auth.thrillingpursuit.org`):
+   - Complete initial setup at `/if/flow/initial-setup/` — set the admin password
+   - Admin → Providers → Create → OAuth2/OpenID Provider:
+     - Name: `netbird`, Client ID: `netbird`, Client type: **Public**
+     - Redirect URIs: `https://px1.thrillingpursuit.org/callback` and `http://localhost:53000`
+     - Scopes: `openid`, `profile`, `email`, `offline_access`
+   - Admin → Applications → Create → name `netbird`, select the provider above
+   - Re-run the playbook to push the OIDC config into NetBird's `management.json`:
+     `cd ansible && ansible-playbook playbooks/tpe-px1.yml`
 
 ## Repository Structure
 
