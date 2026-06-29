@@ -111,6 +111,6 @@ stream {
         listen 33080 ssl;
         ssl_certificate /etc/letsencrypt/live/{{ netbird_domain }}/fullchain.pem;
         ssl_certificate_key /etc/letsencrypt/live/{{ netbird_domain }}/privkey.pem;
-        proxy_pass 127.0.0.1:33081;
+        proxy_pass host-gateway:33081;
     }
 }

@@ -101,6 +101,8 @@ services:
     networks:
       - netbird
       - authentik_authentik
+    extra_hosts:
+      - "host-gateway:host-gateway"
     ports:
       - "80:80"
       - "443:443"
