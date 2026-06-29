@@ -24,6 +24,51 @@
     state: present
     pull: always
 
+- name: Wait for Technitium API to be ready
+  uri:
+    url: "http://localhost:5380/api/user/login"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      username: admin
+      password: "{{ vault_technitium_admin_password }}"
+    status_code: [200]
+  register: technitium_login
+  until: technitium_login.status == 200
+  retries: 12
+  delay: 5
+
+- name: Set Technitium session token
+  set_fact:
+    technitium_token: "{{ technitium_login.json.token }}"
+
+- name: Create .tpe primary zone
+  uri:
+    url: "http://localhost:5380/api/zones/create"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      token: "{{ technitium_token }}"
+      zone: "{{ technitium_zone }}"
+      type: Primary
+    status_code: [200, 400]
+
+- name: Add A records for .tpe zone
+  uri:
+    url: "http://localhost:5380/api/zones/records/add"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      token: "{{ technitium_token }}"
+      domain: "{{ item.name }}.{{ technitium_zone }}"
+      zone: "{{ technitium_zone }}"
+      type: A
+      ipAddress: "{{ item.ip }}"
+      overwrite: "true"
+    status_code: [200]
+  loop: "{{ technitium_dns_records }}"
+  when: item.ip != "0.0.0.0"
+
 - name: Configure all servers to use internal DNS
   copy:
     dest: /etc/resolv.conf

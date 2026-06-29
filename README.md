@@ -64,8 +64,11 @@ These require human action in a UI after `make deploy` completes:
    - Connect the `tpe-infrastructure` Git repo
    - Deploy `stacks/control/compose.yml` to start tpe-agent and APISix
 
-2. **Technitium DNS** (`http://<tpe-px1-public-ip>:5380`):
-   - Add A records for internal services pointing to VPN IPs
+2. **NetBird nameserver policy** (dashboard → Settings → Nameservers → Add):
+   - Domain: `tpe`
+   - Nameserver IP: `100.99.176.239` (tpe-px1 VPN IP)
+   - Distribution groups: All
+   - This routes `.tpe` queries from all peers (including the operator laptop) to Technitium
 
 3. **Komodo API keypair**:
    - Generate an API key/secret in the Komodo UI
@@ -118,7 +121,11 @@ See each subdirectory's `README.md` for detailed documentation.
 - [ ] Komodo Core UI → `http://<public-ip>:9090`
 - [ ] `docker ps` → `komodo-mongo` running
 - [ ] Technitium DNS → `http://<public-ip>:5380`
-- [ ] `dig @<vpn-ip> google.com` returns results
+- [ ] `dig @100.99.176.239 google.com` → returns results (external forwarding)
+- [ ] `dig @100.99.176.239 komodo.tpe` → returns `100.99.176.239`
+- [ ] `dig @100.99.176.239 db.tpe` → returns `100.67.52.37`
+- [ ] From any server: `dig komodo.tpe` → resolves (via resolv.conf)
+- [ ] From operator laptop: `dig komodo.tpe` → resolves (via NetBird nameserver policy)
 
 ### tpe-dbx1 (Database)
 - [ ] `docker exec postgres pg_isready` → accepting connections
