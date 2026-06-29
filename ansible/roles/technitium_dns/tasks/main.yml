@@ -24,17 +24,25 @@
     state: present
     pull: always
 
+# Technitium must own 0.0.0.0:53. If NetBird grabbed it first (race on host network),
+# restart the container so it can rebind now that NetBird uses port 5053 instead.
+- name: Restart Technitium to ensure it owns 0.0.0.0:53
+  community.docker.docker_container:
+    name: technitium-dns
+    state: started
+    restart: true
+
 - name: Wait for Technitium API to be ready
   uri:
     url: "http://localhost:5380/api/user/login"
     method: POST
     body_format: form-urlencoded
     body:
-      username: admin
-      password: "{{ vault_technitium_admin_password }}"
+      user: admin
+      pass: "{{ vault_technitium_admin_password }}"
     status_code: [200]
   register: technitium_login
-  until: technitium_login.status == 200
+  until: technitium_login.json.status == "ok"
   retries: 12
   delay: 5
 
@@ -44,28 +52,32 @@
 
 - name: Create .tpe primary zone
   uri:
-    url: "http://localhost:5380/api/zones/create"
+    url: "http://localhost:5380/api/zones/create?token={{ technitium_token }}"
     method: POST
     body_format: form-urlencoded
     body:
-      token: "{{ technitium_token }}"
       zone: "{{ technitium_zone }}"
       type: Primary
-    status_code: [200, 400]
+    status_code: [200]
+  register: zone_create
+  failed_when:
+    - zone_create.json.status != "ok"
+    - "'Zone already exists' not in (zone_create.json.errorMessage | default(''))"
 
 - name: Add A records for .tpe zone
   uri:
-    url: "http://localhost:5380/api/zones/records/add"
+    url: "http://localhost:5380/api/zones/records/add?token={{ technitium_token }}"
     method: POST
     body_format: form-urlencoded
     body:
-      token: "{{ technitium_token }}"
       domain: "{{ item.name }}.{{ technitium_zone }}"
       zone: "{{ technitium_zone }}"
       type: A
       ipAddress: "{{ item.ip }}"
       overwrite: "true"
     status_code: [200]
+  register: record_add
+  failed_when: record_add.json.status != "ok"
   loop: "{{ technitium_dns_records }}"
   when: item.ip != "0.0.0.0"
 

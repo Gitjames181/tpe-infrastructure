@@ -30,6 +30,7 @@
     netbird up
     --management-url {{ netbird_management_url }}
     --hostname {{ inventory_hostname }}
+    {% if netbird_dns_resolver_address %}--dns-resolver-address {{ netbird_dns_resolver_address }}{% endif %}
   environment:
     NB_INTERFACE_NAME: nb0
   register: netbird_up
