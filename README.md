@@ -57,37 +57,86 @@ SSH is locked down (`AllowTcpForwarding no`) at the end of each server's play, a
 
 ## Post-Deploy Manual Steps
 
-These require human action in a UI after `make deploy` completes:
+These require human action in a UI after `make deploy` completes. Do them in order.
 
-1. **Komodo UI** (`http://<tpe-px1-public-ip>:9090`):
-   - Add tpe-px1-rmt1 as a server: use `<public-ip>:8120` + komodo passkey from vault
-   - Connect the `tpe-infrastructure` Git repo
-   - Deploy `stacks/control/compose.yml` to start tpe-agent and APISix
+### 1. Authentik — Initial setup (`https://auth.thrillingpursuit.org`)
 
-2. **Authentik — NetBird admin group** (`https://auth.thrillingpursuit.org`):
-   - Directory → Groups → Create: name `netbird-admins`
-   - Add `akadmin` (and any other operators) to this group
-   - Customization → Property Mappings → Create → Scope Mapping:
-     - Name: `netbird-groups`, Scope name: `groups`
-     - Expression: `return [group.name for group in request.user.ak_groups.all()]`
-   - Admin → Applications → netbird provider → Edit → Advanced → Additional scopes: add `netbird-groups`
-   - On next login, operators in `netbird-admins` automatically receive `admin` role in NetBird
+**a) Complete the setup wizard**
+- Go to `/if/flow/initial-setup/` and set the `akadmin` password
 
-3. **Komodo API keypair**:
-   - Generate an API key/secret in the Komodo UI
-   - Update `vault_komodo_api_key` and `vault_komodo_api_secret` in the vault
-   - Re-run: `cd ansible && ansible-playbook playbooks/tpe-px1-rmt1.yml`
-   - Restart tpe-agent container in Komodo
+**b) Create the NetBird OAuth2 provider**
+- Admin → Providers → Create → OAuth2/OpenID Provider
+  - Name: `netbird`
+  - Client ID: `netbird`
+  - Client type: **Public**
+  - Redirect URIs (one per line):
+    ```
+    https://px1.thrillingpursuit.org/callback
+    https://px1.thrillingpursuit.org/silent-callback
+    http://localhost:53000
+    ```
+  - Scopes: `openid`, `profile`, `email`, `offline_access`
+  - Signing key: any RSA key (create one if none exist)
+  - Under **Advanced** → Invalidation flow: select `default-provider-invalidation-flow`
 
-4. **Authentik (SSO)** (`https://auth.thrillingpursuit.org`):
-   - Complete initial setup at `/if/flow/initial-setup/` — set the admin password
-   - Admin → Providers → Create → OAuth2/OpenID Provider:
-     - Name: `netbird`, Client ID: `netbird`, Client type: **Public**
-     - Redirect URIs: `https://px1.thrillingpursuit.org/callback`, `https://px1.thrillingpursuit.org/silent-callback`, and `http://localhost:53000`
-     - Scopes: `openid`, `profile`, `email`, `offline_access`
-   - Admin → Applications → Create → name `netbird`, select the provider above
-   - Re-run the playbook to push the OIDC config into NetBird's `management.json`:
-     `cd ansible && ansible-playbook playbooks/tpe-px1.yml`
+**c) Create the NetBird application**
+- Admin → Applications → Create
+  - Name: `netbird`, Slug: `netbird`
+  - Provider: select `netbird` (created above)
+
+### 2. Authentik — NetBird admin group (`https://auth.thrillingpursuit.org`)
+
+This makes operators land as `admin` in the NetBird dashboard on first OIDC login.
+
+**a) Create the group**
+- Directory → Groups → Create: Name `netbird-admins`
+- Open the group → Members → Add: `akadmin` (add any other operators here too)
+
+**b) Create the groups scope mapping**
+- Customization → Property Mappings → Create → Scope Mapping
+  - Name: `netbird-groups`
+  - Scope name: `groups`
+  - Expression:
+    ```python
+    return [group.name for group in request.user.ak_groups.all()]
+    ```
+
+**c) Add the scope to the NetBird provider**
+- Admin → Applications → Providers → `netbird` → Edit
+- Advanced → Additional scopes: add `netbird-groups`
+- Save
+
+### 3. Komodo UI (`http://<tpe-px1-public-ip>:9090`)
+
+**a) Add the compute server**
+- Servers → Add Server
+  - Address: `<tpe-px1-rmt1-public-ip>:8120`
+  - Passkey: value of `vault_komodo_passkey` from the vault
+
+**b) Connect the Git repo**
+- Resources → Repos → Add Repo
+  - URL: `https://github.com/Gitjames181/tpe-infrastructure`
+  - Branch: `main`
+
+**c) Deploy the control stack**
+- Stacks → Add Stack → from repo, path `stacks/control/compose.yml`
+- Deploy — this starts tpe-agent and APISix on tpe-px1-rmt1
+
+### 4. Komodo API keypair
+
+**a) Generate the keypair**
+- Komodo UI → User Settings → API Keys → Create
+
+**b) Update the vault and redeploy**
+```bash
+sops ansible/vars/vault.yml
+# Set vault_komodo_api_key and vault_komodo_api_secret to the new values
+
+SOPS_AGE_KEY_FILE=~/.age/tpe.key ansible-playbook ansible/playbooks/tpe-px1-rmt1.yml
+```
+
+**c) Restart tpe-agent**
+- Komodo UI → Containers → tpe-agent → Restart
 
 ## Repository Structure
 
