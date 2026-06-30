@@ -27,6 +27,7 @@
     - crowdsec
     - netdata
     - docker
+    - authentik
     - netbird_server
     - technitium_dns
     - komodo_core

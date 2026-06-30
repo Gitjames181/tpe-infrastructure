@@ -38,8 +38,8 @@
     "CertKey": "",
     "AuthAudience": "netbird",
     "AuthIssuer": "https://auth.{{ base_domain }}/application/o/netbird/",
-    "AuthKeysLocation": "https://auth.{{ base_domain }}/application/o/netbird/jwks/",
-    "OIDCConfigEndpoint": "https://auth.{{ base_domain }}/application/o/netbird/.well-known/openid-configuration",
+    "AuthKeysLocation": "http://authentik-server:9000/application/o/netbird/jwks/",
+    "IdpSignKeyRefreshEnabled": true,
     "JWTGroupsEnabled": true,
     "JWTGroupsClaimName": "groups",
     "JWTAdminGroups": ["netbird-admins"]

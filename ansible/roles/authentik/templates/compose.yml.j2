@@ -1,7 +1,8 @@
 # Authentik identity provider stack — tpe-px1
 networks:
   authentik:
-    driver: bridge
+    external: true
+    name: authentik_authentik
   netbird:
     external: true
     name: netbird_netbird

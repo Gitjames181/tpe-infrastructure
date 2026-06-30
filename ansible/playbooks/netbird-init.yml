@@ -147,3 +147,42 @@
         - netbird_status.stdout is defined
         - "'NetBird IP:' in netbird_status.stdout"
 
+    - name: Persist discovered VPN IP to host_vars
+      copy:
+        content: |
+          ---
+          {% if inventory_hostname == 'tpe-px1-rmt1' %}
+          apt_mirror: "http://de.ports.ubuntu.com/ubuntu-ports"
+          {% endif %}
+          vpn_ip: "{{ vpn_ip }}"
+        dest: "{{ playbook_dir }}/../../ansible/inventory/host_vars/{{ inventory_hostname }}.yml"
+        mode: '0640'
+      delegate_to: localhost
+      become: false
+      when:
+        - not ansible_check_mode
+        - vpn_ip is defined
+
+- name: Update nameserver group with actual tpe-px1 VPN IP
+  hosts: control
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+
+  tasks:
+    - name: Update tpe-internal nameserver group with real VPN IP
+      command:
+        argv:
+          - sqlite3
+          - /var/lib/docker/volumes/netbird_netbird_management/_data/store.db
+          - >-
+            UPDATE name_server_groups
+            SET name_servers='[{"IP":"{{ vpn_ip }}","NSType":1,"Port":53}]'
+            WHERE name='tpe-internal';
+      changed_when: false
+      when: not ansible_check_mode
+

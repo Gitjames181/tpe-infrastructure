@@ -13,6 +13,13 @@
   timezone:
     name: "{{ timezone }}"
 
+- name: Configure apt mirror
+  replace:
+    path: /etc/apt/sources.list.d/ubuntu.sources
+    regexp: '^(URIs:\s*)http://ports\.ubuntu\.com/ubuntu-ports'
+    replace: '\1{{ apt_mirror }}'
+  when: apt_mirror | length > 0
+
 - name: Update apt cache
   apt:
     update_cache: true

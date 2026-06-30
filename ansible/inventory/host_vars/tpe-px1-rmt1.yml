@@ -1,0 +1,3 @@
+---
+apt_mirror: "http://de.ports.ubuntu.com/ubuntu-ports"
+vpn_ip: "100.72.221.157"

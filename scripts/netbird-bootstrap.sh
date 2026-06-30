@@ -130,7 +130,7 @@ VALUES ('$RULE_ID', '$POLICY_ID', 'Default', 'Allow all peers', 1, 1, 'all', 'ac
 -- Nameserver group: route .tpe queries to Technitium on tpe-px1 VPN IP
 INSERT INTO name_server_groups (id, account_id, name, description, name_servers, groups, "primary", domains, enabled, search_domains_enabled)
 VALUES ('$NS_GROUP_ID', '$ACCOUNT_ID', 'tpe-internal', 'Internal .tpe zone',
-    '[{"IP":"100.99.176.239","NSType":"udp","Port":53}]',
+    '[{"IP":"100.99.176.239","NSType":1,"Port":53}]',
     '["$GROUP_ID"]', 0, '["tpe"]', 1, 0);
 
 COMMIT;

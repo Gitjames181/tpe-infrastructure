@@ -51,13 +51,10 @@
     mode: '0750'
 
 - name: Stop nginx if running (free port 80 for certbot standalone)
-  community.docker.docker_compose_v2:
-    project_src: "{{ netbird_server_dir }}"
-    project_name: netbird
-    services:
-      - netbird-nginx
-    state: stopped
-  ignore_errors: true
+  command: docker stop netbird-nginx
+  register: stop_nginx
+  failed_when: false
+  changed_when: stop_nginx.rc == 0
   when: not ansible_check_mode
 
 - name: Issue Let's Encrypt cert if not present
@@ -80,6 +77,13 @@
     mode: '0640'
   notify: Restart netbird stack
 
+- name: Ensure authentik_authentik network exists
+  community.docker.docker_network:
+    name: authentik_authentik
+    driver: bridge
+    state: present
+  when: not ansible_check_mode
+
 - name: Start NetBird management stack
   community.docker.docker_compose_v2:
     project_src: "{{ netbird_server_dir }}"
@@ -91,13 +95,31 @@
 - name: Flush handlers (ensure stack is running/restarted before health check)
   meta: flush_handlers
 
+- name: Wait for nginx to accept TCP connections on port 443
+  wait_for:
+    host: 127.0.0.1
+    port: 443
+    timeout: 120
+  when: not ansible_check_mode
+
+- name: Wait for management container to be running
+  command:
+    argv: [docker, inspect, "--format", "{% raw %}{{.State.Status}}{% endraw %}", netbird-management]
+  register: mgmt_container_state
+  until: "'running' in mgmt_container_state.stdout"
+  retries: 3
+  delay: 5
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Wait for management API to be healthy
   uri:
     url: "https://{{ netbird_domain }}/api/users"
     status_code: [200, 401]
+    validate_certs: true
   register: netbird_api
   until: netbird_api.status in [200, 401]
-  retries: 30
+  retries: 3
   delay: 10
   when: not ansible_check_mode
 
@@ -165,8 +187,23 @@
     status_code: [200, 401]
   register: netbird_api_post
   until: netbird_api_post.status in [200, 401]
-  retries: 30
+  retries: 3
   delay: 10
+  when: not ansible_check_mode
+
+- name: Promote netbird-admins group members to admin role
+  command:
+    argv:
+      - sqlite3
+      - /var/lib/docker/volumes/netbird_netbird_management/_data/store.db
+      - >-
+        UPDATE users SET role='admin'
+        WHERE is_service_user=0 AND role='user'
+        AND EXISTS (
+          SELECT 1 FROM groups g, json_each(users.auto_groups) j
+          WHERE g.name='netbird-admins' AND j.value=g.id
+        );
+  changed_when: false
   when: not ansible_check_mode
 
 - name: Add certbot renewal cron

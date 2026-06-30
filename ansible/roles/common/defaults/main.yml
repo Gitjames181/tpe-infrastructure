@@ -2,3 +2,4 @@
 # roles/common/defaults/main.yml
 timezone: "UTC"
 swap_size_mb: 2048
+apt_mirror: ""

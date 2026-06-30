@@ -12,6 +12,13 @@
     mode: '0640'
   notify: Restart Authentik stack
 
+- name: Ensure netbird_netbird network exists
+  community.docker.docker_network:
+    name: netbird_netbird
+    driver: bridge
+    state: present
+  when: not ansible_check_mode
+
 - name: Start Authentik stack
   community.docker.docker_compose_v2:
     project_src: "{{ authentik_dir }}"
@@ -21,11 +28,17 @@
   when: not ansible_check_mode
 
 - name: Wait for Authentik server to be healthy
-  uri:
-    url: "http://authentik-server:9000/-/health/ready/"
-    status_code: 200
-  register: authentik_health
-  until: authentik_health.status == 200
+  command:
+    argv:
+      - docker
+      - exec
+      - authentik-server
+      - python3
+      - -c
+      - "import urllib.request; urllib.request.urlopen('http://localhost:9000/-/health/ready/')"
+  register: authentik_health_check
+  until: authentik_health_check.rc == 0
   retries: 30
   delay: 10
+  changed_when: false
   when: not ansible_check_mode

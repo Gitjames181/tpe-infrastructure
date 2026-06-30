@@ -19,6 +19,7 @@ services:
     restart: unless-stopped
     networks:
       - netbird
+      - authentik_authentik
     volumes:
       - netbird_management:/var/lib/netbird
       - {{ netbird_server_dir }}/management.json:/etc/netbird/management.json
