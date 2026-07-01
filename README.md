@@ -1,189 +1,156 @@
 # TPE Infrastructure
 
-A Thrilling Pursuit Enterprises — Production Infrastructure as Code.
+Thrilling Pursuit Enterprises — Production Infrastructure as Code.
 Company No. 15624052 | Incorporated in England and Wales
 
 ## Architecture
 
-Three servers on Hetzner Cloud, connected by a self-hosted NetBird WireGuard VPN overlay:
+Three servers on Hetzner Cloud, connected by a WireGuard VPN overlay managed by **Headscale** (self-hosted Tailscale control plane) + Tailscale clients.
 
-| Server | Role | Hetzner Type | Location |
-|--------|------|--------------|----------|
-| tpe-px1 | Control Plane — NetBird management, Komodo Core, Technitium DNS | CX22 | Falkenstein |
-| tpe-px1-rmt1 | Compute / Runtime — Komodo Periphery, tpe-agent, Control Stack | CAX41 (ARM64) | Falkenstein |
-| tpe-dbx1 | Database — Postgres, Redis, WAL-G backups | CX32 (ARM64) | Falkenstein |
+| Server | Role | Public IP | VPN IP | Hetzner |
+|--------|------|-----------|--------|---------|
+| tpe-px1 | Control Plane | 89.167.82.220 | 172.20.1.1 | CX22 — 2 vCPU / 4 GB |
+| tpe-px1-rmt1 | Compute / Runtime | 152.53.116.230 | 172.20.2.1 | CAX41 — 16 ARM vCPU / 32 GB |
+| tpe-dbx1 | Database | 204.168.152.247 | 172.20.3.1 | CX32 — 4 vCPU / 8 GB |
 
-All inter-server traffic routes over the VPN (`nb0` interface). SSH stays open to `0.0.0.0` (protected by fail2ban + CrowdSec + key-only auth). Ansible always connects via public IPs; VPN IPs are used only for intra-cluster config values (firewall rules, service URLs).
+All inter-server traffic routes over the VPN (`172.20.0.0/16`). The sole public entrypoint is nginx on tpe-px1 serving four `*.thrillingpursuit.org` aux domains over HTTPS. Ansible connects via public IPs; VPN IPs are used only for intra-cluster config values.
 
 **Principle:** Git is the source of truth. Ansible owns host config. Komodo owns stacks. Push to Git — everything reconciles.
 
 ## Prerequisites (once only)
 
+### 1. age key + SOPS
+
 ```bash
-# 1. Generate age encryption key
 age-keygen -o ~/.age/tpe.key
-cat ~/.age/tpe.key | grep "public key"  # copy this into .sops.yaml recipient
+chmod 600 ~/.age/tpe.key
+export SOPS_AGE_KEY_FILE=~/.age/tpe.key
+# Copy the public key printed above into .sops.yaml recipient
+```
 
-# 2. Create and encrypt the vault
-cp ansible/vars/vault.yml.example ansible/vars/vault.yml  # or create from scratch
-sops ansible/vars/vault.yml  # fill in all vault_ keys, save
+### 2. Vault secrets
 
-# 3. Install Ansible collections
+```bash
+bash scripts/vault-init.sh
+# Edit ansible/vars/vault.yml — fill in the four S3/WAL-G CHANGE_ME values
+sops --encrypt --age $(grep ^public ~/.age/tpe.key | awk '{print $NF}') -i ansible/vars/vault.yml
+```
+
+### 3. External DNS records
+
+All four records must resolve **before** running deploy (Let's Encrypt ACME requires live DNS):
+
+| Record | Type | Value |
+|--------|------|-------|
+| `headscale.thrillingpursuit.org` | A | 89.167.82.220 |
+| `authentik-aux.thrillingpursuit.org` | A | 89.167.82.220 |
+| `komodo-aux.thrillingpursuit.org` | A | 89.167.82.220 |
+| `technitium-aux.thrillingpursuit.org` | A | 89.167.82.220 |
+
+See `dns/records.md` for full details.
+
+### 4. Ansible collections
+
+```bash
 cd ansible && ansible-galaxy collection install -r requirements.yml
-
-# 4. Provision servers on Hetzner
-cd ../terraform && cp terraform.tfvars.example terraform.tfvars
-# fill in hcloud_token in terraform.tfvars
-terraform init && terraform apply
-
-# 5. Update ansible/inventory/hosts.yml with the three public IPs from Terraform output
 ```
 
 ## Deploy
 
 ```bash
-make deploy
+cd ansible
+ansible-playbook playbooks/deploy.yml
 ```
 
-That's it. One command runs the full pipeline:
-1. Deploy NetBird management server on tpe-px1
-2. Enroll all three servers in the VPN overlay
-3. Bootstrap — base hardening, packages, swap, kernel tuning, UFW, fail2ban, CrowdSec, Netdata
-4. Configure tpe-dbx1 — Postgres, Redis, WAL-G
-5. Configure tpe-px1 — Technitium DNS, Komodo Core
-6. Configure tpe-px1-rmt1 — tpe-agent (build + Docker image), Komodo Periphery, Control Stack env
+Single command. Full cold-start time: ~30 minutes.
 
-SSH is locked down (`AllowTcpForwarding no`) at the end of each server's play, after all file transfers complete.
+| # | Playbook | What it does |
+|---|----------|--------------|
+| 1 | `bootstrap.yml` | Base hardening, UFW, fail2ban, CrowdSec, Netdata, Docker on all 3 servers |
+| 2 | `headscale-server.yml` | Headscale VPN control plane in Docker on tpe-px1 |
+| 3 | `tailscale-enrol.yml` | Tailscale installed + each server enrolled with static VPN IP (serial) |
+| 4 | `tpe-px1.yml` | Authentik + API provisioning, nginx + Let's Encrypt, Technitium DNS, Komodo Core |
+| 5 | `tpe-px1-rmt1.yml` | tpe-agent build, Komodo Periphery, control stack .env |
+| 6 | `tpe-dbx1.yml` | Postgres, Redis, WAL-G, pgBouncer |
 
-## Post-Deploy Manual Steps
+## Post-Deploy Steps
 
-These require human action in a UI after `make deploy` completes. Do them in order.
+### 1. Komodo API keypair
 
-### 1. Authentik — Initial setup (`https://auth.thrillingpursuit.org`)
+After Komodo Core is running at `https://komodo-aux.thrillingpursuit.org`:
 
-**a) Complete the setup wizard**
-- Go to `/if/flow/initial-setup/` and set the `akadmin` password
+1. Log in → User Settings → API Keys → Create keypair
+2. Add the key and secret to the vault:
+   ```bash
+   sops ansible/vars/vault.yml
+   # set vault_komodo_api_key and vault_komodo_api_secret
+   ```
+3. Re-run compute playbook to restart tpe-agent with real credentials:
+   ```bash
+   ansible-playbook playbooks/tpe-px1-rmt1.yml
+   ```
 
-**b) Create the NetBird OAuth2 provider**
-- Admin → Providers → Create → OAuth2/OpenID Provider
-  - Name: `netbird`
-  - Client ID: `netbird`
-  - Client type: **Public**
-  - Redirect URIs (one per line):
-    ```
-    https://px1.thrillingpursuit.org/callback
-    https://px1.thrillingpursuit.org/silent-callback
-    http://localhost:53000
-    ```
-  - Scopes: `openid`, `profile`, `email`, `offline_access`
-  - Signing key: any RSA key (create one if none exist)
-  - Under **Advanced** → Invalidation flow: select `default-provider-invalidation-flow`
+### 2. iPhone / personal device VPN
 
-**c) Create the NetBird application**
-- Admin → Applications → Create
-  - Name: `netbird`, Slug: `netbird`
-  - Provider: select `netbird` (created above)
+1. Install Tailscale from the App Store
+2. Settings → Account → Log in with custom server: `https://headscale.thrillingpursuit.org`
+3. Generate a pre-auth key on tpe-px1:
+   ```bash
+   docker exec headscale headscale preauthkeys create --user default --reusable --expiration 24h
+   ```
 
-### 2. Authentik — NetBird admin group (`https://auth.thrillingpursuit.org`)
+## Public Endpoints
 
-This makes operators land as `admin` in the NetBird dashboard on first OIDC login.
-
-**a) Create the group**
-- Directory → Groups → Create: Name `netbird-admins`
-- Open the group → Members → Add: `akadmin` (add any other operators here too)
-
-**b) Create the groups scope mapping**
-- Customization → Property Mappings → Create → Scope Mapping
-  - Name: `netbird-groups`
-  - Scope name: `groups`
-  - Expression:
-    ```python
-    return [group.name for group in request.user.ak_groups.all()]
-    ```
-
-**c) Add the scope to the NetBird provider**
-- Admin → Applications → Providers → `netbird` → Edit
-- Advanced → Additional scopes: add `netbird-groups`
-- Save
-
-### 3. Komodo UI (`http://<tpe-px1-public-ip>:9090`)
-
-**a) Add the compute server**
-- Servers → Add Server
-  - Address: `<tpe-px1-rmt1-public-ip>:8120`
-  - Passkey: value of `vault_komodo_passkey` from the vault
-
-**b) Connect the Git repo**
-- Resources → Repos → Add Repo
-  - URL: `https://github.com/Gitjames181/tpe-infrastructure`
-  - Branch: `main`
-
-**c) Deploy the control stack**
-- Stacks → Add Stack → from repo, path `stacks/control/compose.yml`
-- Deploy — this starts tpe-agent and APISix on tpe-px1-rmt1
-
-### 4. Komodo API keypair
-
-**a) Generate the keypair**
-- Komodo UI → User Settings → API Keys → Create
-
-**b) Update the vault and redeploy**
-```bash
-sops ansible/vars/vault.yml
-# Set vault_komodo_api_key and vault_komodo_api_secret to the new values
-
-SOPS_AGE_KEY_FILE=~/.age/tpe.key ansible-playbook ansible/playbooks/tpe-px1-rmt1.yml
-```
-
-**c) Restart tpe-agent**
-- Komodo UI → Containers → tpe-agent → Restart
+| URL | Service | Auth |
+|-----|---------|------|
+| `https://headscale.thrillingpursuit.org` | Headscale VPN control plane | None (needed for client enrollment) |
+| `https://authentik-aux.thrillingpursuit.org` | Authentik SSO | None (IS the auth) |
+| `https://komodo-aux.thrillingpursuit.org` | Komodo GitOps UI | Authentik forward auth |
+| `https://technitium-aux.thrillingpursuit.org` | Technitium DNS admin | Authentik forward auth |
 
 ## Repository Structure
 
 ```
 tpe-infrastructure/
 ├── ansible/            # Ansible IaC — all server configuration
-│   ├── inventory/      # hosts.yml — server IPs and group vars
+│   ├── inventory/      # hosts.yml, host_vars/ — IPs and per-host vars
 │   ├── playbooks/      # deploy.yml (entry point) + per-server playbooks
-│   ├── roles/          # 15 roles (common, docker, crowdsec, postgres, …)
-│   └── vars/           # vault.yml — SOPS-encrypted secrets
-├── scripts/            # netbird-bootstrap.sh — NetBird DB seed helper
+│   ├── roles/          # headscale, tailscale, custom_nginx, authentik, komodo_core, …
+│   └── vars/           # vault.yml (SOPS-encrypted secrets), vault.example.yml
+├── dns/                # records.md — external + internal DNS source of truth
+├── scripts/            # vault-init.sh — generate fresh vault secrets
 ├── stacks/             # Docker Compose stacks managed by Komodo
-│   └── control/        # tpe-agent + APISix gateway (runs on tpe-px1-rmt1)
+│   └── control/        # Kafka, APISIX, Airflow, Superset, Camel, Authentik, tpe-agent
 ├── terraform/          # Hetzner server provisioning
 ├── tpe-agent/          # Spring Boot 3.3.5 API proxy (built on-server by Ansible)
-├── tpe-control-panel/  # JavaFX 21 desktop GUI (run on operator laptop)
-├── Makefile            # make deploy — single entry point
+├── tpe-control-panel/  # JavaFX 21 desktop GUI
 ├── .sops.yaml          # SOPS age encryption config
-└── CONTROL_PANEL.md    # Full control panel user guide
+└── CONTROL_PANEL.md    # Control panel user guide
 ```
 
-See each subdirectory's `README.md` for detailed documentation.
+See `ansible/README.md` for full technical documentation — VPN enrollment flow, nginx vhost map, Authentik provisioning, Technitium DNS zone, vault variables, firewall rules, and all operational notes.
 
 ## Post-Deploy Verification
 
 ### All Servers
-- [ ] `netbird status` → `Connected`
+- [ ] `tailscale ip -4` → correct VPN IP (`172.20.x.1`)
 - [ ] `ufw status` → default deny with expected rules
 - [ ] `systemctl status fail2ban` → active
 - [ ] `cscli metrics` → returns data (CrowdSec on port 8081)
-- [ ] Netdata accessible at `http://<vpn-ip>:19999`
 
 ### tpe-px1 (Control Plane)
-- [ ] Komodo Core UI → `http://<public-ip>:9090`
-- [ ] `docker ps` → `komodo-mongo` running
-- [ ] Technitium DNS → `http://<public-ip>:5380`
-- [ ] `dig @100.99.176.239 google.com` → returns results (external forwarding)
-- [ ] `dig @100.99.176.239 komodo.tpe` → returns `100.99.176.239`
-- [ ] `dig @100.99.176.239 db.tpe` → returns `100.67.52.37`
-- [ ] From any server: `dig komodo.tpe` → resolves (via resolv.conf)
-- [ ] From operator laptop: `netbird status` → `Nameservers: 1/1 Available`
-- [ ] From operator laptop: `dig komodo.tpe` → resolves (via NetBird nameserver policy)
+- [ ] `https://headscale.thrillingpursuit.org/health` → 200
+- [ ] `https://authentik-aux.thrillingpursuit.org` → Authentik login page
+- [ ] `https://komodo-aux.thrillingpursuit.org` → redirects to Authentik (not 502)
+- [ ] `https://technitium-aux.thrillingpursuit.org` → redirects to Authentik (not 502)
+- [ ] `docker exec headscale headscale nodes list` → all 3 servers registered
+- [ ] `dig @172.20.1.1 komodo.tpe` → `172.20.1.1`
+- [ ] `dig @172.20.1.1 db.tpe` → `172.20.3.1`
 
 ### tpe-dbx1 (Database)
 - [ ] `docker exec postgres pg_isready` → accepting connections
 - [ ] `docker exec redis redis-cli ping` → `PONG`
-- [ ] WAL-G: `docker exec postgres wal-g backup-list`
+- [ ] `docker exec postgres wal-g backup-list` → lists backups
 
 ### tpe-px1-rmt1 (Compute)
 - [ ] Komodo Periphery registered in Komodo UI
