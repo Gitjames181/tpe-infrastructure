@@ -21,14 +21,13 @@
 
   roles:
     - common
-    - netbird
     - ufw
     - fail2ban
     - crowdsec
     - netdata
     - docker
     - authentik
-    - netbird_server
+    - custom_nginx
     - technitium_dns
     - komodo_core
 

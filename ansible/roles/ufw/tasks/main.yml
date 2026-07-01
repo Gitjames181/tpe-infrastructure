@@ -2,8 +2,8 @@
 # =============================================================================
 # ROLE: ufw
 # Firewall rules — default deny, VPN-only service exposure.
-# Public interface: only NetBird UDP 51820 open.
-# All services accessible only via 100.64.0.0/10 NetBird VPN overlay.
+# Public interface: Tailscale UDP 41641 open + HTTP/HTTPS for ingress + SSH.
+# All services accessible only via 172.20.0.0/16 Tailscale/Headscale overlay.
 # =============================================================================
 
 - name: Reset UFW to clean state
@@ -20,12 +20,12 @@
     default: allow
     direction: outgoing
 
-- name: Allow NetBird WireGuard (VPN formation — public interface)
+- name: Allow Tailscale WireGuard (VPN formation — public interface)
   ufw:
     rule: allow
-    port: "51820"
+    port: "41641"
     proto: udp
-    comment: "NetBird WireGuard VPN"
+    comment: "Tailscale WireGuard VPN"
 
 - name: Allow HTTP (ACME challenge + HTTPS redirect)
   ufw:
@@ -33,37 +33,31 @@
     port: "80"
     proto: tcp
     comment: "HTTP — ACME challenge + redirect to HTTPS"
-  when: inventory_hostname in groups['control']
 
-- name: Allow HTTPS (NetBird management API + signal + dashboard)
+- name: Allow HTTPS (primary ingress via nginx)
   ufw:
     rule: allow
     port: "443"
     proto: tcp
-    comment: "NetBird management API + signal + dashboard HTTPS"
-  when: inventory_hostname in groups['control']
+    comment: "Primary HTTPS ingress via nginx"
 
-- name: Allow NetBird relay server (peers connect to tpe-px1 relay)
+- name: Allow internal DNS (UDP 53) from VPN subnet
   ufw:
     rule: allow
-    port: "33080"
+    src: "172.20.0.0/16"
+    port: "53"
+    proto: udp
+    comment: "Technitium DNS over VPN"
+  when: inventory_hostname in groups['control']
+
+- name: Allow internal DNS (TCP 53) from VPN subnet
+  ufw:
+    rule: allow
+    src: "172.20.0.0/16"
+    port: "53"
     proto: tcp
-    comment: "NetBird relay server"
+    comment: "Technitium DNS TCP over VPN"
   when: inventory_hostname in groups['control']
-
-- name: Allow NetBird STUN/TURN (peer NAT traversal)
-  ufw:
-    rule: allow
-    port: "3478"
-    proto: udp
-    comment: "NetBird STUN/TURN"
-
-- name: Allow NetBird TURN relay range
-  ufw:
-    rule: allow
-    port: "49152:65535"
-    proto: udp
-    comment: "NetBird TURN relay range"
 
 - name: Allow SSH from anywhere
   ufw:
@@ -75,7 +69,7 @@
 - name: Allow Netdata from VPN subnet only
   ufw:
     rule: allow
-    src: "100.64.0.0/10"
+    src: "172.20.0.0/16"
     port: "19999"
     proto: tcp
     comment: "Netdata — VPN only"

@@ -1,0 +1,7 @@
+---
+- name: Restart headscale
+  community.docker.docker_compose_v2:
+    project_src: "{{ headscale_dir }}"
+    project_name: headscale
+    state: present
+    recreate: always

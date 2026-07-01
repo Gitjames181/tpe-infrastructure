@@ -1,0 +1,11 @@
+---
+# Public URL of the custom nginx artifact. Supports either:
+# 1) Direct .deb URL
+# 2) .tar.gz containing a .deb
+custom_nginx_package_name: "tpe-nginx"
+custom_nginx_package_url: "https://github.com/Gitjames181/tpe-nginx-artefact/releases/download/master/nginx-artifact.tar.gz"
+custom_nginx_package_tmp_path: "/tmp/{{ custom_nginx_package_name }}.artifact"
+custom_nginx_extract_dir: "/tmp/{{ custom_nginx_package_name }}-extract"
+custom_nginx_service_name: "nginx"
+custom_nginx_internal_cert_dir: "/etc/ssl/tpe-internal"
+custom_nginx_internal_cert_name: "tpe-internal"

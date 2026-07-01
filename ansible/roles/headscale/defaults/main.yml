@@ -1,0 +1,9 @@
+---
+headscale_dir: /opt/headscale
+headscale_data_dir: /var/lib/headscale
+headscale_port: 8085
+headscale_internal_addr: "127.0.0.1:{{ headscale_port }}"
+headscale_user: default
+headscale_ip_prefix: "172.20.0.0/16"
+headscale_base_domain: tpe
+headscale_authkey_file: /root/.headscale_authkey

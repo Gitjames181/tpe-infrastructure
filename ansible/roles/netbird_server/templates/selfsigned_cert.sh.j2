@@ -1,9 +1,0 @@
-#!/bin/bash
-mkdir -p /etc/ssl/netbird
-if [ ! -f /etc/ssl/netbird/selfsigned.crt ]; then
-    openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-        -keyout /etc/ssl/netbird/selfsigned.key \
-        -out /etc/ssl/netbird/selfsigned.crt \
-        -subj "/CN={{ ansible_host }}" \
-        -addext "subjectAltName=IP:{{ ansible_host }}"
-fi

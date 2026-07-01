@@ -1,0 +1,27 @@
+---
+# =============================================================================
+# PLAYBOOK: tailscale-enrol.yml
+# Enrol all servers into the Headscale VPN overlay with static IPs.
+#
+# Uses serial: 1 so each node's tailscale up / headscale register cycle
+# completes before the next node starts (avoids concurrent key conflicts).
+#
+# Requires headscale-server.yml to have run first.
+#
+# Usage:
+#   ansible-playbook playbooks/tailscale-enrol.yml
+# =============================================================================
+
+- name: Enrol all servers into Headscale VPN
+  hosts: tpe_all
+  become: true
+  gather_facts: true
+  serial: 1
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+
+  roles:
+    - tailscale

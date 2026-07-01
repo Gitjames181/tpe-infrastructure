@@ -1,0 +1,216 @@
+---
+- name: Ensure package URL is defined
+  assert:
+    that:
+      - custom_nginx_package_url | length > 0
+      - custom_nginx_package_url is regex('.*(\\.deb|\\.tar\\.gz)$')
+    fail_msg: "custom_nginx_package_url must be set to a remote .deb URL or .tar.gz containing a .deb"
+
+- name: Install ingress prerequisites
+  apt:
+    name:
+      - openssl
+    state: present
+    update_cache: false
+
+- name: Check if custom nginx package is already installed
+  shell: dpkg -s {{ custom_nginx_package_name }} >/dev/null 2>&1
+  register: custom_nginx_pkg_check
+  failed_when: false
+  changed_when: false
+
+- name: Download custom nginx package
+  get_url:
+    url: "{{ custom_nginx_package_url }}"
+    dest: "{{ custom_nginx_package_tmp_path }}"
+    mode: '0644'
+  when: custom_nginx_pkg_check.rc != 0
+
+- name: Prepare extraction directory for tarball artifact
+  file:
+    path: "{{ custom_nginx_extract_dir }}"
+    state: directory
+    mode: '0755'
+  when:
+    - custom_nginx_pkg_check.rc != 0
+    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+
+- name: Extract tarball artifact
+  unarchive:
+    src: "{{ custom_nginx_package_tmp_path }}"
+    dest: "{{ custom_nginx_extract_dir }}"
+    remote_src: true
+  when:
+    - custom_nginx_pkg_check.rc != 0
+    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+
+- name: Find .deb inside artifact tarball
+  find:
+    paths: "{{ custom_nginx_extract_dir }}"
+    patterns: "*.deb"
+    recurse: true
+  register: custom_nginx_deb_candidates
+  when:
+    - custom_nginx_pkg_check.rc != 0
+    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+
+- name: Ensure tarball contains a .deb package
+  assert:
+    that:
+      - custom_nginx_deb_candidates.matched | int > 0
+    fail_msg: "The artifact tarball does not contain a .deb package"
+  when:
+    - custom_nginx_pkg_check.rc != 0
+    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+
+- name: Select package path for installation
+  set_fact:
+    custom_nginx_install_deb: >-
+      {{
+        (custom_nginx_deb_candidates.files | map(attribute='path') | list | first)
+        if (custom_nginx_package_url is regex('.*\\.tar\\.gz$'))
+        else custom_nginx_package_tmp_path
+      }}
+  when: custom_nginx_pkg_check.rc != 0
+
+- name: Install custom nginx package
+  apt:
+    deb: "{{ custom_nginx_install_deb }}"
+    state: present
+  when: custom_nginx_pkg_check.rc != 0
+
+- name: Ensure internal TLS certificate directory exists
+  file:
+    path: "{{ custom_nginx_internal_cert_dir }}"
+    state: directory
+    mode: '0750'
+
+- name: Generate internal self-signed certificate for .tpe ingress
+  command: >-
+    openssl req -x509 -nodes -newkey rsa:4096
+    -keyout {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.key
+    -out {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt
+    -days 365
+    -subj /CN=tpe.internal
+  args:
+    creates: "{{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt"
+  when: not ansible_check_mode
+
+- name: Deploy internal ingress vhost config (compute/database)
+  template:
+    src: tpe-internal.conf.j2
+    dest: /etc/nginx/conf.d/tpe-internal.conf
+    mode: '0644'
+  when:
+    - inventory_hostname in groups['compute'] or inventory_hostname in groups['database']
+  notify: Reload custom nginx
+
+- name: Ensure nginx service is enabled and running
+  service:
+    name: "{{ custom_nginx_service_name }}"
+    state: started
+    enabled: true
+
+# ── Control plane public ingress (tpe-px1 only) ──────────────────────────
+
+- name: Install certbot (control plane)
+  apt:
+    name:
+      - certbot
+    state: present
+    update_cache: false
+  when: inventory_hostname in groups['control']
+
+- name: Create ACME webroot directory
+  file:
+    path: /var/www/certbot
+    state: directory
+    mode: '0755'
+  when: inventory_hostname in groups['control']
+
+- name: Create nginx snippets directory
+  file:
+    path: /etc/nginx/snippets
+    state: directory
+    mode: '0755'
+  when: inventory_hostname in groups['control']
+
+- name: Deploy Authentik forward-auth nginx snippet
+  template:
+    src: authentik-forward-auth.conf.j2
+    dest: /etc/nginx/snippets/authentik-forward-auth.conf
+    mode: '0644'
+  when: inventory_hostname in groups['control']
+  notify: Reload custom nginx
+
+- name: Deploy bootstrap nginx config for ACME (control plane)
+  template:
+    src: tpe-px1-bootstrap.conf.j2
+    dest: /etc/nginx/conf.d/tpe-px1-bootstrap.conf
+    mode: '0644'
+  when:
+    - inventory_hostname in groups['control']
+    - not ansible_check_mode
+
+- name: Remove any conflicting default nginx configs
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/conf.d/default.conf
+    - /etc/nginx/sites-enabled/default
+  when: inventory_hostname in groups['control']
+  notify: Reload custom nginx
+
+- name: Test nginx config before reload (bootstrap)
+  command: nginx -t
+  changed_when: false
+  when:
+    - inventory_hostname in groups['control']
+    - not ansible_check_mode
+
+- name: Reload nginx for bootstrap config
+  service:
+    name: "{{ custom_nginx_service_name }}"
+    state: reloaded
+  when:
+    - inventory_hostname in groups['control']
+    - not ansible_check_mode
+
+- name: Issue Let's Encrypt certificates for all aux domains
+  command: >-
+    certbot certonly --webroot -w /var/www/certbot
+    -d headscale.{{ base_domain }}
+    -d authentik-aux.{{ base_domain }}
+    -d komodo-aux.{{ base_domain }}
+    -d technitium-aux.{{ base_domain }}
+    --non-interactive --agree-tos -m {{ letsencrypt_email }}
+  args:
+    creates: /etc/letsencrypt/live/headscale.{{ base_domain }}/fullchain.pem
+  when:
+    - inventory_hostname in groups['control']
+    - not ansible_check_mode
+
+- name: Deploy full production nginx config (control plane)
+  template:
+    src: tpe-px1.conf.j2
+    dest: /etc/nginx/conf.d/tpe-px1.conf
+    mode: '0644'
+  when: inventory_hostname in groups['control']
+  notify: Reload custom nginx
+
+- name: Remove bootstrap nginx config
+  file:
+    path: /etc/nginx/conf.d/tpe-px1-bootstrap.conf
+    state: absent
+  when: inventory_hostname in groups['control']
+  notify: Reload custom nginx
+
+- name: Add certbot renewal cron job
+  cron:
+    name: "certbot-renew"
+    minute: "0"
+    hour: "3"
+    job: "certbot renew --quiet && systemctl reload nginx"
+    user: root
+  when: inventory_hostname in groups['control']

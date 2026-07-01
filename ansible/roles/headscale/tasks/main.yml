@@ -1,0 +1,50 @@
+---
+- name: Create headscale directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0750'
+  loop:
+    - "{{ headscale_dir }}/config"
+    - "{{ headscale_data_dir }}"
+
+- name: Deploy headscale config
+  template:
+    src: config.yaml.j2
+    dest: "{{ headscale_dir }}/config/config.yaml"
+    mode: '0640'
+  notify: Restart headscale
+
+- name: Deploy headscale compose
+  template:
+    src: compose.yml.j2
+    dest: "{{ headscale_dir }}/compose.yml"
+    mode: '0640'
+
+- name: Start headscale stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ headscale_dir }}"
+    project_name: headscale
+    pull: missing
+    state: present
+  when: not ansible_check_mode
+
+- name: Wait for headscale API to be ready
+  uri:
+    url: "http://{{ headscale_internal_addr }}/health"
+    method: GET
+    status_code: 200
+  register: headscale_health
+  until: headscale_health.status == 200
+  retries: 30
+  delay: 5
+  when: not ansible_check_mode
+
+- name: Create headscale user
+  command: docker exec headscale headscale users create {{ headscale_user }}
+  register: headscale_user_create
+  failed_when:
+    - headscale_user_create.rc != 0
+    - '"already exists" not in headscale_user_create.stderr'
+  changed_when: headscale_user_create.rc == 0
+  when: not ansible_check_mode

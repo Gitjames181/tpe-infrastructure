@@ -37,8 +37,8 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:9092:9092"
-      - "${HOST_IP}:9093:9093"
+      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:9093:9093"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -70,7 +70,7 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
@@ -112,9 +112,9 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:9080:9080"
-      - "${HOST_IP}:9443:9443"
-      - "${HOST_IP}:9180:9180"
+      - "127.0.0.1:9080:9080"
+      - "127.0.0.1:9443:9443"
+      - "127.0.0.1:9180:9180"
     volumes:
       - apisix_data:/usr/local/apisix/conf
       - ./config/apisix.yml:/usr/local/apisix/conf/config.yaml:ro
@@ -173,7 +173,7 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-db/airflow
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -255,7 +255,7 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:8088:8088"
+      - "127.0.0.1:8088:8088"
     environment:
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
       DATABASE_URL: postgresql+psycopg2://superset:${SUPERSET_DB_PASSWORD}@superset-db/superset
@@ -286,7 +286,7 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:8090:8090"
+      - "127.0.0.1:8090:8090"
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       SCHEMA_REGISTRY_URL: http://schema-registry:8081
@@ -316,8 +316,8 @@ services:
     networks:
       - control
     ports:
-      - "${HOST_IP}:9000:9000"
-      - "${HOST_IP}:9444:9443"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9444:9443"
     environment:
       AUTHENTIK_REDIS__HOST: redis.tpe
       AUTHENTIK_REDIS__PORT: "6379"
@@ -375,7 +375,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "0.0.0.0:8082:8080"
+      - "127.0.0.1:8082:8080"
     environment:
       AGENT_API_KEY: "${AGENT_API_KEY}"
       KOMODO_BASE_URL: "${KOMODO_BASE_URL}"

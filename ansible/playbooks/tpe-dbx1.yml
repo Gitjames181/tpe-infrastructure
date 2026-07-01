@@ -21,12 +21,12 @@
 
   roles:
     - common
-    - netbird
     - ufw
     - fail2ban
     - crowdsec
     - netdata
     - docker
+    - custom_nginx
     - postgres
     - redis
     - walg

@@ -1,0 +1,14 @@
+# Bootstrap nginx config — serves ACME challenges, redirects everything else.
+# Replaced by tpe-px1.conf.j2 after certs are issued.
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 302 https://$host$request_uri;
+    }
+}

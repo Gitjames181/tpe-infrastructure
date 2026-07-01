@@ -1,0 +1,23 @@
+---
+# =============================================================================
+# PLAYBOOK: headscale-server.yml
+# Deploy Headscale VPN control plane on tpe-px1.
+# Creates per-host pre-auth keys with static IP assignments.
+# Must run before tailscale-enrol.yml.
+#
+# Usage:
+#   ansible-playbook playbooks/headscale-server.yml
+# =============================================================================
+
+- name: Deploy Headscale — VPN control plane
+  hosts: control
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+
+  roles:
+    - headscale

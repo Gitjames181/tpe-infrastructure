@@ -1,0 +1,50 @@
+# Copy this file to vault.yml and fill in real values, then encrypt with:
+#   sops --encrypt --age <your-age-pubkey> vault.yml > vault.yml.enc
+# or use sops in-place editing: sops vault.yml
+
+# Komodo API credentials
+vault_agent_api_key: "your-agent-api-key"
+vault_komodo_api_key: "your-komodo-api-key"
+vault_komodo_api_secret: "your-komodo-api-secret"
+
+# Netdata
+vault_netdata_token: ""
+vault_netdata_stream_key: "your-netdata-stream-key"
+
+# Authentik
+vault_authentik_secret_key: "your-authentik-secret-key"
+vault_authentik_db_password: "your-authentik-db-password"
+vault_authentik_bootstrap_token: "your-40-char-hex-bootstrap-token"
+vault_authentik_bootstrap_password: "your-authentik-admin-password"
+
+# Komodo
+vault_komodo_passkey: "your-komodo-passkey"
+vault_komodo_secret_key: "your-komodo-secret-key"
+
+# PostgreSQL
+vault_pg_superuser: "postgres"
+vault_pg_password: "your-pg-superuser-password"
+vault_pg_app_user: "appuser"
+vault_pg_app_password: "your-pg-app-password"
+
+# Redis
+vault_redis_password: "your-redis-password"
+
+# S3 / object storage
+vault_s3_endpoint: "https://s3.your-provider.example"
+vault_s3_bucket: "your-bucket-name"
+vault_s3_access_key: "your-s3-access-key"
+vault_s3_secret_key: "your-s3-secret-key"
+
+# Technitium DNS
+vault_technitium_admin_password: "your-technitium-admin-password"
+
+# Airflow
+vault_airflow_db_password: "your-airflow-db-password"
+vault_airflow_admin_password: "your-airflow-admin-password"
+vault_airflow_secret_key: "your-airflow-secret-key"
+vault_airflow_fernet_key: "your-airflow-fernet-key-base64"
+
+# Superset
+vault_superset_db_password: "your-superset-db-password"
+vault_superset_secret_key: "your-superset-secret-key"

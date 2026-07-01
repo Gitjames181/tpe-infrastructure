@@ -5,7 +5,7 @@ technitium_dns_records:
   # Control plane (tpe-px1)
   - { name: komodo,    ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
   - { name: dns,       ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
-  - { name: netbird,   ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
+  - { name: headscale, ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
   # Compute / runtime (tpe-px1-rmt1)
   - { name: kafka,     ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: apisix,    ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
@@ -13,6 +13,7 @@ technitium_dns_records:
   - { name: superset,  ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: authentik, ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: camel,     ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: tpe-agent, ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: netdata,   ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # Database (tpe-dbx1)
   - { name: db,        ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }

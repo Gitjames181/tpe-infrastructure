@@ -1,0 +1,131 @@
+# TPE Control Plane — public ingress vhosts
+# Sole public entrypoint for all aux domains.
+# TLS via Let's Encrypt; forward auth via Authentik embedded outpost.
+
+ssl_protocols       TLSv1.2 TLSv1.3;
+ssl_ciphers         ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256;
+ssl_prefer_server_ciphers off;
+ssl_session_cache   shared:SSL:10m;
+ssl_session_timeout 1d;
+ssl_stapling        on;
+ssl_stapling_verify on;
+
+# ── HTTP — ACME challenges + HTTPS redirect ───────────────────────────────
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ── headscale.thrillingpursuit.org — VPN control plane ───────────────────
+# No forward auth — this is the VPN itself; clients must reach it to enroll.
+server {
+    listen 443 ssl http2;
+    server_name headscale.{{ base_domain }};
+
+    ssl_certificate     /etc/letsencrypt/live/headscale.{{ base_domain }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/headscale.{{ base_domain }}/privkey.pem;
+
+    location / {
+        proxy_pass         http://127.0.0.1:{{ headscale_port | default(8085) }};
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Real-IP $remote_addr;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header   Upgrade $http_upgrade;
+        proxy_set_header   Connection "upgrade";
+        # Headscale uses long-lived connections for DERP relay
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+}
+
+# ── authentik-aux.thrillingpursuit.org — identity provider ───────────────
+# No forward auth — Authentik IS the auth provider.
+server {
+    listen 443 ssl http2;
+    server_name authentik-aux.{{ base_domain }};
+
+    ssl_certificate     /etc/letsencrypt/live/authentik-aux.{{ base_domain }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/authentik-aux.{{ base_domain }}/privkey.pem;
+
+    location / {
+        proxy_pass         http://127.0.0.1:19000;
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Real-IP $remote_addr;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header   Upgrade $http_upgrade;
+        proxy_set_header   Connection "upgrade";
+        proxy_buffering    off;
+    }
+}
+
+# ── komodo-aux.thrillingpursuit.org — Komodo Core UI ─────────────────────
+server {
+    listen 443 ssl http2;
+    server_name komodo-aux.{{ base_domain }};
+
+    ssl_certificate     /etc/letsencrypt/live/komodo-aux.{{ base_domain }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/komodo-aux.{{ base_domain }}/privkey.pem;
+
+    include /etc/nginx/snippets/authentik-forward-auth.conf;
+
+    location / {
+        auth_request     /outpost.goauthentik.io/auth/nginx;
+        error_page 401 = @authentik_redirect;
+
+        auth_request_set $auth_cookie $upstream_http_set_cookie;
+        add_header       Set-Cookie $auth_cookie;
+        auth_request_set $authentik_username $upstream_http_x_authentik_username;
+        proxy_set_header X-authentik-username $authentik_username;
+
+        proxy_pass         http://127.0.0.1:9120;
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Real-IP $remote_addr;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header   Upgrade $http_upgrade;
+        proxy_set_header   Connection "upgrade";
+    }
+}
+
+# ── technitium-aux.thrillingpursuit.org — Technitium DNS admin ───────────
+server {
+    listen 443 ssl http2;
+    server_name technitium-aux.{{ base_domain }};
+
+    ssl_certificate     /etc/letsencrypt/live/technitium-aux.{{ base_domain }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/technitium-aux.{{ base_domain }}/privkey.pem;
+
+    include /etc/nginx/snippets/authentik-forward-auth.conf;
+
+    location / {
+        auth_request     /outpost.goauthentik.io/auth/nginx;
+        error_page 401 = @authentik_redirect;
+
+        auth_request_set $auth_cookie $upstream_http_set_cookie;
+        add_header       Set-Cookie $auth_cookie;
+        auth_request_set $authentik_username $upstream_http_x_authentik_username;
+        proxy_set_header X-authentik-username $authentik_username;
+
+        proxy_pass         http://127.0.0.1:5380;
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Real-IP $remote_addr;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header   Upgrade $http_upgrade;
+        proxy_set_header   Connection "upgrade";
+    }
+}

@@ -1,0 +1,17 @@
+services:
+  headscale:
+    image: headscale/headscale:latest
+    container_name: headscale
+    restart: unless-stopped
+    command: serve
+    volumes:
+      - "{{ headscale_data_dir }}:/var/lib/headscale"
+      - "{{ headscale_dir }}/config:/etc/headscale"
+    ports:
+      - "{{ headscale_internal_addr }}:8080"
+    networks:
+      - headscale
+
+networks:
+  headscale:
+    driver: bridge

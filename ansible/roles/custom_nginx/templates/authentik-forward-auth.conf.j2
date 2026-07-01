@@ -1,0 +1,29 @@
+# Authentik embedded outpost — forward auth endpoint.
+# Include this snippet in every protected server{} block.
+
+location = /outpost.goauthentik.io/auth/nginx {
+    internal;
+    proxy_pass              http://127.0.0.1:19000/outpost.goauthentik.io/auth/nginx;
+    proxy_pass_request_body off;
+    proxy_set_header        Content-Length "";
+    proxy_set_header        X-Original-URL $scheme://$http_host$request_uri;
+    proxy_set_header        Host $host;
+    proxy_set_header        X-Real-IP $remote_addr;
+    proxy_set_header        X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header        X-Forwarded-Proto $scheme;
+}
+
+location /outpost.goauthentik.io {
+    proxy_pass              http://127.0.0.1:19000/outpost.goauthentik.io;
+    proxy_set_header        Host $host;
+    proxy_set_header        X-Real-IP $remote_addr;
+    proxy_set_header        X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header        X-Forwarded-Proto $scheme;
+    proxy_http_version      1.1;
+    proxy_set_header        Upgrade $http_upgrade;
+    proxy_set_header        Connection "upgrade";
+}
+
+location @authentik_redirect {
+    return 302 https://authentik-aux.{{ base_domain }}/outpost.goauthentik.io/start?rd=$scheme://$http_host$request_uri;
+}

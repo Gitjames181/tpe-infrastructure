@@ -3,9 +3,6 @@ networks:
   authentik:
     external: true
     name: authentik_authentik
-  netbird:
-    external: true
-    name: netbird_netbird
 
 volumes:
   authentik_pg:
@@ -55,11 +52,12 @@ services:
     command: server
     networks:
       - authentik
-      - netbird
     volumes:
       - authentik_media:/media
       - authentik_certs:/certs
       - authentik_templates:/templates
+    ports:
+      - "127.0.0.1:19000:9000"
     environment:
       AUTHENTIK_REDIS__HOST: authentik-redis
       AUTHENTIK_POSTGRESQL__HOST: authentik-db
@@ -69,6 +67,9 @@ services:
       AUTHENTIK_SECRET_KEY: "{{ vault_authentik_secret_key }}"
       AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
       AUTHENTIK_LOG_LEVEL: info
+      AUTHENTIK_BOOTSTRAP_TOKEN: "{{ vault_authentik_bootstrap_token }}"
+      AUTHENTIK_BOOTSTRAP_EMAIL: "admin@{{ base_domain }}"
+      AUTHENTIK_BOOTSTRAP_PASSWORD: "{{ vault_authentik_bootstrap_password }}"
     depends_on:
       authentik-db:
         condition: service_healthy
