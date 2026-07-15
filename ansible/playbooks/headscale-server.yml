@@ -2,8 +2,8 @@
 # =============================================================================
 # PLAYBOOK: headscale-server.yml
 # Deploy Headscale VPN control plane on tpe-px1.
-# Creates per-host pre-auth keys with static IP assignments.
-# Must run before tailscale-enrol.yml.
+# nginx + certbot must run here so headscale.thrillingpursuit.org is reachable
+# before tailscale-enrol.yml runs (tailscale up needs the FQDN login server).
 #
 # Usage:
 #   ansible-playbook playbooks/headscale-server.yml
@@ -20,4 +20,6 @@
         file: ../vars/vault.yml
 
   roles:
+    - docker
+    - custom_nginx
     - headscale

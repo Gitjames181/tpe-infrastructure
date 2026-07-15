@@ -41,90 +41,39 @@
         (tailscale_status_raw.stdout | from_json).BackendState == 'Running'
       }}
 
-# ── Registration flow: tailscale up → headscale nodes register ────────────
-# This guarantees the static VPN IP defined in inventory (172.20.x.1).
-# tailscale up without --auth-key starts the auth request and waits;
-# headscale nodes register on the control node approves it with the forced IP.
-
-- name: Check if node is already registered with headscale
-  command: >-
-    docker exec headscale headscale nodes list --output json
+- name: Read pre-auth key from headscale control node
+  slurp:
+    src: "{{ tailscale_authkey_file }}"
+  register: headscale_authkey_slurp
   delegate_to: "{{ groups['control'][0] }}"
-  register: headscale_nodes_list
-  changed_when: false
-  failed_when: false
-  when: not ansible_check_mode
-
-- name: Set node-already-registered fact
-  set_fact:
-    tailscale_node_registered: >-
-      {{
-        headscale_nodes_list.stdout | length > 0 and
-        (headscale_nodes_list.stdout | from_json) | selectattr('givenName', 'equalto', inventory_hostname) | list | length > 0
-      }}
   when:
+    - not tailscale_is_running
     - not ansible_check_mode
-    - headscale_nodes_list.stdout is defined
 
-- name: Default node-registered fact to false if not set
-  set_fact:
-    tailscale_node_registered: false
-  when: tailscale_node_registered is not defined
-
-- name: Start tailscale auth request (points at headscale, waits for approval)
+- name: Enrol node into headscale via pre-auth key
   command: >-
     tailscale up
     --login-server https://headscale.{{ base_domain }}
     --hostname {{ inventory_hostname }}
+    --auth-key {{ headscale_authkey_slurp.content | b64decode | trim }}
     --accept-routes
     --timeout 120s
-  async: 130
-  poll: 0
-  register: tailscale_up_job
   when:
     - not tailscale_is_running
-    - not tailscale_node_registered
     - not ansible_check_mode
   changed_when: true
 
-- name: Capture node public key
-  command: tailscale node key
-  register: tailscale_node_key
-  retries: 12
-  delay: 5
-  until: tailscale_node_key.rc == 0 and tailscale_node_key.stdout | trim | length > 0
-  changed_when: false
-  when:
-    - not tailscale_is_running
-    - not tailscale_node_registered
-    - not ansible_check_mode
-
-- name: Register node on headscale with static VPN IP
-  command: >-
-    docker exec headscale headscale nodes register
-    --user {{ headscale_user | default('default') }}
-    --key nodekey:{{ tailscale_node_key.stdout | trim }}
-    --ip-addresses {{ vpn_ip }}
-  delegate_to: "{{ groups['control'][0] }}"
-  when:
-    - not tailscale_is_running
-    - not tailscale_node_registered
-    - not ansible_check_mode
-    - tailscale_node_key.stdout is defined
-  changed_when: true
-
-- name: Wait for tailscale async job to complete
-  async_status:
-    jid: "{{ tailscale_up_job.ansible_job_id }}"
-  register: tailscale_up_result
-  until: tailscale_up_result.finished
+- name: Verify tailscale is connected
+  command: tailscale status --json
+  register: tailscale_final_status
+  until: >-
+    tailscale_final_status.rc == 0 and
+    tailscale_final_status.stdout | length > 0 and
+    (tailscale_final_status.stdout | from_json).BackendState == 'Running'
   retries: 30
   delay: 5
-  when:
-    - not tailscale_is_running
-    - not tailscale_node_registered
-    - not ansible_check_mode
-    - tailscale_up_job.ansible_job_id is defined
+  changed_when: false
+  when: not ansible_check_mode
 
 - name: Verify tailscale has the correct VPN IP
   command: tailscale ip -4

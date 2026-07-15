@@ -1,0 +1,5 @@
+{
+  "env": {
+    "SOPS_AGE_KEY_FILE": "~/.config/age/tpe-key"
+  }
+}

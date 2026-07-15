@@ -24,6 +24,6 @@ This role also deploys internal .tpe ingress vhosts on compute/database nodes an
 Set this in inventory or group vars:
 
 ```yaml
-custom_nginx_package_url: https://github.com/Gitjames181/tpe-nginx-artefact/releases/download/master/nginx-artifact.tar.gz
+custom_nginx_package_url: https://raw.githubusercontent.com/Gitjames181/tpe-nginx-artefact/master/nginx-modsecurity-quic_1.0.0_amd64.deb
 custom_nginx_package_name: tpe-nginx
 ```

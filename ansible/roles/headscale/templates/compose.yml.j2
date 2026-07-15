@@ -1,6 +1,6 @@
 services:
   headscale:
-    image: headscale/headscale:latest
+    image: headscale/headscale:0.23.0
     container_name: headscale
     restart: unless-stopped
     command: serve
@@ -8,7 +8,7 @@ services:
       - "{{ headscale_data_dir }}:/var/lib/headscale"
       - "{{ headscale_dir }}/config:/etc/headscale"
     ports:
-      - "{{ headscale_internal_addr }}:8080"
+      - "{{ headscale_internal_addr }}:{{ headscale_port }}"
     networks:
       - headscale
 

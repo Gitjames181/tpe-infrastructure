@@ -41,6 +41,8 @@ vault_superset_secret_key: ENC[AES256_GCM,data:dhNDFn+z6bFlIyn7sZGA885sJ1KfN2VSm
 #ENC[AES256_GCM,data:AGcWMbzIjaE=,iv:5YRmFAs7A6T4wHJeVmY30b/QRNXVFq2NKEGZb4GpZhM=,tag:ZoNUbiGVPZdkc5FyD9DVWQ==,type:comment]
 vault_netdata_stream_key: ENC[AES256_GCM,data:yNmGXMPgDhHMZ3VR8Ga2tnykW8ooxu/fWs30h8E6GahlbLM+,iv:FMaoz2jYNYM6uLuf73B8RzKKJkmCYQpb98+AVlqbBvk=,tag:rOd437CFAZI14g+GZzIVTw==,type:str]
 vault_authentik_db_password: ENC[AES256_GCM,data:OxJX0RvJjdif/OAjgVvw2VgGkKve5IgHm6KlaofEBv4=,iv:AnNHf0h2pEaRUhxb28tijZYo+oV51nmvRM+JYbZUnz0=,tag:vWkr4bjE+cSgOkr9NsohDA==,type:str]
+vault_authentik_bootstrap_token: ENC[AES256_GCM,data:gfQOw/oTaTZ/8kqWCxXQpRbOTbsJJ0+/CAm7LkljExdnWws9PBsPdA==,iv:AJpQozKido63/DMA23XrdkPDj46ZpIY8uW1M3SO/LO0=,tag:2XEOwGZIbY3BsvDqqRZDXA==,type:str]
+vault_authentik_bootstrap_password: ENC[AES256_GCM,data:635uLtPJ594O36FxYKxIhBA01lSCGtH9,iv:p1nQlQ3UmOcSB3tm8eTopFfwBd9z22PSVUb/N0BoPOo=,tag:Hgw6qr01dXLdkiznY/PLmQ==,type:str]
 sops:
     age:
         - enc: |
@@ -52,7 +54,7 @@ sops:
             1h9fXiKqlNl6hjlxAiBsIf3uWh3r/QwUG4mNY+he9bTqa/soskKMUw==
             -----END AGE ENCRYPTED FILE-----
           recipient: age1t5ccfp07h5puujsav36z38zh0urgx9r7kzt7e6qpg4vc50d72esqw6uu5d
-    lastmodified: "2026-06-29T02:26:27Z"
-    mac: ENC[AES256_GCM,data:HdjY46jJC+CUPZA35yc8psvqobiY38LVPxy88z2X/qEIaByT9ktpoQWM2aVc1GUs2QGWbNPcMLFCUz67gPY5T+K7D1xEY+fHSlLAjERG89GdZv6idroWWIlBQrKY7XVKp7hGlcS9b87fp4RIzfy6lkeXacWpIzrmJXP4ZDcU9w0=,iv:YRxa447lZaYYAiQgyDzIVkK5q3shLlTrDb9rQuCzbZQ=,tag:wQgIKgHZULSF89O9aMtG+g==,type:str]
+    lastmodified: "2026-07-15T20:42:38Z"
+    mac: ENC[AES256_GCM,data:F9YifOgBBYkXOyfF40xbuNDKwSW6a/aiMX3S9rTUvXLhTIRdKXFAwv+wHbBG1gPkR9ftNM7vXslQhNDBpW9j1JIleiKoc8NtHZ279qA/HsD3CB+EqBs6DnNFGgBsim7Ol1dyS9OsaXDSdKGB9a908w2evq4x0PsIE88AHsKnNHM=,iv:Vxqb6Lpt71tGCTpALDPwfCN4Q1vogR6Fxz9R0FyGCQU=,tag:RwjyhNI+XurbxsYb3sZ5Kg==,type:str]
     unencrypted_suffix: _unencrypted
     version: 3.13.1

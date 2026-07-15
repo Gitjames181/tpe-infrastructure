@@ -46,5 +46,24 @@
   failed_when:
     - headscale_user_create.rc != 0
     - '"already exists" not in headscale_user_create.stderr'
+    - '"UNIQUE constraint failed" not in headscale_user_create.stderr'
   changed_when: headscale_user_create.rc == 0
+  when: not ansible_check_mode
+
+- name: Create reusable pre-auth key for node enrolment
+  command: >-
+    docker exec headscale headscale preauthkeys create
+    --user {{ headscale_user }}
+    --reusable
+    --expiration 24h
+    --output json
+  register: headscale_preauthkey_raw
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: Write pre-auth key to file
+  copy:
+    content: "{{ (headscale_preauthkey_raw.stdout | from_json).key }}"
+    dest: "{{ headscale_authkey_file }}"
+    mode: '0600'
   when: not ansible_check_mode

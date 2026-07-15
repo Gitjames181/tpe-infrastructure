@@ -1,9 +1,9 @@
 ---
-vpn_ip: "172.20.1.1"
+vpn_ip: "172.20.0.1"
 
 # Remote package source for the custom nginx build.
 # Set this to your internet-hosted .deb URL (GitHub Releases, S3, R2, etc.).
-custom_nginx_package_url: "https://github.com/Gitjames181/tpe-nginx-artefact/releases/download/master/nginx-artifact.tar.gz"
+custom_nginx_package_url: "https://raw.githubusercontent.com/Gitjames181/tpe-nginx-artefact/master/nginx-modsecurity-quic_1.0.0_amd64.deb"
 custom_nginx_package_name: "tpe-nginx"
 
 letsencrypt_email: "james@thrillingpursuit.org"

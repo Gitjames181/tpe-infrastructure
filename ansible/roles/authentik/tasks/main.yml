@@ -43,6 +43,24 @@
   changed_when: false
   when: not ansible_check_mode
 
+- name: Upsert Authentik bootstrap API token into database
+  command: >-
+    docker exec authentik-db psql -U {{ authentik_db_user }} -d {{ authentik_db_name }} -c
+    "INSERT INTO authentik_core_token
+       (token_uuid, identifier, key, intent, expiring, description, user_id, managed)
+     SELECT gen_random_uuid(),
+            'bootstrap-token',
+            '{{ vault_authentik_bootstrap_token }}',
+            'api',
+            false,
+            'Bootstrap API token',
+            id,
+            'goauthentik.io/core/default-bootstrap-token'
+     FROM authentik_core_user WHERE username = 'akadmin'
+     ON CONFLICT (managed) DO UPDATE SET key = EXCLUDED.key;"
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Wait for Authentik API to accept bootstrap token
   uri:
     url: "http://127.0.0.1:19000/api/v3/core/users/me/"

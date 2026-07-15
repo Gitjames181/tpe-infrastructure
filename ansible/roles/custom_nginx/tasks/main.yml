@@ -1,14 +1,27 @@
 ---
+- name: Normalize GitHub blob artifact URL to raw download URL
+  set_fact:
+    custom_nginx_resolved_package_url: >-
+      {{
+        custom_nginx_package_url
+        | regex_replace(
+          '^https://github\\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$',
+          'https://raw.githubusercontent.com/\\1/\\2/\\3/\\4'
+        )
+      }}
+
 - name: Ensure package URL is defined
   assert:
     that:
-      - custom_nginx_package_url | length > 0
-      - custom_nginx_package_url is regex('.*(\\.deb|\\.tar\\.gz)$')
+      - (custom_nginx_resolved_package_url | default(custom_nginx_package_url)) | length > 0
+      - (custom_nginx_resolved_package_url | default(custom_nginx_package_url)) is regex('.*(\\.deb|\\.tar\\.gz)$')
     fail_msg: "custom_nginx_package_url must be set to a remote .deb URL or .tar.gz containing a .deb"
 
 - name: Install ingress prerequisites
   apt:
     name:
+      - libgd3
+      - libjemalloc2
       - openssl
     state: present
     update_cache: false
@@ -21,7 +34,7 @@
 
 - name: Download custom nginx package
   get_url:
-    url: "{{ custom_nginx_package_url }}"
+    url: "{{ custom_nginx_resolved_package_url | default(custom_nginx_package_url) }}"
     dest: "{{ custom_nginx_package_tmp_path }}"
     mode: '0644'
   when: custom_nginx_pkg_check.rc != 0
@@ -33,7 +46,7 @@
     mode: '0755'
   when:
     - custom_nginx_pkg_check.rc != 0
-    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+    - (custom_nginx_resolved_package_url | default(custom_nginx_package_url)) is regex('.*\\.tar\\.gz$')
 
 - name: Extract tarball artifact
   unarchive:
@@ -42,7 +55,7 @@
     remote_src: true
   when:
     - custom_nginx_pkg_check.rc != 0
-    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+    - (custom_nginx_resolved_package_url | default(custom_nginx_package_url)) is regex('.*\\.tar\\.gz$')
 
 - name: Find .deb inside artifact tarball
   find:
@@ -52,7 +65,7 @@
   register: custom_nginx_deb_candidates
   when:
     - custom_nginx_pkg_check.rc != 0
-    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+    - (custom_nginx_resolved_package_url | default(custom_nginx_package_url)) is regex('.*\\.tar\\.gz$')
 
 - name: Ensure tarball contains a .deb package
   assert:
@@ -61,14 +74,14 @@
     fail_msg: "The artifact tarball does not contain a .deb package"
   when:
     - custom_nginx_pkg_check.rc != 0
-    - custom_nginx_package_url is regex('.*\\.tar\\.gz$')
+    - (custom_nginx_resolved_package_url | default(custom_nginx_package_url)) is regex('.*\\.tar\\.gz$')
 
 - name: Select package path for installation
   set_fact:
     custom_nginx_install_deb: >-
       {{
         (custom_nginx_deb_candidates.files | map(attribute='path') | list | first)
-        if (custom_nginx_package_url is regex('.*\\.tar\\.gz$'))
+        if ((custom_nginx_resolved_package_url | default(custom_nginx_package_url)) is regex('.*\\.tar\\.gz$'))
         else custom_nginx_package_tmp_path
       }}
   when: custom_nginx_pkg_check.rc != 0
@@ -78,6 +91,13 @@
     deb: "{{ custom_nginx_install_deb }}"
     state: present
   when: custom_nginx_pkg_check.rc != 0
+
+- name: Deploy base nginx config for custom package layout
+  template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+    mode: '0644'
+  notify: Reload custom nginx
 
 - name: Ensure internal TLS certificate directory exists
   file:
@@ -159,11 +179,17 @@
   loop:
     - /etc/nginx/conf.d/default.conf
     - /etc/nginx/sites-enabled/default
+    - /etc/nginx/conf.d/tpe-px1.conf
   when: inventory_hostname in groups['control']
   notify: Reload custom nginx
 
 - name: Test nginx config before reload (bootstrap)
-  command: nginx -t
+  shell: |
+    if command -v nginx >/dev/null 2>&1; then
+      nginx -t
+    else
+      /usr/share/nginx/sbin/nginx -t
+    fi
   changed_when: false
   when:
     - inventory_hostname in groups['control']
