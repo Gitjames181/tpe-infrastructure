@@ -4,18 +4,20 @@
 # One-shot TPE infrastructure deployment.
 #
 # Stages:
-#   1. bootstrap.yml          — common baseline, UFW, hardening (public IPs)
-#   2. headscale-server.yml   — deploy Headscale on tpe-px1, create auth keys
-#   3. tailscale-enrol.yml    — enrol all servers into Headscale VPN (public IPs)
-#   4. tpe-px1.yml            — Authentik, nginx ingress, Technitium DNS, Komodo Core
-#   5. tpe-px1-rmt1.yml       — Komodo Periphery, control stack
-#   6. tpe-dbx1.yml           — Postgres, Redis, pgBouncer, WAL-G
+#   1. headscale-server.yml   — deploy Headscale on tpe-px1, create auth keys
+#   2. tailscale-enrol.yml    — enrol all servers into Headscale VPN (serial)
+#   3. tpe-px1.yml            — common + Authentik, nginx, Technitium DNS, Komodo Core
+#   4. tpe-px1-rmt1.yml       — common + Komodo Periphery, tpe-agent, control stack
+#   5. tpe-dbx1.yml           — common + Postgres, Redis, pgBouncer, WAL-G
+#
+# Note: bootstrap.yml is a standalone runbook for fresh server provisioning only.
+# Each node playbook includes all baseline roles (common/ufw/fail2ban/crowdsec/netdata)
+# so this deploy is fully self-contained — no duplicate bootstrap pass needed.
 #
 # Usage:
 #   ansible-playbook playbooks/deploy.yml
 # =============================================================================
 
-- import_playbook: bootstrap.yml
 - import_playbook: headscale-server.yml
 - import_playbook: tailscale-enrol.yml
 - import_playbook: tpe-px1.yml

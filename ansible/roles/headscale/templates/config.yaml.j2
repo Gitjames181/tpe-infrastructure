@@ -41,5 +41,6 @@ dns:
   base_domain: "{{ headscale_base_domain }}"
   nameservers:
     global:
+      - "{{ hostvars[groups['control'][0]]['vpn_ip'] }}"
       - 1.1.1.1
       - 8.8.8.8

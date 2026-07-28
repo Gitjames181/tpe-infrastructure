@@ -26,3 +26,20 @@ dependency-reduced-pom.xml
 # OS
 .DS_Store
 *.swp
+
+# IDE and editor metadata
+.idea/
+.vscode/
+*.iml
+
+# Claude Code tool config
+.claude/
+
+# Ansible staging vault files (never commit plaintext)
+ansible/vars/vault_new.yml
+ansible/vars/vault_encrypted_new.yml
+ansible/vars/vault_plaintext*.yml
+ansible/next-steps.txt
+
+# Scratch files
+join-network.text

@@ -36,6 +36,7 @@
     regexp: '^(\s+listen_uri:)\s+.*'
     line: '\1 127.0.0.1:8081'
     backrefs: yes
+  notify: restart crowdsec
   when: not ansible_check_mode
 
 # local_api_credentials.yaml: the embedded crowdsec agent uses this file to
@@ -45,6 +46,7 @@
     path: /etc/crowdsec/local_api_credentials.yaml
     regexp: '^url:'
     line: 'url: http://127.0.0.1:8081'
+  notify: restart crowdsec
   when: not ansible_check_mode
 
 - name: Enable CrowdSec Prometheus metrics for Netdata
@@ -79,13 +81,32 @@
   changed_when: false
   when: not ansible_check_mode
 
-- name: Start CrowdSec on port 8081
+# Flush any queued handler (fires on fresh install when port config changed above).
+- name: Flush handlers before checking LAPI
+  meta: flush_handlers
+
+# Quick probe: if LAPI is already up, skip the restart entirely.
+# If the service is in a crash loop, systemd reports active briefly then exits —
+# the port probe catches this and forces a clean restart.
+- name: Check if CrowdSec LAPI is already responding
+  wait_for:
+    host: 127.0.0.1
+    port: 8081
+    timeout: 3
+  register: crowdsec_lapi_check
+  ignore_errors: true
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Start or restart CrowdSec if LAPI is not responding
   systemd:
     name: crowdsec
     state: restarted
     enabled: true
     daemon_reload: true
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - crowdsec_lapi_check is failed
 
 - name: Wait for CrowdSec LAPI to be ready on port 8081
   wait_for:
@@ -117,6 +138,8 @@
   loop:
     - cscli collections install crowdsecurity/sshd
     - cscli collections install crowdsecurity/linux
+  register: cscli_install
+  changed_when: "'already installed' not in (cscli_install.stderr | default('') | lower)"
   ignore_errors: true
 
 - name: Ensure CrowdSec is started and enabled

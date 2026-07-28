@@ -20,16 +20,10 @@
     replace: '\1{{ apt_mirror }}'
   when: apt_mirror | length > 0
 
-- name: Update apt cache
-  apt:
-    update_cache: true
-  changed_when: false
-  check_mode: false
-
 - name: Wait for apt lock to be released
   shell: |
     WAIT=0
-    while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
+    while fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock >/dev/null 2>&1; do
       if [ $WAIT -ge 120 ]; then
         echo "apt lock held for >120s — aborting" >&2
         exit 1
@@ -39,6 +33,12 @@
     done
   changed_when: false
   when: not ansible_check_mode
+
+- name: Update apt cache
+  apt:
+    update_cache: true
+  changed_when: false
+  check_mode: false
 
 - name: Upgrade packages
   apt:

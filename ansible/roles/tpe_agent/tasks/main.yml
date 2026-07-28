@@ -4,6 +4,7 @@
 # Builds the TPE Agent Docker image on tpe-px1-rmt1 from source.
 # Runs after the 'docker' role (Docker Engine must be present).
 # The running container is managed by Komodo via stacks/control/compose.yml.
+# Build is skipped unless source files have changed (hash sentinel).
 # =============================================================================
 
 - name: Install tpe-agent build dependencies (JDK 21 + Maven)
@@ -12,7 +13,7 @@
       - openjdk-21-jdk-headless
       - maven
     state: present
-    update_cache: true
+    update_cache: false
 
 - name: Create tpe-agent build directory
   file:
@@ -20,16 +21,39 @@
     state: directory
     mode: '0750'
 
+- name: Compute tpe-agent source checksum
+  local_action:
+    module: shell
+    _raw_params: find {{ playbook_dir }}/../../tpe-agent/src -type f | sort | xargs md5sum | md5sum | cut -d' ' -f1
+  register: tpe_agent_src_hash
+  changed_when: false
+
+- name: Read current tpe-agent build hash
+  slurp:
+    src: /opt/tpe-agent/.build_hash
+  register: tpe_agent_build_hash
+  failed_when: false
+
+- name: Set tpe-agent rebuild fact
+  set_fact:
+    tpe_agent_needs_rebuild: >-
+      {{
+        tpe_agent_build_hash.failed | default(true) or
+        (tpe_agent_build_hash.get('content', '') | b64decode | trim) != (tpe_agent_src_hash.stdout | trim)
+      }}
+
 - name: Copy tpe-agent source to server
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../tpe-agent/"
     dest: /opt/tpe-agent/
     mode: preserve
+  when: tpe_agent_needs_rebuild
 
 - name: Build tpe-agent fat jar
   command: mvn clean package -DskipTests
   args:
     chdir: /opt/tpe-agent
+  when: tpe_agent_needs_rebuild
 
 - name: Get docker group GID
   command: getent group docker
@@ -45,5 +69,13 @@
       args:
         DOCKER_GID: "{{ docker_group_entry.stdout.split(':')[2] }}"
     source: build
-    force_source: true
+    force_source: false
     state: present
+  when: tpe_agent_needs_rebuild
+
+- name: Write tpe-agent build hash sentinel
+  copy:
+    content: "{{ tpe_agent_src_hash.stdout | trim }}"
+    dest: /opt/tpe-agent/.build_hash
+    mode: '0644'
+  when: tpe_agent_needs_rebuild

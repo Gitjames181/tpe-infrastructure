@@ -32,6 +32,27 @@
   failed_when: false
   changed_when: false
 
+- name: Check installed package architecture
+  shell: dpkg -s {{ custom_nginx_package_name }} 2>/dev/null | awk '/^Architecture:/ {print $2}'
+  register: custom_nginx_installed_arch
+  failed_when: false
+  changed_when: false
+  when: custom_nginx_pkg_check.rc == 0
+
+- name: Remove package if installed arch does not match target arch
+  apt:
+    name: "{{ custom_nginx_package_name }}"
+    state: absent
+  when:
+    - custom_nginx_pkg_check.rc == 0
+    - custom_nginx_installed_arch.stdout != _custom_nginx_deb_arch
+
+- name: Re-check package presence after possible removal
+  shell: dpkg -s {{ custom_nginx_package_name }} >/dev/null 2>&1
+  register: custom_nginx_pkg_check
+  failed_when: false
+  changed_when: false
+
 - name: Download custom nginx package
   get_url:
     url: "{{ custom_nginx_resolved_package_url | default(custom_nginx_package_url) }}"
@@ -116,13 +137,13 @@
     creates: "{{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt"
   when: not ansible_check_mode
 
-- name: Deploy internal ingress vhost config (compute/database)
+- name: Deploy internal ingress vhost config (control/compute/database)
   template:
     src: tpe-internal.conf.j2
     dest: /etc/nginx/conf.d/tpe-internal.conf
     mode: '0644'
   when:
-    - inventory_hostname in groups['compute'] or inventory_hostname in groups['database']
+    - inventory_hostname in groups['control'] or inventory_hostname in groups['compute'] or inventory_hostname in groups['database']
   notify: Reload custom nginx
 
 - name: Ensure nginx service is enabled and running
@@ -147,21 +168,6 @@
     state: directory
     mode: '0755'
   when: inventory_hostname in groups['control']
-
-- name: Create nginx snippets directory
-  file:
-    path: /etc/nginx/snippets
-    state: directory
-    mode: '0755'
-  when: inventory_hostname in groups['control']
-
-- name: Deploy Authentik forward-auth nginx snippet
-  template:
-    src: authentik-forward-auth.conf.j2
-    dest: /etc/nginx/snippets/authentik-forward-auth.conf
-    mode: '0644'
-  when: inventory_hostname in groups['control']
-  notify: Reload custom nginx
 
 - name: Deploy bootstrap nginx config for ACME (control plane)
   template:
@@ -208,8 +214,6 @@
     certbot certonly --webroot -w /var/www/certbot
     -d headscale.{{ base_domain }}
     -d authentik-aux.{{ base_domain }}
-    -d komodo-aux.{{ base_domain }}
-    -d technitium-aux.{{ base_domain }}
     --non-interactive --agree-tos -m {{ letsencrypt_email }}
   args:
     creates: /etc/letsencrypt/live/headscale.{{ base_domain }}/fullchain.pem

@@ -27,7 +27,7 @@
   community.docker.docker_compose_v2:
     project_src: /opt/redis
     state: present
-    pull: always
+    pull: missing
 
 - name: Verify Redis is responding
   command: docker exec redis redis-cli -a {{ vault_redis_password }} ping

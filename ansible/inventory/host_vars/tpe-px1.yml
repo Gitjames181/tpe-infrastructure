@@ -1,5 +1,5 @@
 ---
-vpn_ip: "172.20.0.1"
+vpn_ip: "100.64.0.1"
 
 # Remote package source for the custom nginx build.
 # Set this to your internet-hosted .deb URL (GitHub Releases, S3, R2, etc.).

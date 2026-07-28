@@ -40,7 +40,7 @@
   community.docker.docker_compose_v2:
     project_src: /opt/postgres
     state: present
-    pull: always
+    pull: missing
 
 - name: Wait for Postgres to be healthy
   command: docker exec postgres pg_isready -U {{ vault_pg_superuser }}

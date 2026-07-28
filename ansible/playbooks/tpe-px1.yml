@@ -26,6 +26,7 @@
     - crowdsec
     - netdata
     - docker
+    - headscale
     - authentik
     - custom_nginx
     - technitium_dns

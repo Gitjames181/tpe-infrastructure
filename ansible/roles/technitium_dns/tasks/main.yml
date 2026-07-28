@@ -22,15 +22,7 @@
   community.docker.docker_compose_v2:
     project_src: /opt/technitium
     state: present
-    pull: always
-
-# Technitium must own 0.0.0.0:53. If NetBird grabbed it first (race on host network),
-# restart the container so it can rebind now that NetBird uses port 5053 instead.
-- name: Restart Technitium to ensure it owns 0.0.0.0:53
-  community.docker.docker_container:
-    name: technitium-dns
-    state: started
-    restart: true
+    pull: missing
 
 - name: Wait for Technitium API to be ready
   uri:

@@ -1,5 +1,63 @@
-# Internal .tpe ingress for non-control nodes.
-# Control-node ingress is managed by the custom_nginx role (tpe-px1.conf.j2).
+# Internal .tpe ingress — control, compute, and database nodes.
+
+{% if inventory_hostname in groups['control'] %}
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name authentik.tpe;
+
+    ssl_certificate {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt;
+    ssl_certificate_key {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:19000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name komodo.tpe;
+
+    ssl_certificate {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt;
+    ssl_certificate_key {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:9120;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name dns.tpe;
+
+    ssl_certificate {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt;
+    ssl_certificate_key {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:5380;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+{% endif %}
 
 {% if inventory_hostname in groups['compute'] %}
 server {
@@ -46,26 +104,6 @@ server {
 
     location / {
         proxy_pass http://127.0.0.1:8088;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-
-server {
-    listen 80;
-    listen 443 ssl;
-    server_name authentik.tpe;
-
-    ssl_certificate {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt;
-    ssl_certificate_key {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.key;
-
-    location / {
-        proxy_pass http://127.0.0.1:9000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

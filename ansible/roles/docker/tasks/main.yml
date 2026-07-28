@@ -63,7 +63,10 @@
             "hard": 64000,
             "soft": 64000
           }
-        }
+        },
+        "default-address-pools": [
+          { "base": "192.168.0.0/16", "size": 24 }
+        ]
       }
     mode: '0644'
   notify: restart docker

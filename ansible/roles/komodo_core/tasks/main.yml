@@ -2,7 +2,7 @@
 # =============================================================================
 # ROLE: komodo_core
 # Deploys Komodo Core + MongoDB on tpe-px1.
-# Web UI accessible at komodo.tpe (172.20.1.1:9120) over VPN only.
+# Web UI accessible at komodo.tpe over VPN only (nginx proxy on tpe-px1).
 # MongoDB state is reconstructable from Git — not backed up separately.
 # =============================================================================
 

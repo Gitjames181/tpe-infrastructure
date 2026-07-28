@@ -1,1 +1,0 @@
-  netbird up --management-url http://<tpe-px1-ip>:8090 --setup-key $(cat netbird-setup-key.txt)

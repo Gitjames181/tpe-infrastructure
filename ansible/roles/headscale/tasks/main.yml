@@ -21,6 +21,38 @@
     dest: "{{ headscale_dir }}/compose.yml"
     mode: '0640'
 
+- name: Read current IP prefix sentinel
+  slurp:
+    src: "{{ headscale_data_dir }}/.ip_prefix"
+  register: headscale_prefix_sentinel
+  failed_when: false
+
+- name: Set prefix changed fact
+  set_fact:
+    headscale_prefix_changed: >-
+      {{
+        headscale_prefix_sentinel.failed | default(true) or
+        (headscale_prefix_sentinel.get('content', '') | b64decode | trim) != headscale_ip_prefix
+      }}
+
+- name: Stop headscale stack before DB wipe
+  community.docker.docker_compose_v2:
+    project_src: "{{ headscale_dir }}"
+    project_name: headscale
+    state: absent
+  when:
+    - headscale_prefix_changed
+    - not ansible_check_mode
+  ignore_errors: true
+
+- name: Wipe headscale database when IP prefix has changed
+  file:
+    path: "{{ headscale_data_dir }}/db.sqlite"
+    state: absent
+  when:
+    - headscale_prefix_changed
+    - not ansible_check_mode
+
 - name: Start headscale stack
   community.docker.docker_compose_v2:
     project_src: "{{ headscale_dir }}"
@@ -48,6 +80,13 @@
     - '"already exists" not in headscale_user_create.stderr'
     - '"UNIQUE constraint failed" not in headscale_user_create.stderr'
   changed_when: headscale_user_create.rc == 0
+  when: not ansible_check_mode
+
+- name: Write IP prefix sentinel
+  copy:
+    content: "{{ headscale_ip_prefix }}"
+    dest: "{{ headscale_data_dir }}/.ip_prefix"
+    mode: '0600'
   when: not ansible_check_mode
 
 - name: Create reusable pre-auth key for node enrolment

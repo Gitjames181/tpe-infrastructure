@@ -11,7 +11,7 @@ technitium_dns_records:
   - { name: apisix,    ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: airflow,   ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: superset,  ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
-  - { name: authentik, ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: authentik, ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
   - { name: camel,     ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: tpe-agent, ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: netdata,   ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
