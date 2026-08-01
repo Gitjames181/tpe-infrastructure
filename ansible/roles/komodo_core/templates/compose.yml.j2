@@ -45,6 +45,7 @@ services:
       KOMODO_MONGO_USERNAME: komodo
       KOMODO_MONGO_PASSWORD: {{ vault_komodo_passkey }}
       KOMODO_LOCAL_AUTH: "true"
+      KOMODO_ENABLE_NEW_USERS: "true"
       KOMODO_DISABLE_USER_REGISTRATION: "false"
     depends_on:
       komodo-mongo:

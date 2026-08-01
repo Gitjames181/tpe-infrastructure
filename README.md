@@ -354,7 +354,7 @@ To add records for new services (or do it in code — see [Section 10](#10-addin
 Once your admin account is confirmed, disable open registration so no other users can self-sign-up:
 
 ```bash
-ssh root@100.64.0.1 "sed -i 's/KOMODO_DISABLE_USER_REGISTRATION: \"false\"/KOMODO_DISABLE_USER_REGISTRATION: \"true\"/' /opt/komodo/compose.yml && docker compose -f /opt/komodo/compose.yml up -d"
+ssh root@100.64.0.1 "sed -i 's/KOMODO_ENABLE_NEW_USERS: \"true\"/KOMODO_ENABLE_NEW_USERS: \"false\"/' /opt/komodo/compose.yml && docker compose -f /opt/komodo/compose.yml up -d --force-recreate komodo-core"
 ```
 
 **Wire up the Periphery server:**
