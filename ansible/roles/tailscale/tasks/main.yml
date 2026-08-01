@@ -103,6 +103,7 @@
     --hostname {{ inventory_hostname }}
     --auth-key {{ headscale_authkey_slurp.content | b64decode | trim }}
     --accept-routes
+    --accept-dns=false
     --timeout 120s
   when:
     - not ansible_check_mode

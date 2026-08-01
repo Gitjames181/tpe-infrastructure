@@ -382,27 +382,68 @@ curl -fsSL https://tailscale.com/install.sh | sh
 
 Windows: download from [tailscale.com/download](https://tailscale.com/download).
 
-### Step 2: Join the VPN
+### Step 2: Configure DNS
+
+The `.tpe` zone is served by Technitium at `100.64.0.1`. Tailscale's built-in magic DNS does not work with self-hosted Headscale, so you must configure systemd-resolved directly and disable Tailscale's DNS push.
 
 ```bash
-sudo tailscale up --login-server https://headscale.thrillingpursuit.org
+sudo mkdir -p /etc/systemd/resolved.conf.d
+sudo tee /etc/systemd/resolved.conf.d/tpe-dns.conf > /dev/null <<EOF
+[Resolve]
+DNS=100.64.0.1
+Domains=~tpe
+EOF
+sudo systemctl restart systemd-resolved
 ```
 
-This opens a browser authentication URL. Approve the device in your browser.
+Also remove `mdns4_minimal [NOTFOUND=return]` from `/etc/nsswitch.conf` if present — it intercepts `.tpe` lookups before they reach the DNS resolver:
+
+```bash
+sudo python3 -c "
+import re, pathlib
+p = pathlib.Path('/etc/nsswitch.conf')
+txt = p.read_text()
+txt = re.sub(r'(^hosts:\s+.*?)\s+mdns4_minimal\s+\[NOTFOUND=return\]', r'\1', txt, flags=re.M)
+p.write_text(txt)
+"
+```
+
+For persistent reconnects (VPN drops, laptop sleep), add a NetworkManager dispatcher that automatically restores DNS when the VPN reconnects:
+
+```bash
+sudo tee /etc/NetworkManager/dispatcher.d/99-tailscale-dns > /dev/null <<'EOF'
+#!/bin/bash
+[ "$1" = "tailscale0" ] && [ "$2" = "up" ] && systemctl restart systemd-resolved
+EOF
+sudo chmod +x /etc/NetworkManager/dispatcher.d/99-tailscale-dns
+```
+
+### Step 3: Join the VPN
+
+```bash
+sudo tailscale up --login-server https://headscale.thrillingpursuit.org --accept-dns=false
+```
+
+This opens a browser authentication URL. Approve the device in your browser. Once connected, restart systemd-resolved to flush any stale DNS state tailscaled may have injected before the `--accept-dns=false` flag took effect:
+
+```bash
+sudo systemctl restart systemd-resolved
+```
 
 Alternatively, an administrator can issue a pre-auth key:
 
 ```bash
 # On tpe-px1 — generate a key
-docker exec headscale headscale preauthkeys create --user default --reusable --expiration 24h
+ssh root@89.167.82.220 'docker exec headscale headscale preauthkeys create --user default --reusable --expiration 24h'
 
 # On the new machine — use the key
 sudo tailscale up \
   --login-server https://headscale.thrillingpursuit.org \
+  --accept-dns=false \
   --auth-key <preauthkey>
 ```
 
-### Step 3: Verify Connection
+### Step 4: Verify Connection
 
 ```bash
 tailscale status
@@ -412,18 +453,16 @@ tailscale ip
 # Your machine receives the next sequential IP (e.g. 100.64.0.4)
 ```
 
-### Step 4: Verify DNS
+### Step 5: Verify DNS
 
 ```bash
 ping komodo.tpe    # Should resolve to 100.64.0.1
 ping db.tpe        # Should resolve to 100.64.0.3
 ```
 
-> **macOS:** If `.tpe` resolution fails, verify Tailscale's DNS configuration in System Settings → Network → DNS.
->
-> **Linux:** Run `resolvectl status` and confirm the `tailscale0` interface shows `100.64.0.1` as its nameserver with `tpe` search domain.
+> **Linux:** Run `resolvectl status` and confirm the Global section shows `Current DNS Server: 100.64.0.1` with `~tpe` domain routing.
 
-### Step 5: Access Services
+### Step 6: Access Services
 
 | Service | URL |
 |---|---|
