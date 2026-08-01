@@ -342,9 +342,44 @@ To add records for new services (or do it in code — see [Section 10](#10-addin
 
 ### Komodo
 
-1. Open `https://komodo.tpe` and complete the setup wizard
-2. Add tpe-px1-rmt1 as a Periphery server: **Servers → Add → `http://100.64.0.2:8120`**, passkey from `vault_komodo_passkey`
-3. Register the control stack from `/opt/stacks/control/` on tpe-px1-rmt1
+**First login — create the admin account:**
+
+1. Open `https://komodo.tpe` in your browser (VPN required)
+2. You will see a registration form — the first user to register automatically becomes the admin
+3. Enter your chosen username and password and submit
+4. Confirm you can log in and access the full UI
+
+**Lock down registration:**
+
+Once your admin account is confirmed, disable open registration so no other users can self-sign-up:
+
+```bash
+ssh root@100.64.0.1 "sed -i 's/KOMODO_DISABLE_USER_REGISTRATION: \"false\"/KOMODO_DISABLE_USER_REGISTRATION: \"true\"/' /opt/komodo/compose.yml && docker compose -f /opt/komodo/compose.yml up -d"
+```
+
+**Wire up the Periphery server:**
+
+5. **Servers → Add Server → `http://100.64.0.2:8120`**, passkey from `vault_komodo_passkey`
+
+**Generate an API keypair for automation:**
+
+6. In the Komodo UI go to **Settings → API Keys → Create**
+7. Copy the key and secret, then add them to the vault:
+
+```bash
+sops ansible/vars/vault.yml
+# Set vault_komodo_api_key and vault_komodo_api_secret
+```
+
+8. Redeploy tpe-px1-rmt1 to inject the keys into the tpe-agent:
+
+```bash
+make deploy PLAYBOOK=tpe-px1-rmt1.yml
+```
+
+**Register the control stack:**
+
+9. Register the control stack from `/opt/stacks/control/` on tpe-px1-rmt1
 
 ### PostgreSQL
 
