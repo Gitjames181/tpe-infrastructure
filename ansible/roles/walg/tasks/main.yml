@@ -1,11 +1,20 @@
 ---
 # =============================================================================
 # ROLE: walg
-# Continuous Postgres WAL archiving to Hetzner Object Storage.
-# Base backup: daily at 02:00 UTC via cron.
-# WAL archiving: continuous via archive_command in Postgres config.
-# Retention: 7 daily base backups.
-# Recovery: point-in-time via WAL replay.
+# Backup for both Postgres and MySQL to Hetzner Object Storage.
+#
+# Postgres:
+#   WAL archiving: continuous via archive_command in Postgres config.
+#   Base backup: daily at 02:00 UTC. Retention: 7 daily base backups.
+#   Binary: /usr/local/bin/wal-g (wal-g-pg-* build, mounted into container).
+#
+# MySQL:
+#   Binlog archiving: every 5 minutes via cron.
+#   Base backup: daily at 04:00 UTC. Retention: 7 daily base backups.
+#   Binary: /usr/local/bin/wal-g-mysql (wal-g-mysql-* build, runs on host).
+#   Connects to MySQL via TCP DSN — no binary-in-container needed.
+#
+# Recovery (both): point-in-time via base backup + log/binlog replay.
 # =============================================================================
 
 - name: Check if WAL-G is already installed
@@ -78,3 +87,69 @@
       set -a && source /etc/walg/walg.env && set +a &&
       docker exec postgres wal-g delete retain FULL 7 --confirm
       >> /var/log/walg-cleanup.log 2>&1
+
+# -----------------------------------------------------------------------------
+# MySQL WAL-G — wal-g-mysql binary + env + cron jobs
+# -----------------------------------------------------------------------------
+
+- name: Check if WAL-G MySQL binary is already installed
+  stat:
+    path: /usr/local/bin/wal-g-mysql
+  register: walg_mysql_binary
+
+- name: Install WAL-G MySQL binary
+  shell: |
+    set -e
+    WALG_VERSION=$(curl -s https://api.github.com/repos/wal-g/wal-g/releases/latest | grep tag_name | cut -d'"' -f4)
+    UBUNTU_VERSION=$(lsb_release -rs)
+    DPKG_ARCH=$(dpkg --print-architecture)
+    if [ "$DPKG_ARCH" = "arm64" ]; then ARCH="aarch64"; else ARCH="$DPKG_ARCH"; fi
+    TARBALL="wal-g-mysql-${UBUNTU_VERSION}-${ARCH}.tar.gz"
+    curl -fsSL "https://github.com/wal-g/wal-g/releases/download/${WALG_VERSION}/${TARBALL}" \
+      -o /tmp/walg-mysql.tar.gz
+    tar xz -C /tmp/ -f /tmp/walg-mysql.tar.gz
+    EXTRACTED=$(find /tmp -name 'wal-g-mysql-*' -type f | head -1)
+    if [ -z "$EXTRACTED" ]; then
+      echo "WAL-G MySQL binary not found after extraction" >&2
+      exit 1
+    fi
+    mv "$EXTRACTED" /usr/local/bin/wal-g-mysql
+    chmod +x /usr/local/bin/wal-g-mysql
+    rm -f /tmp/walg-mysql.tar.gz
+    wal-g-mysql --version
+  when: not walg_mysql_binary.stat.exists and not ansible_check_mode
+
+- name: Deploy WAL-G MySQL environment config
+  template:
+    src: walg-mysql.env.j2
+    dest: /etc/walg/walg-mysql.env
+    mode: '0600'
+
+- name: Deploy MySQL base backup cron job
+  cron:
+    name: "WAL-G MySQL daily base backup"
+    hour: "4"
+    minute: "0"
+    job: >
+      set -a && source /etc/walg/walg-mysql.env && set +a &&
+      wal-g-mysql backup-push
+      >> /var/log/walg-mysql-backup.log 2>&1
+
+- name: Deploy MySQL retention cleanup cron job
+  cron:
+    name: "WAL-G MySQL retention cleanup"
+    hour: "5"
+    minute: "0"
+    job: >
+      set -a && source /etc/walg/walg-mysql.env && set +a &&
+      wal-g-mysql delete retain FULL 7 --confirm
+      >> /var/log/walg-mysql-cleanup.log 2>&1
+
+- name: Deploy MySQL binlog archiving cron job
+  cron:
+    name: "WAL-G MySQL binlog push"
+    minute: "*/5"
+    job: >
+      set -a && source /etc/walg/walg-mysql.env && set +a &&
+      wal-g-mysql wal-push
+      >> /var/log/walg-mysql-binlog.log 2>&1

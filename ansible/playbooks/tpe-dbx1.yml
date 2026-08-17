@@ -1,7 +1,7 @@
 ---
 # =============================================================================
 # PLAYBOOK: tpe-dbx1.yml
-# Database Server — Postgres, Redis, WAL-G, pgBouncer
+# Database Server — Postgres, MySQL, Redis, WAL-G, pgBouncer
 # Connects via public IP (ansible_host in inventory). vpn_ip fact is used
 # only for config templates and firewall rules, not as the SSH target.
 #
@@ -29,6 +29,7 @@
     - custom_nginx
     - postgres
     - redis
+    - mysql
     - walg
 
   post_tasks:

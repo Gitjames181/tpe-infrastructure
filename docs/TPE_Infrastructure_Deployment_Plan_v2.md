@@ -8,7 +8,7 @@ v2.0 | Production | Three-Server Architecture | Set-and-Forget
 | --- | --- | --- | --- | --- |
 | tpe-px1 | Control Plane | CX22 — 2 vCPU / 4 GB | 172.20.1.1 | Komodo Core, MongoDB, Technitium DNS |
 | tpe-px1-rmt1 | Compute / Runtime | CAX41 — 16 ARM vCPU / 32 GB | 172.20.2.1 | Komodo Periphery, Control Stack |
-| tpe-dbx1 | Database | CX32 — 4 vCPU / 8 GB | 172.20.3.1 | Postgres, Redis, WAL-G, pgBouncer |
+| tpe-dbx1 | Database | CX32 — 4 vCPU / 8 GB | 172.20.3.1 | Postgres, MySQL, Redis, WAL-G, pgBouncer |
 
 Version 2.0 | Director: James | Company No. 15624052
 
@@ -57,7 +57,7 @@ The entire TPE overlay occupies 172.20.0.0/16. Each server zone is a /24, provid
 | --- | --- | --- | --- | --- |
 | Control | 172.20.1.0/24 | tpe-px1 | 172.20.1.1 | Komodo Core, DNS, Netdata, CrowdSec |
 | Compute | 172.20.2.0/24 | tpe-px1-rmt1 | 172.20.2.1 | Komodo Periphery, Control Stack |
-| Database | 172.20.3.0/24 | tpe-dbx1 | 172.20.3.1 | Postgres, Redis, pgBouncer, WAL-G |
+| Database | 172.20.3.0/24 | tpe-dbx1 | 172.20.3.1 | Postgres, MySQL, Redis, pgBouncer, WAL-G |
 | Reserved — Edge | 172.20.10.0/24 | (future) | — | CDN/edge nodes, regional scale-out |
 | Reserved — Regional | 172.20.20.0/24 | (future) | — | Read replicas, secondary regions |
 | Reserved — CI | 172.20.100.0/24 | (future) | — | Ephemeral CI runners, autoscale pool |
@@ -117,6 +117,7 @@ Every server runs the same security baseline applied by the common, ufw, fail2ba
 | komodo\_core | Yes | — | — |
 | komodo\_periphery | — | Yes | — |
 | postgres | — | — | Yes |
+| mysql | — | — | Yes |
 | redis | — | — | Yes |
 | walg | — | — | Yes |
 
@@ -126,18 +127,29 @@ All stateful data lives on tpe-dbx1 and nowhere else. Absolute separation: no ap
 
 | **Service** | **Port (VPN)** | **Purpose** | **Notes** |
 | --- | --- | --- | --- |
-| Postgres 16 | 172.20.3.1:5432 | Primary database | Direct access for admin and WAL-G only |
+| Postgres 16 | 172.20.3.1:5432 | Primary relational DB | Direct access for admin and WAL-G only |
 | pgBouncer | 172.20.3.1:6432 | Connection pooler | All application connections use this port |
+| MySQL 8.4 | 172.20.3.1:3306 | Secondary relational DB | MySQL-native workloads; GTID + ROW binlog enabled |
 | Redis 7 | 172.20.3.1:6379 | Cache / session store | AOF persistence, password protected |
-| WAL-G | — | Continuous WAL archiving | Ships WAL to Hetzner Object Storage in real-time |
+| WAL-G | — | Continuous archiving (both DBs) | Postgres WAL + MySQL binlogs → Hetzner Object Storage |
 
 ### **Backup & Recovery**
 
-| **What** | **When** | **Where** | **Recovery RTO** |
+**Postgres**
+
+| **What** | **When** | **Where** | **RPO / RTO** |
 | --- | --- | --- | --- |
-| Base backup (full snapshot) | Daily at 02:00 UTC | Hetzner Object Storage | < 30 minutes |
-| WAL archiving (continuous) | Every 60 seconds | Hetzner Object Storage | Point-in-time — seconds of data loss max |
-| Retention | 7 daily base backups kept | Auto-cleaned by WAL-G cron | — |
+| Base backup (full snapshot) | Daily at 02:00 UTC | `s3://<bucket>/postgres` | RTO < 30 min |
+| WAL archiving (continuous) | Every ~60 seconds | `s3://<bucket>/postgres` | RPO ~60 s |
+| Retention | 7 daily base backups | Auto-cleaned by WAL-G cron | — |
+
+**MySQL**
+
+| **What** | **When** | **Where** | **RPO / RTO** |
+| --- | --- | --- | --- |
+| Base backup (full snapshot) | Daily at 04:00 UTC | `s3://<bucket>/mysql` | RTO < 30 min |
+| Binlog archiving | Every 5 minutes | `s3://<bucket>/mysql` | RPO ~5 min |
+| Retention | 7 daily base backups | Auto-cleaned by WAL-G cron | — |
 
 # **5. Infrastructure as Code — Repository Structure**
 

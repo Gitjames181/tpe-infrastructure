@@ -52,6 +52,12 @@ vault_pg_app_password: "$(gen_hex 24)"
 # Redis
 vault_redis_password: "$(gen_hex 24)"
 
+# MySQL
+vault_mysql_root_user: "root"
+vault_mysql_root_password: "$(gen_hex 24)"
+vault_mysql_app_user: "tpe_mysql_app"
+vault_mysql_app_password: "$(gen_hex 24)"
+
 # WAL-G / S3 — FILL THESE IN MANUALLY
 vault_s3_endpoint: "https://CHANGE_ME.your-s3-provider.example"
 vault_s3_bucket: "CHANGE_ME"

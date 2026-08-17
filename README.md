@@ -110,6 +110,7 @@ graph TB
 
         subgraph DBX1["tpe-dbx1 — Database (100.64.0.3)"]
             Postgres["PostgreSQL 16\n+ pgBouncer\n:5432 / :6432"]
+            MySQL["MySQL 8.4\n:3306"]
             Redis["Redis 7\n:6379"]
             WALG["WAL-G\nS3 Archiving"]
         end
@@ -156,6 +157,9 @@ Internal DNS server managing the `.tpe` zone. Every internal service has an A re
 #### PostgreSQL + pgBouncer (tpe-dbx1)
 Postgres 16 is the primary relational database. pgBouncer provides connection pooling in transaction mode — all application connections use `db.tpe:6432` (pgBouncer), never the direct Postgres port. Both are bound to the VPN IP only. WAL archiving continuously ships transaction logs to S3.
 
+#### MySQL 8.4 (tpe-dbx1)
+MySQL 8.4 LTS runs alongside Postgres for workloads that require MySQL-native features. Bound to the VPN IP on port 3306. Binary logging (ROW format, GTID mode) is enabled to support WAL-G continuous binlog archiving and point-in-time recovery.
+
 #### Redis (tpe-dbx1)
 Redis 7 with AOF persistence and LRU eviction. Used for caching, session state, and message brokering. Password-protected, VPN-bound, max 2 GB memory.
 
@@ -172,7 +176,7 @@ Real-time system and container monitoring. tpe-px1-rmt1 acts as the streaming pa
 A Java application built from source during deploy. Provides the internal API for TPE's proprietary automation workflows. Built with Maven + JDK 21, packaged as a Docker image, and managed at runtime by Komodo via the control stack compose file.
 
 #### WAL-G (tpe-dbx1)
-Continuous Postgres backup tool. Runs as a wrapper around the Postgres `archive_command` — every WAL segment is shipped to S3 immediately. Daily cron jobs push full base backups and enforce 7-day retention.
+Backup solution for both Postgres and MySQL. For Postgres: every WAL segment is shipped to S3 via `archive_command`, with daily full base backups and 7-day retention (~60 s RPO). For MySQL: binlogs are archived every 5 minutes (`wal-g-mysql wal-push`), with daily full base backups and 7-day retention (~5 min RPO). Both use separate S3 prefixes (`/postgres`, `/mysql`) under the same bucket.
 
 ### Communication Flow
 
@@ -301,7 +305,7 @@ make deploy
 2. **tailscale-enrol.yml** — Tailscale installed and enrolled on all three servers sequentially (`serial: 1`), each receiving its designated VPN IP
 3. **tpe-px1.yml** — Full control plane: hardening, UFW, fail2ban, CrowdSec, Netdata, Docker, Headscale, Authentik, nginx, Technitium DNS, Komodo Core
 4. **tpe-px1-rmt1.yml** — Compute node: same baseline, plus Docker, nginx, TPE Agent (Maven build), Komodo Periphery, control stack
-5. **tpe-dbx1.yml** — Database node: same baseline, plus Docker, nginx, Postgres + pgBouncer, Redis, WAL-G. SSH TCP forwarding locked down post-deploy.
+5. **tpe-dbx1.yml** — Database node: same baseline, plus Docker, nginx, Postgres + pgBouncer, MySQL, Redis, WAL-G. SSH TCP forwarding locked down post-deploy.
 
 **Expected duration:** 15–30 minutes on fresh servers.
 
@@ -535,6 +539,7 @@ docker exec headscale headscale nodes delete --identifier <ID>
 | **Kafka** | `kafka.tpe:9092` | — | Message broker | TLS client certs | Yes — TCP only |
 | **PostgreSQL direct** | `db.tpe:5432` | — | Primary database (admin only) | `vault_pg_superuser` | Yes |
 | **pgBouncer** | `db.tpe:6432` | — | Connection pooler (apps) | `vault_pg_app_user` | Yes |
+| **MySQL** | `db.tpe:3306` | — | MySQL database | `vault_mysql_app_user` | Yes — TCP only |
 | **Redis** | `redis.tpe:6379` | — | Cache / session | `vault_redis_password` | Yes — TCP only |
 
 > Services marked "Not deployed by default" (APISIX, Airflow, Superset, Camel, Kafka) have DNS and nginx vhosts reserved but no running containers. Deploy them via Komodo stacks when needed.

@@ -79,7 +79,7 @@ ansible-playbook playbooks/deploy.yml
 | 3 | `tailscale-enrol.yml` | all (serial: 1) | ~6 min | Tailscale installed + each node registered with static VPN IP |
 | 4 | `tpe-px1.yml` | tpe-px1 | ~8 min | Authentik + API provisioning, nginx + Let's Encrypt, Technitium DNS, Komodo Core |
 | 5 | `tpe-px1-rmt1.yml` | tpe-px1-rmt1 | ~5 min | tpe-agent build, Komodo Periphery, control stack .env |
-| 6 | `tpe-dbx1.yml` | tpe-dbx1 | ~4 min | Postgres, Redis, WAL-G, pgBouncer |
+| 6 | `tpe-dbx1.yml` | tpe-dbx1 | ~5 min | Postgres, MySQL, Redis, WAL-G, pgBouncer |
 
 **Total cold-start time: ~30 minutes.**
 
@@ -307,19 +307,40 @@ All persistent data services live on tpe-dbx1. Ports bind to `172.20.3.1` (VPN I
 |---------|------|---------|
 | Postgres 16 | 172.20.3.1:5432 | Primary relational DB — direct access for migrations / WAL-G only |
 | pgBouncer | 172.20.3.1:6432 | Connection pool — **all application connections go here** |
+| MySQL 8.4 | 172.20.3.1:3306 | Secondary relational DB — MySQL-native workloads |
 | Redis 7 | 172.20.3.1:6379 | Cache + session store with AOF persistence |
-| WAL-G | cron (no port) | Continuous WAL archiving to S3-compatible object storage |
+| WAL-G | cron (no port) | Continuous WAL/binlog archiving to S3-compatible object storage |
 
-### WAL-G Backup Schedule
+### WAL-G Backup Schedule — Postgres
 
 | Time (UTC) | Job |
 |------------|-----|
 | 02:00 | `wal-g backup-push $PGDATA` — full base backup |
 | 03:00 | `wal-g delete retain FULL 7 --confirm` — trim to 7 daily base backups |
+| continuous | `archive_command = 'wal-g wal-push %p'` — WAL segment archiving (~60 s RPO) |
 
-Archive command in `postgresql.conf`: `archive_command = 'wal-g wal-push %p'`
+Postgres restore: `wal-g backup-fetch $PGDATA LATEST && wal-g wal-fetch %f %p`
 
-Restore: `wal-g backup-fetch $PGDATA LATEST && wal-g wal-fetch %f %p`
+### WAL-G Backup Schedule — MySQL
+
+`wal-g-mysql` runs on the host and connects to MySQL via TCP DSN. MySQL data is stored as a bind mount at `/opt/mysql/data`, giving host-side access to binlog files.
+
+| Time (UTC) | Job |
+|------------|-----|
+| 04:00 | `wal-g-mysql backup-push` — full base backup |
+| 05:00 | `wal-g-mysql delete retain FULL 7 --confirm` — trim to 7 daily base backups |
+| every 5 min | `wal-g-mysql wal-push` — binlog archiving (~5 min RPO) |
+
+MySQL restore:
+```bash
+cd /opt/mysql && docker compose down
+rm -rf /opt/mysql/data/*
+set -a && source /etc/walg/walg-mysql.env && set +a
+wal-g-mysql backup-fetch LATEST
+docker compose up -d
+```
+
+S3 prefixes are isolated: Postgres → `s3://<bucket>/postgres`, MySQL → `s3://<bucket>/mysql`.
 
 ---
 
@@ -396,6 +417,7 @@ Security patches applied automatically on all servers. Reboot policy: on kernel 
 | tpe_agent | | ✓ | |
 | komodo_periphery | | ✓ | |
 | postgres | | | ✓ |
+| mysql | | | ✓ |
 | redis | | | ✓ |
 | walg | | | ✓ |
 
@@ -422,6 +444,10 @@ Security patches applied automatically on all servers. Reboot policy: on kernel 
 | `vault_pg_password` | postgres | Postgres superuser password |
 | `vault_pg_app_user` | postgres | Application database user |
 | `vault_pg_app_password` | postgres | Application database user password |
+| `vault_mysql_root_user` | mysql | MySQL root username (always `root`) |
+| `vault_mysql_root_password` | mysql | MySQL root password |
+| `vault_mysql_app_user` | mysql | MySQL application user |
+| `vault_mysql_app_password` | mysql | MySQL application user password |
 | `vault_redis_password` | redis | Redis AUTH password |
 | `vault_s3_endpoint` | walg | S3-compatible endpoint URL (e.g. Hetzner Object Storage) |
 | `vault_s3_bucket` | walg | Backup bucket name |

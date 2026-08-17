@@ -1,0 +1,64 @@
+---
+# =============================================================================
+# ROLE: mysql
+# MySQL 8.4 on tpe-dbx1 — co-located with Postgres, Redis, WAL-G.
+# Port 3306 bound to VPN IP only (same pattern as Postgres 5432).
+# Data stored as a bind mount at /opt/mysql/data so wal-g-mysql can access
+# binlog files from the host without needing the binary inside the container.
+# =============================================================================
+
+- name: Create MySQL directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0750'
+  loop:
+    - /opt/mysql
+    - /opt/mysql/data
+    - /opt/mysql/config
+
+- name: Deploy MySQL config (my.cnf)
+  template:
+    src: my.cnf.j2
+    dest: /opt/mysql/config/my.cnf
+    mode: '0640'
+
+- name: Deploy MySQL compose file
+  template:
+    src: compose.yml.j2
+    dest: /opt/mysql/compose.yml
+    mode: '0640'
+
+- name: Deploy MySQL environment file
+  template:
+    src: .env.j2
+    dest: /opt/mysql/.env
+    mode: '0600'
+
+- name: Start MySQL stack
+  community.docker.docker_compose_v2:
+    project_src: /opt/mysql
+    state: present
+    pull: missing
+
+- name: Wait for MySQL to be healthy
+  command: >
+    docker exec mysql mysqladmin ping -h localhost
+    -u root -p{{ vault_mysql_root_password }} --silent
+  register: mysql_ready
+  until: mysql_ready.rc == 0
+  retries: 20
+  delay: 5
+  changed_when: false
+  no_log: true
+
+- name: Create MySQL application user
+  command: >
+    docker exec mysql mysql -u root -p{{ vault_mysql_root_password }}
+    -e "CREATE USER IF NOT EXISTS '{{ vault_mysql_app_user }}'@'%'
+        IDENTIFIED BY '{{ vault_mysql_app_password }}';
+        GRANT ALL PRIVILEGES ON *.* TO '{{ vault_mysql_app_user }}'@'%'
+        WITH GRANT OPTION;
+        FLUSH PRIVILEGES;"
+  changed_when: false
+  no_log: true
