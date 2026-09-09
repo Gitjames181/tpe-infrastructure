@@ -31,6 +31,10 @@
     - custom_nginx
     - technitium_dns
     - komodo_core
+    # Last: by now Technitium exists, so pointing resolv.conf at it is safe and
+    # the role's internal .tpe health check is meaningful rather than noisy.
+    - role: dns_client
+      tags: [dns_client, dns]
 
   # post_tasks:
   #   - name: Lock down SSH — disable TCP forwarding after all file transfers complete

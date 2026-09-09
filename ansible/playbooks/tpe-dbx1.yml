@@ -31,6 +31,9 @@
     - redis
     - mysql
     - walg
+    # Detects and proves this host's provider resolvers, then writes resolv.conf.
+    - role: dns_client
+      tags: [dns_client, dns]
 
   post_tasks:
     - name: Lock down SSH — disable TCP forwarding after all file transfers complete

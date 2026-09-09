@@ -4,6 +4,17 @@
 
 v2.0 | Production | Three-Server Architecture | Set-and-Forget
 
+> **HISTORICAL DOCUMENT — VPN addressing and provider details below are superseded.**
+> This plan was written against NetBird with a `172.20.0.0/16` overlay. The build shipped
+> on **Headscale/Tailscale** with `100.64.0.0/10`: tpe-px1 = `100.64.0.1`,
+> tpe-px1-rmt1 = `100.64.0.2`, tpe-dbx1 = `100.64.0.3`. Also, **tpe-px1-rmt1 is a netcup
+> VPS, not Hetzner.** Read every `172.20.x.y` below as the corresponding `100.64.0.z`.
+>
+> For current addressing, treat `ansible/inventory/` as the single source of truth — the
+> stale IPs in this document went unnoticed for months precisely because they were copied
+> into prose. See the main [README](../README.md) for live topology and
+> [DNS resilience](../README.md#dns-resilience--provider-fallback-resolvers).
+
 | **Server** | **Role** | **Spec (Hetzner)** | **VPN IP** | **Key Services** |
 | --- | --- | --- | --- | --- |
 | tpe-px1 | Control Plane | CX22 — 2 vCPU / 4 GB | 172.20.1.1 | Komodo Core, MongoDB, Technitium DNS |
@@ -72,7 +83,15 @@ NetBird provides the overlay. One agent per server, enrolled via Ansible using a
 
 ## **2.3 Internal DNS — .tpe Zone**
 
-Technitium DNS runs on tpe-px1 (172.20.1.1) and serves authoritative .tpe resolution to all servers via the VPN. All /etc/resolv.conf entries point to 172.20.1.1 first, with 1.1.1.1 and 8.8.8.8 as fallback for external resolution.
+Technitium DNS runs on tpe-px1 (172.20.1.1 → now `100.64.0.1`) and serves authoritative .tpe resolution to all servers via the VPN. All /etc/resolv.conf entries point to it first.
+
+> **SUPERSEDED:** the plan's "1.1.1.1 and 8.8.8.8 as fallback" is what caused the
+> 2026-09-09 lockout of tpe-px1-rmt1. Because the internal resolver is reachable only over
+> the VPN, the fallbacks are the only DNS a node has when the overlay is down — and netcup
+> blocks outbound UDP/53 to third-party resolvers, so both were dead on that host from day
+> one. Fallbacks are now **auto-detected per provider and validated with a live UDP/53
+> query** by the `dns_client` role, never hardcoded. See
+> [DNS resilience](../README.md#dns-resilience--provider-fallback-resolvers).
 
 | **Hostname** | **Resolves To** | **Service** |
 | --- | --- | --- |

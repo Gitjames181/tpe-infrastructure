@@ -6,13 +6,15 @@ All server configuration is managed here. Entry point is `playbooks/deploy.yml`.
 
 ## Architecture Overview
 
-Three-server Hetzner setup connected by a WireGuard VPN overlay (`172.20.0.0/16`) managed by Headscale (server) + Tailscale (clients). All internal services bind to VPN IPs only. The sole public entrypoint is the custom-compiled nginx on tpe-px1, which fronts four HTTPS aux domains.
+Three-server setup across **two providers**, connected by a WireGuard VPN overlay (`100.64.0.0/10`) managed by Headscale (server) + Tailscale (clients). All internal services bind to VPN IPs only. The sole public entrypoint is the custom-compiled nginx on tpe-px1, which fronts four HTTPS aux domains.
 
-| Server | Role | Public IP | VPN IP | Hetzner |
-|--------|------|-----------|--------|---------|
-| tpe-px1 | Control Plane | 89.167.82.220 | 172.20.1.1 | CX22 — 2 vCPU / 4 GB RAM |
-| tpe-px1-rmt1 | Compute / Runtime | 152.53.116.230 | 172.20.2.1 | CAX41 — 16 ARM vCPU / 32 GB RAM |
-| tpe-dbx1 | Database | 204.168.152.247 | 172.20.3.1 | CX32 — 4 vCPU / 8 GB RAM |
+| Server | Role | Public IP | VPN IP | Provider / Spec |
+|--------|------|-----------|--------|-----------------|
+| tpe-px1 | Control Plane | 89.167.82.220 | 100.64.0.1 | Hetzner CX22 — 2 vCPU / 4 GB RAM |
+| tpe-px1-rmt1 | Compute / Runtime | 152.53.116.230 | 100.64.0.2 | **netcup** — 16 ARM vCPU / 32 GB RAM |
+| tpe-dbx1 | Database | 204.168.152.247 | 100.64.0.3 | Hetzner CX32 — 4 vCPU / 8 GB RAM |
+
+`tpe-px1-rmt1` is a **netcup** VPS, not Hetzner. It blocks outbound UDP/53 to third-party resolvers, which is why fallback DNS is auto-detected per host rather than hardcoded — see [dns_client](#dns_client--resolvconf-and-fallback-dns).
 
 ---
 
@@ -95,7 +97,7 @@ Headscale is a self-hosted implementation of the Tailscale control plane. It run
 
 - Headscale config: `/opt/headscale/config/config.yaml`
 - Headscale data (SQLite DB + state): `/var/lib/headscale/`
-- IP prefix: `172.20.0.0/16`
+- IP prefix: `100.64.0.0/10`
 - MagicDNS base domain: `.tpe` (e.g. `komodo.tpe` resolves internally)
 - Headscale HTTP API: `http://127.0.0.1:8085` (internal only)
 - Public URL via nginx: `https://headscale.thrillingpursuit.org`
@@ -120,9 +122,9 @@ VPN IPs are **forced at registration time** via `headscale nodes register --ip-a
 
 | Server | VPN IP |
 |--------|--------|
-| tpe-px1 | 172.20.1.1 |
-| tpe-px1-rmt1 | 172.20.2.1 |
-| tpe-dbx1 | 172.20.3.1 |
+| tpe-px1 | 100.64.0.1 |
+| tpe-px1-rmt1 | 100.64.0.2 |
+| tpe-dbx1 | 100.64.0.3 |
 
 The `vpn_ip` variable in each `inventory/host_vars/<host>.yml` is the ground truth.
 
@@ -135,7 +137,7 @@ The `vpn_ip` variable in each `inventory/host_vars/<host>.yml` is the ground tru
    docker exec headscale headscale preauthkeys create --user default --reusable --expiration 24h
    ```
 4. Use the generated key to authenticate the client
-5. The device receives an IP from the `172.20.0.0/16` pool and can reach all internal services
+5. The device receives an IP from the `100.64.0.0/10` pool and can reach all internal services
 
 ---
 
@@ -222,30 +224,97 @@ All steps use `status_code: [201, 400]` — a 400 on re-run means "already exist
 
 Runs on tpe-px1 in Docker with `network_mode: host`. Owns port 53 on `0.0.0.0`.
 
-All three servers have `/etc/resolv.conf` pointing to `172.20.1.1` (tpe-px1 VPN IP) as the primary nameserver. External queries are forwarded to `1.1.1.1` and `8.8.8.8`.
+All three servers have `/etc/resolv.conf` pointing to `100.64.0.1` (tpe-px1 VPN IP) as the primary nameserver, followed by two auto-detected provider resolvers written by [`dns_client`](#dns_client--resolvconf-and-fallback-dns). Non-`.tpe` queries that reach Technitium are forwarded upstream to `1.1.1.1` and `8.8.8.8` — that is Technitium's own forwarder config on tpe-px1, which is a different thing from the client-side fallbacks and must not be copied into any `resolv.conf`.
+
+This role **no longer writes `/etc/resolv.conf`** — that moved to [`dns_client`](#dns_client--resolvconf-and-fallback-dns). It used to do it here with a `delegate_to` loop over `groups['tpe_all']`, which pushed the same hardcoded fallbacks to every host regardless of provider and aborted the whole play (before `komodo_core`) if any node was unreachable.
 
 ### `.tpe` Authoritative A Records
 
 | Hostname | Resolves to | Server |
 |----------|------------|--------|
-| `komodo.tpe` | 172.20.1.1 | tpe-px1 |
-| `dns.tpe` | 172.20.1.1 | tpe-px1 |
-| `headscale.tpe` | 172.20.1.1 | tpe-px1 |
-| `kafka.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `apisix.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `airflow.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `superset.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `authentik.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `camel.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `tpe-agent.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `netdata.tpe` | 172.20.2.1 | tpe-px1-rmt1 |
-| `db.tpe` | 172.20.3.1 | tpe-dbx1 |
-| `redis.tpe` | 172.20.3.1 | tpe-dbx1 |
+| `komodo.tpe` | 100.64.0.1 | tpe-px1 |
+| `dns.tpe` | 100.64.0.1 | tpe-px1 |
+| `headscale.tpe` | 100.64.0.1 | tpe-px1 |
+| `kafka.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `apisix.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `airflow.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `superset.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `authentik.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `camel.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `tpe-agent.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `netdata.tpe` | 100.64.0.2 | tpe-px1-rmt1 |
+| `db.tpe` | 100.64.0.3 | tpe-dbx1 |
+| `redis.tpe` | 100.64.0.3 | tpe-dbx1 |
 
 All records are provisioned automatically by the `technitium_dns` Ansible role via the Technitium HTTP API.
 
 Admin UI (VPN only): `http://dns.tpe:5380`
 Admin UI (public, SSO-protected): `https://technitium-aux.thrillingpursuit.org`
+
+---
+
+## dns_client — resolv.conf and Fallback DNS
+
+Runs on every host. Owns `/etc/resolv.conf` and installs the DNS self-healing watchdog.
+
+The problem it solves: `100.64.0.1` is reachable **only over the VPN**, so the fallback
+resolvers are the only DNS a node has when the overlay is down — and `tailscaled` needs
+them to resolve `headscale.thrillingpursuit.org` to bring the VPN back. Hardcoded
+fallbacks cannot be trusted, because whether they work depends on the provider: netcup
+blackholes outbound UDP/53 to third parties, so `1.1.1.1`/`8.8.8.8` were dead on
+tpe-px1-rmt1 from provisioning day. That went unnoticed for six weeks (the internal
+resolver answered everything while the VPN was up) and locked the node out of its own VPN
+on 2026-09-09.
+
+### Pipeline
+
+| Step | What happens |
+|---|---|
+| Detect | `tpe-dns-detect` walks an ordered source chain: `/etc/tpe/provider-resolvers` snapshot → DHCP leases → netplan → `resolved.conf` → `resolvectl` link → `resolvectl` global → resolved's `resolv.conf` → public last resort. Our own ranges (`100.64.0.0/10`, loopback) are filtered out |
+| Validate | `tpe-dns-probe` sends a real UDP/53 query for `headscale.<base_domain>` to each candidate. Being listed in a config file proves nothing |
+| Assert | At least one validated non-VPN resolver, else the run **fails** with every candidate it tried and `/etc/resolv.conf` is left untouched |
+| Write | Internal resolver + the first 2 validated fallbacks, plus a byte-identical copy at `/etc/tpe/resolv.conf.known-good` |
+| Snapshot | `/etc/tpe/provider-resolvers`, written once (`force: false`) so our own config can never be re-ingested later |
+| Watchdog | `tpe-dns-watchdog` via cron every `dns_watchdog_minutes` |
+
+Detection uses **python3, not `dig`** — `dnsutils` is not guaranteed installed at the point
+this first runs, but python3 is (`ansible_python_interpreter`).
+
+Two sources are excluded from the snapshot: `resolvectl-global` and
+`resolved-resolv.conf`. Our own resolv.conf leaks into resolved's Global scope, so tpe-px1
+reports `1.1.1.1`/`8.8.8.8` there purely because we put them there. Snapshotting those
+would immortalise the original bug. They remain valid live candidates.
+
+### Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `dns_fallback_resolvers` | `[]` | Manual override, per host. Still probed before use |
+| `dns_healthcheck_name` | `komodo.tpe` | Internal name used to prove `.tpe` works |
+| `dns_control_name` | `headscale.<base_domain>` | Name that must resolve **without** the VPN |
+| `dns_max_fallbacks` | `2` | glibc `MAXNS` is 3, minus the internal resolver |
+| `dns_probe_timeout` | `3` | Seconds to wait for a resolver to answer |
+| `dns_watchdog_enabled` | `true` | Install the cron watchdog |
+| `dns_watchdog_minutes` | `10` | Watchdog interval |
+
+### Ordering
+
+Placed **last** on the three node playbooks (Technitium exists by then, so the internal
+health check is meaningful) and **before `tailscale`** in `tailscale-enrol.yml` — that
+playbook does not run `common`, and a node whose resolv.conf has been clobbered cannot
+resolve the control server, so `tailscale up` would fail. Also in `bootstrap.yml`, so a
+fresh box has proven resolvers and the watchdog from its first run.
+
+```bash
+ansible-playbook playbooks/tpe-dbx1.yml --tags dns_client   # role is tagged dns_client, dns
+```
+
+`scripts/dns-client-apply.sh` applies the same configuration **without Ansible**, for when
+you are on a box over its public IP that cannot resolve anything. Keep it in step with the
+role's templates — the role is the source of truth.
+
+See the [DNS resilience section](../README.md#dns-resilience--provider-fallback-resolvers)
+for the incident write-up, the watchdog's behaviour, and the recovery runbook.
 
 ---
 
@@ -257,15 +326,15 @@ Komodo manages all Docker stacks across tpe-px1-rmt1 via a Core/Periphery archit
 
 - Image: `moghtech/komodo-core:latest`
 - Database: MongoDB 7 (co-located in Docker Compose on tpe-px1)
-- Port binding: `172.20.1.1:9120:9120` — VPN-only, so Periphery can reach it from tpe-px1-rmt1
+- Port binding: `100.64.0.1:9120:9120` — VPN-only, so Periphery can reach it from tpe-px1-rmt1
 - `KOMODO_HOST=https://komodo.tpe` — the internal `.tpe` address used when constructing UI URLs
 - External access (SSO-protected): `https://komodo-aux.thrillingpursuit.org`
 
 ### Periphery (tpe-px1-rmt1)
 
 - Image: `moghtech/komodo-periphery:latest`
-- Port binding: `172.20.2.1:8120:8120` — VPN-only
-- Connects to Core at `http://172.20.1.1:9120` over the VPN
+- Port binding: `100.64.0.2:8120:8120` — VPN-only
+- Connects to Core at `http://100.64.0.1:9120` over the VPN
 - Mounts `/opt/stacks` — all Git-managed Docker Compose stacks are deployed here
 - Authenticates to Core using the shared `KOMODO_PASSKEY`
 
@@ -301,14 +370,14 @@ All data pipeline services are in `/opt/stacks/control/compose.yml`, managed by 
 
 ## Database Layer — tpe-dbx1
 
-All persistent data services live on tpe-dbx1. Ports bind to `172.20.3.1` (VPN IP) only — never reachable from the public internet.
+All persistent data services live on tpe-dbx1. Ports bind to `100.64.0.3` (VPN IP) only — never reachable from the public internet.
 
 | Service | Port | Purpose |
 |---------|------|---------|
-| Postgres 16 | 172.20.3.1:5432 | Primary relational DB — direct access for migrations / WAL-G only |
-| pgBouncer | 172.20.3.1:6432 | Connection pool — **all application connections go here** |
-| MySQL 8.4 | 172.20.3.1:3306 | Secondary relational DB — MySQL-native workloads |
-| Redis 7 | 172.20.3.1:6379 | Cache + session store with AOF persistence |
+| Postgres 16 | 100.64.0.3:5432 | Primary relational DB — direct access for migrations / WAL-G only |
+| pgBouncer | 100.64.0.3:6432 | Connection pool — **all application connections go here** |
+| MySQL 8.4 | 100.64.0.3:3306 | Secondary relational DB — MySQL-native workloads |
+| Redis 7 | 100.64.0.3:6379 | Cache + session store with AOF persistence |
 | WAL-G | cron (no port) | Continuous WAL/binlog archiving to S3-compatible object storage |
 
 ### WAL-G Backup Schedule — Postgres
@@ -368,10 +437,10 @@ Default policy: `deny` inbound, `allow` outbound.
 | 80 | TCP | Any | tpe-px1 | ACME challenge + HTTP→HTTPS redirect |
 | 443 | TCP | Any | tpe-px1 | nginx public HTTPS ingress |
 | 22 | TCP | Any | All | SSH |
-| 53 | UDP+TCP | 172.20.0.0/16 | tpe-px1 | Technitium DNS |
-| 19999 | TCP | 172.20.0.0/16 | All | Netdata |
+| 53 | UDP+TCP | 100.64.0.0/10 | tpe-px1 | Technitium DNS |
+| 19999 | TCP | 100.64.0.0/10 | All | Netdata |
 | All | Any | 10.0.1.0/24 | All | Hetzner private network |
-| All internal services | TCP | 172.20.0.0/16 | All | All app ports (9120, 5380, 8085, etc.) |
+| All internal services | TCP | 100.64.0.0/10 | All | All app ports (9120, 5380, 8085, etc.) |
 
 ### fail2ban
 

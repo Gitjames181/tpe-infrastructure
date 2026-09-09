@@ -58,6 +58,10 @@
       - htop
       - jq
       - age
+      # dig/nslookup — used by scripts/health-check.sh and for DNS triage. The
+      # dns_client role deliberately does NOT depend on this (it uses python3),
+      # since it can run before this package list is installed.
+      - dnsutils
       - ufw
       - fail2ban
       - unattended-upgrades

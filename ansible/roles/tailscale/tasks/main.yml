@@ -132,3 +132,17 @@
   delay: 5
   changed_when: false
   when: not ansible_check_mode
+
+# --accept-dns=false on `tailscale up` only applies at enrolment, so an
+# already-enrolled node can still be carrying CorpDNS=true in its persisted
+# prefs. When it is, tailscaled overwrites /etc/resolv.conf with MagicDNS
+# (100.100.100.100) on every daemon restart, and MagicDNS does not serve the
+# .tpe zone under self-hosted headscale — all internal resolution breaks.
+# Enforce the pref on every run; turning it off makes tailscaled restore the
+# resolv.conf it replaced. If the file still looks wrong, the dns_client role
+# owns it — re-run with `--tags dns_client`, or run /usr/local/sbin/tpe-dns-watchdog
+# on the host, which detects this drift and repairs it within the cron interval.
+- name: Ensure tailscale never overwrites resolv.conf (MagicDNS off)
+  command: tailscale set --accept-dns=false
+  changed_when: false
+  when: not ansible_check_mode

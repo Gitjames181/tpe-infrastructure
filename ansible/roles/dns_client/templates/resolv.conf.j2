@@ -1,0 +1,23 @@
+# =============================================================================
+# Managed by Ansible — roles/dns_client. Local edits will be reverted.
+#
+# nameserver 1 is the internal Technitium server on {{ groups['control'][0] }}. It serves
+# the .{{ technitium_zone | default('tpe') }} zone and is reachable ONLY over the VPN.
+#
+# The remaining nameservers are this host's own provider resolvers. They were
+# auto-detected and each one was PROVEN to answer {{ dns_control_name }} over
+# UDP/53 before being written here. They must keep working while the VPN is DOWN:
+# if they do not, tailscaled cannot resolve the headscale control server and the
+# VPN can never re-establish itself — the node locks itself out. That is exactly
+# what happened to tpe-px1-rmt1 on 2026-09-09.
+#
+# Do not add a resolver here by hand without proving it first:
+#   /usr/local/sbin/tpe-dns-probe <ip> {{ dns_control_name }}
+# glibc reads at most 3 nameservers (MAXNS); any beyond the third are ignored.
+# =============================================================================
+nameserver {{ hostvars[groups['control'][0]]['vpn_ip'] }}
+{% for resolver in dns_chosen_fallbacks %}
+nameserver {{ resolver }}
+{% endfor %}
+search {{ technitium_zone | default('tpe') }}
+options timeout:2 attempts:1

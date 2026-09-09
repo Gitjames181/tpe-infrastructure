@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""
+tpe-dns-probe — prove a resolver actually answers over UDP/53.
+
+Managed by Ansible (roles/dns_client). Do not edit on the host.
+
+Reading a resolver out of a config file proves nothing: netcup lists working
+resolvers in resolved.conf while silently blackholing UDP/53 to every other
+address. "Is configured" and "does answer" are different questions, and only the
+second one keeps a node from locking itself out of its own VPN. So we send a real
+query and wait for a real response.
+
+Deliberately stdlib-only. dnsutils is not guaranteed to be installed at the point
+in the playbook where this first runs, but python3 always is (Ansible needs it).
+
+Usage:
+    tpe-dns-probe <resolver-ip> <name> [--timeout SECONDS] [--require-answer]
+
+Exit codes:
+    0  resolver returned a well-formed response (NOERROR or NXDOMAIN)
+       — with --require-answer, also had >=1 answer record
+    2  resolver responded, but with no answer records (--require-answer only)
+    1  no response, timeout, or malformed reply
+"""
+
+import argparse
+import os
+import random
+import socket
+import struct
+import sys
+
+NOERROR = 0
+NXDOMAIN = 3
+
+
+def build_query(name, qtype=1):
+    """Return (transaction_id, wire_format_query) for an A-record lookup."""
+    txid = random.SystemRandom().randrange(0, 0xFFFF + 1)
+    # ID, flags=0x0100 (standard query, recursion desired), QD=1, AN/NS/AR=0
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+
+    question = b""
+    for label in name.rstrip(".").split("."):
+        encoded = label.encode("idna") if any(ord(c) > 127 for c in label) else label.encode("ascii")
+        if not 1 <= len(encoded) <= 63:
+            raise ValueError("invalid DNS label %r in %r" % (label, name))
+        question += struct.pack("!B", len(encoded)) + encoded
+    question += b"\x00" + struct.pack("!HH", qtype, 1)  # root terminator, QTYPE, QCLASS=IN
+
+    return txid, header + question
+
+
+def probe(resolver, name, timeout, require_answer):
+    txid, query = build_query(name)
+    family = socket.AF_INET6 if ":" in resolver else socket.AF_INET
+
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.sendto(query, (resolver, 53))
+
+        # A stray datagram from an unrelated query could arrive on this socket, so
+        # keep reading until the transaction ID matches or the timeout expires.
+        while True:
+            reply, _ = sock.recvfrom(4096)
+            if len(reply) < 12:
+                continue
+            reply_id, flags, _qd, ancount = struct.unpack("!HHHH", reply[:8])
+            if reply_id != txid:
+                continue
+            if not flags & 0x8000:  # QR bit — must be a response, not a query
+                continue
+
+            rcode = flags & 0x000F
+            if rcode not in (NOERROR, NXDOMAIN):
+                return 1, "rcode=%d" % rcode
+            if require_answer and ancount == 0:
+                return 2, "responded but no answer records (rcode=%d)" % rcode
+            return 0, "ok (rcode=%d, answers=%d)" % (rcode, ancount)
+    except socket.timeout:
+        return 1, "timeout after %gs — UDP/53 to this resolver is blocked or dead" % timeout
+    except OSError as exc:
+        return 1, "socket error: %s" % exc
+    finally:
+        sock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("resolver")
+    parser.add_argument("name")
+    parser.add_argument("--timeout", type=float, default=3.0)
+    parser.add_argument("--require-answer", action="store_true")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args()
+
+    # Never let a hung socket wedge a cron run.
+    deadline = max(args.timeout * 2, 5)
+    if hasattr(socket, "setdefaulttimeout"):
+        socket.setdefaulttimeout(deadline)
+
+    try:
+        code, detail = probe(args.resolver, args.name, args.timeout, args.require_answer)
+    except ValueError as exc:
+        print("%s: %s" % (args.resolver, exc), file=sys.stderr)
+        return 1
+
+    if not args.quiet:
+        stream = sys.stdout if code == 0 else sys.stderr
+        print("%s -> %s: %s" % (args.resolver, args.name, detail), file=stream)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

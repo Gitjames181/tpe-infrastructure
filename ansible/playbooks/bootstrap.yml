@@ -25,3 +25,7 @@
     - fail2ban
     - crowdsec
     - netdata
+    # Give every node proven provider resolvers and the DNS watchdog from the
+    # very first run, before it has a VPN to depend on.
+    - role: dns_client
+      tags: [dns_client, dns]

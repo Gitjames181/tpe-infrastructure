@@ -140,6 +140,21 @@ tpe-px1-rmt1 is the compute and runtime server. It runs Komodo Periphery and all
 
 |  |  |
 | --- | --- |
+| **CRITICAL — netcup blocks outbound UDP/53 to third-party resolvers.** | This is enforced **upstream of the SCP policy**, not by any rule you can see or change in the panel. The "all outbound allowed" rows below describe the SCP ruleset accurately and are still misleading: on this host only netcup's own resolvers — `46.38.252.230` and `46.38.225.230` — answer a UDP/53 query. `1.1.1.1`, `8.8.8.8` and `9.9.9.9` time out silently. TCP/53, DNS-over-TLS (TCP/853), TCP/443 and ICMP to those same addresses all work, so the block is specific to UDP/53. Verified 2026-09-09. |
+
+Consequence: a `/etc/resolv.conf` on this host listing only the VPN-internal resolver plus
+public fallbacks has **zero working DNS whenever the VPN is down**, which is what locked
+the box out on 2026-09-09 — `tailscaled` could not resolve the Headscale control server,
+so the VPN could never re-establish itself. Fallback resolvers are therefore auto-detected
+per provider and **proven with a live UDP/53 query** before being written, by the
+`dns_client` Ansible role. Never hardcode public resolvers for this host. See
+[DNS resilience](../README.md#dns-resilience--provider-fallback-resolvers).
+
+Do not assume this is netcup-specific when provisioning elsewhere. Any provider may filter
+outbound DNS; `dns_client` validates rather than assumes, which is why it is provider-agnostic.
+
+|  |  |
+| --- | --- |
 | **PHASE 1**  **BUILD** | Active from first provision until VPN confirmed |
 
 ### **tpe-policy Rules — Build Phase**
@@ -151,7 +166,7 @@ tpe-px1-rmt1 is the compute and runtime server. It runs Komodo Periphery and all
 | — | DROP (implicit) | INCOMING | ANY | ANY | netcup default — all other inbound dropped |
 | 1–3 | DROP | OUTGOING | TCP | 25, 465, 587 | netcup default mail block — keep |
 | 4–7 | ACCEPT | BOTH | ICMP | — | netcup Ping allow — keep |
-| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit — all outbound allowed |
+| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit — all outbound allowed **by this policy**; UDP/53 to third-party resolvers is blocked upstream regardless (see callout above) |
 
 |  |  |
 | --- | --- |
@@ -165,7 +180,7 @@ tpe-px1-rmt1 is the compute and runtime server. It runs Komodo Periphery and all
 | — | DROP (implicit) | INCOMING | ANY | ANY | netcup default — all other inbound dropped |
 | 1–3 | DROP | OUTGOING | TCP | 25, 465, 587 | netcup default mail block — keep |
 | 4–7 | ACCEPT | BOTH | ICMP | — | netcup Ping allow — keep |
-| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit — all outbound allowed |
+| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit — all outbound allowed **by this policy**; UDP/53 to third-party resolvers is blocked upstream regardless (see callout above) |
 
 |  |  |
 | --- | --- |
@@ -190,10 +205,24 @@ Perform this procedure exactly once, after the bootstrap and server configuratio
 | SSH via VPN works (rmt1) | ssh root@100.126.51.211 'hostname' | tpe-px1-rmt1 |
 | SSH via VPN works (dbx1) | ssh root@100.115.16.40 'hostname' | tpe-dbx1 |
 | UFW SSH rule active (all) | ssh root@<vpn\_ip> 'ufw status | grep 22' | 22/tcp ALLOW 100.64.0.0/10 |
+| **DNS survives VPN loss (all)** | `bash scripts/health-check.sh` — section 1 | All DNS resilience checks pass |
+
+The DNS check is not optional. Every non-VPN nameserver in each host's `/etc/resolv.conf`
+must answer a live UDP/53 query, `/etc/resolv.conf` must not have been rewritten to
+Tailscale MagicDNS, and `tailscale debug prefs` must show `CorpDNS: false`. If a host's only
+working resolver is reachable over the VPN, losing the VPN means `tailscaled` cannot resolve
+the Headscale control server and the VPN can never come back on its own — with public SSH
+removed, that is a bricked box needing console/KVM access. This is exactly how
+tpe-px1-rmt1 was lost for 35 minutes on 2026-09-09.
 
 |  |  |
 | --- | --- |
-| **CRITICAL** | Do not remove public SSH from provider firewalls until all six SSH-via-VPN checks above pass. If you lock yourself out before VPN is working, recovery requires provider console/KVM access. |
+| **CRITICAL** | Do not remove public SSH from provider firewalls until all six SSH-via-VPN checks **and the DNS resilience check** above pass. If you lock yourself out before VPN is working, recovery requires provider console/KVM access. |
+
+> **Note:** the `100.66.x` / `100.126.x` / `100.115.16.x` addresses in this section are
+> stale NetBird-era assignments. Current Headscale VPN IPs are `100.64.0.1` (tpe-px1),
+> `100.64.0.2` (tpe-px1-rmt1) and `100.64.0.3` (tpe-dbx1) — see `ansible/inventory/`,
+> which is the single source of truth.
 
 ## **5.2 Firewall Changes — Production Transition**
 
@@ -248,6 +277,6 @@ Perform this procedure exactly once, after the bootstrap and server configuratio
 | 8 | INCOMING | TCP | 22 | ACCEPT | REMOVE on Production transition |
 | 9 | INCOMING | UDP | 51820 | ACCEPT | Yes |
 | 10 | INCOMING | ANY | ANY | DROP (implicit) | Yes — netcup default |
-| 11 | OUTGOING | ANY | ANY | ACCEPT (implicit) | Yes — netcup default |
+| 11 | OUTGOING | ANY | ANY | ACCEPT (implicit) | Yes — netcup default. **Exception:** UDP/53 to non-netcup resolvers is blocked upstream of this policy — use `46.38.252.230` / `46.38.225.230`. See §4. |
 
 A Thrilling Pursuit Enterprises | External Firewall SOP v1.0 | Strictly Confidential

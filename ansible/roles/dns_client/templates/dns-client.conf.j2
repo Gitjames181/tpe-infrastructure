@@ -1,0 +1,18 @@
+# =============================================================================
+# Managed by Ansible — roles/dns_client. Read by /usr/local/sbin/tpe-dns-watchdog.
+#
+# Every value is an IP literal or a name the watchdog resolves explicitly, so the
+# watchdog works with DNS completely broken. That is the whole point of it.
+# =============================================================================
+
+# Internal Technitium resolver — VPN-only, serves the .{{ technitium_zone | default('tpe') }} zone.
+INTERNAL_DNS={{ hostvars[groups['control'][0]]['vpn_ip'] }}
+
+# Provider resolvers, proven to answer over UDP/53. Must work with the VPN down.
+PROVIDER_RESOLVERS="{{ dns_chosen_fallbacks | join(' ') }}"
+
+# Internal name used to test that .{{ technitium_zone | default('tpe') }} resolution works.
+HEALTHCHECK_NAME={{ dns_healthcheck_name }}
+
+# Headscale control server. If this stops resolving, the VPN cannot come back.
+CONTROL_NAME={{ dns_control_name }}

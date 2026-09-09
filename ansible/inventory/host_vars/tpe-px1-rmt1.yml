@@ -1,3 +1,16 @@
 ---
 apt_mirror: "http://de.ports.ubuntu.com/ubuntu-ports"
 vpn_ip: "100.64.0.2"
+
+# NOTE: this is a netcup VPS, not Hetzner. netcup blocks outbound UDP/53 to
+# third-party resolvers (TCP/53 and DoT still work, but glibc and tailscaled both
+# use UDP by default), so 1.1.1.1/8.8.8.8 are dead here. With those as the only
+# fallbacks this node had NO working DNS while the VPN was down, tailscaled could
+# not resolve headscale.thrillingpursuit.org, and the VPN could never come back —
+# the 2026-09-09 lockout.
+#
+# No dns_fallback_resolvers override is set, and none is needed: the dns_client
+# role detects netcup's own resolvers (46.38.252.230, 46.38.225.230) from
+# resolved.conf and proves each answers over UDP/53 before writing it. Verified
+# 2026-09-09 — detection reproduces exactly the values that used to be pinned
+# here. Set dns_fallback_resolvers only if detection ever comes up empty.

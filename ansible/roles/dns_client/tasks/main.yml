@@ -1,0 +1,250 @@
+---
+# =============================================================================
+# ROLE: dns_client
+# Every node's /etc/resolv.conf: internal Technitium first, then fallback
+# resolvers DETECTED from this host's provider and PROVEN to answer over UDP/53.
+#
+# Why detection instead of a hardcoded list: 1.1.1.1/8.8.8.8 were written to all
+# three nodes at provisioning. netcup blackholes outbound UDP/53 to third-party
+# resolvers, so on tpe-px1-rmt1 both fallbacks were dead from day one. Nobody
+# could tell, because the internal resolver (100.64.0.1) answered everything
+# while the VPN was up. When the VPS was suspended and reactivated on
+# 2026-09-09 the VPN dropped, the node was left with zero working DNS,
+# tailscaled could not resolve the headscale control server, and the VPN could
+# never re-establish itself — a self-sealing lockout that took public-IP SSH to
+# break. This playbook is meant to be shared, and other people will provision on
+# other providers, so no hardcoded resolver can be trusted anywhere.
+#
+# The rule this role enforces: never write a resolver that has not answered a
+# real query, and never replace a working /etc/resolv.conf with an unproven one.
+# =============================================================================
+
+- name: Create TPE state directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /etc/tpe
+    - /var/lib/tpe
+
+- name: Install DNS helper scripts
+  copy:
+    src: "{{ item }}"
+    dest: "/usr/local/sbin/{{ item }}"
+    mode: '0755'
+  loop:
+    - tpe-dns-probe
+    - tpe-dns-detect
+
+# -----------------------------------------------------------------------------
+# Detect
+# -----------------------------------------------------------------------------
+
+- name: Check whether the DNS helpers are present on the host
+  stat:
+    path: /usr/local/sbin/tpe-dns-detect
+  register: dns_detect_installed
+
+# check_mode: false throughout — these are read-only, and skipping them would
+# make `--check` on an already-deployed host report a bogus diff.
+#
+# Two passes. This one feeds the permanent snapshot, so it excludes the public
+# last resort and the two sources our own resolv.conf leaks into: tpe-px1 reports
+# 1.1.1.1 and 8.8.8.8 under resolvectl Global purely because we wrote them there
+# in the first place. Snapshotting those would immortalise the original bug.
+- name: Detect provider resolvers (trusted sources only, for the snapshot)
+  command: >-
+    /usr/local/sbin/tpe-dns-detect --no-last-resort --verbose
+    --exclude-source resolvectl-global
+    --exclude-source resolved-resolv.conf
+  register: dns_detect_provider
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: dns_detect_installed.stat.exists or not ansible_check_mode
+
+# This one feeds the candidate list, so it takes everything — a resolver that
+# answers is worth having as a fallback regardless of which file it came from.
+- name: Detect provider resolvers (all sources, for the candidate list)
+  command: /usr/local/sbin/tpe-dns-detect --verbose
+  register: dns_detect_all
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: dns_detect_installed.stat.exists or not ansible_check_mode
+
+- name: Build the ordered candidate resolver list
+  set_fact:
+    # Manual override first (escape hatch), then whatever the host reports.
+    # Still probed either way — an override cannot force through a dead resolver.
+    dns_candidate_resolvers: >-
+      {{ (dns_fallback_resolvers + (dns_detect_all.stdout_lines | default([])))
+         | reject('equalto', '')
+         | unique | list }}
+    dns_provider_detected: "{{ dns_detect_provider.stdout_lines | default([]) }}"
+
+- name: Show candidate resolvers and where they came from
+  debug:
+    msg: >-
+      {{ inventory_hostname }} candidates: {{ dns_candidate_resolvers | join(', ') | default('NONE', true) }}
+      (provider-derived: {{ dns_provider_detected | join(', ') | default('none', true) }})
+  changed_when: false
+
+# -----------------------------------------------------------------------------
+# Validate — the step that would have caught the netcup block six weeks early
+# -----------------------------------------------------------------------------
+
+- name: Probe each candidate resolver over UDP/53
+  command: >-
+    /usr/local/sbin/tpe-dns-probe {{ item }} {{ dns_control_name }}
+    --require-answer --timeout {{ dns_probe_timeout }}
+  loop: "{{ dns_candidate_resolvers }}"
+  register: dns_probe_results
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: dns_detect_installed.stat.exists or not ansible_check_mode
+
+- name: Keep only the resolvers that actually answered
+  set_fact:
+    dns_validated_resolvers: >-
+      {{ dns_probe_results.results | default([])
+         | selectattr('rc', 'defined')
+         | selectattr('rc', 'equalto', 0)
+         | map(attribute='item') | list
+         | unique | list }}
+
+- name: Select the fallback resolvers to install
+  set_fact:
+    # glibc MAXNS=3: internal resolver + 2 fallbacks. Anything beyond that would
+    # be written but never read, which is worse than not writing it — it looks
+    # like redundancy that does not exist.
+    dns_chosen_fallbacks: "{{ dns_validated_resolvers[:dns_max_fallbacks | int] }}"
+
+- name: Require at least one working fallback resolver
+  assert:
+    that:
+      - dns_chosen_fallbacks | length > 0
+    fail_msg: |
+      No usable fallback DNS resolver found on {{ inventory_hostname }}.
+
+      Candidates tried (none answered {{ dns_control_name }} over UDP/53 within
+      {{ dns_probe_timeout }}s):
+        {{ dns_candidate_resolvers | join(', ') | default('NONE DETECTED', true) }}
+
+      /etc/resolv.conf has been left untouched — refusing to write a resolver
+      that cannot be proven to work.
+
+      Without a working fallback this host is one VPN outage away from being
+      unreachable: tailscaled would not be able to resolve {{ dns_control_name }}
+      and the VPN could not come back on its own.
+
+      To investigate, on the host:
+        /usr/local/sbin/tpe-dns-detect --verbose
+        /usr/local/sbin/tpe-dns-probe <ip> {{ dns_control_name }}
+      Your provider may block outbound UDP/53 to third parties (netcup does).
+      Find the resolvers it does permit and set dns_fallback_resolvers for this
+      host in inventory/host_vars/{{ inventory_hostname }}.yml.
+    success_msg: >-
+      Validated fallback resolvers on {{ inventory_hostname }}:
+      {{ dns_chosen_fallbacks | join(', ') }}
+  when: dns_detect_installed.stat.exists or not ansible_check_mode
+
+# -----------------------------------------------------------------------------
+# Record what this box was born with
+# -----------------------------------------------------------------------------
+
+# force: false — the first successful run wins and is never overwritten. Once
+# our own resolv.conf is in place it leaks into systemd-resolved's Global scope
+# (confirmed on tpe-px1, which reports 100.64.0.1/1.1.1.1/8.8.8.8 there), so a
+# snapshot taken later could re-ingest our values and lose the provider's.
+- name: Snapshot the provider's own resolvers
+  copy:
+    dest: /etc/tpe/provider-resolvers
+    content: |
+      # Resolvers this host's provider supplied, detected and proven to answer
+      # UDP/53 on {{ ansible_facts.get('date_time', {}).get('date', 'first run') }}.
+      # Written once by the dns_client Ansible role and never updated, so it
+      # cannot be contaminated by our own resolv.conf on later runs.
+      # Delete this file to force re-detection from scratch.
+      {% for resolver in dns_validated_resolvers | select('in', dns_provider_detected) %}
+      {{ resolver }}
+      {% endfor %}
+    mode: '0644'
+    force: false
+  when:
+    - dns_validated_resolvers | select('in', dns_provider_detected) | list | length > 0
+
+# -----------------------------------------------------------------------------
+# Write
+# -----------------------------------------------------------------------------
+
+- name: Install /etc/resolv.conf
+  template:
+    src: resolv.conf.j2
+    dest: /etc/resolv.conf
+    mode: '0644'
+  when: dns_chosen_fallbacks | length > 0
+
+# Byte-identical to the file above, from the same template, so the watchdog can
+# detect drift with a plain cmp and restore a file it knows to be good.
+- name: Store the known-good resolv.conf for the watchdog
+  template:
+    src: resolv.conf.j2
+    dest: /etc/tpe/resolv.conf.known-good
+    mode: '0644'
+  when: dns_chosen_fallbacks | length > 0
+
+# -----------------------------------------------------------------------------
+# Self-healing watchdog — recovers a node with nobody logged in
+# -----------------------------------------------------------------------------
+
+- name: Install DNS watchdog configuration
+  template:
+    src: dns-client.conf.j2
+    dest: /etc/tpe/dns-client.conf
+    mode: '0644'
+  when: dns_chosen_fallbacks | length > 0
+
+- name: Install DNS watchdog
+  copy:
+    src: tpe-dns-watchdog
+    dest: /usr/local/sbin/tpe-dns-watchdog
+    mode: '0755'
+
+- name: Schedule the DNS watchdog
+  cron:
+    name: "TPE DNS watchdog"
+    minute: "*/{{ dns_watchdog_minutes }}"
+    job: "/usr/local/sbin/tpe-dns-watchdog >/dev/null 2>&1"
+    state: "{{ 'present' if dns_watchdog_enabled else 'absent' }}"
+
+# -----------------------------------------------------------------------------
+# Report
+# -----------------------------------------------------------------------------
+
+- name: Verify internal .tpe resolution
+  command: >-
+    /usr/local/sbin/tpe-dns-probe {{ hostvars[groups['control'][0]]['vpn_ip'] }}
+    {{ dns_healthcheck_name }} --require-answer --timeout {{ dns_probe_timeout }}
+  register: dns_internal_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: dns_detect_installed.stat.exists or not ansible_check_mode
+
+# Deliberately a warning, not a failure: on a first-ever run the Technitium
+# container does not exist yet, and the fallbacks above are already proven, so
+# the host is not at risk. A persistent warning here means the internal zone is
+# broken and should be investigated.
+- name: Warn if internal DNS is not answering
+  debug:
+    msg: >-
+      WARNING: {{ dns_healthcheck_name }} did not resolve via
+      {{ hostvars[groups['control'][0]]['vpn_ip'] }} on {{ inventory_hostname }}.
+      Fallback DNS is proven working, so this host is not at risk of lockout, but
+      internal .tpe resolution is broken — check the VPN and Technitium.
+  when:
+    - dns_internal_check is not skipped
+    - dns_internal_check.rc | default(0) != 0

@@ -30,36 +30,56 @@ Full FQDNs:
 
 ## Internal DNS — `.tpe` Zone (Technitium, VPN only)
 
-Authoritative zone served by Technitium DNS on tpe-px1 (`172.20.1.1:53`). Accessible only from hosts on the `172.20.0.0/16` VPN. These records are provisioned automatically by the `technitium_dns` Ansible role.
+Authoritative zone served by Technitium DNS on tpe-px1 (`100.64.0.1:53`). Accessible only from hosts on the `100.64.0.0/10` VPN. These records are provisioned automatically by the `technitium_dns` Ansible role.
 
-### tpe-px1 (172.20.1.1)
-
-| Hostname | Type | Value |
-|----------|------|-------|
-| `komodo.tpe` | A | 172.20.1.1 |
-| `dns.tpe` | A | 172.20.1.1 |
-| `headscale.tpe` | A | 172.20.1.1 |
-
-### tpe-px1-rmt1 (172.20.2.1)
+### tpe-px1 (100.64.0.1)
 
 | Hostname | Type | Value |
 |----------|------|-------|
-| `kafka.tpe` | A | 172.20.2.1 |
-| `apisix.tpe` | A | 172.20.2.1 |
-| `airflow.tpe` | A | 172.20.2.1 |
-| `superset.tpe` | A | 172.20.2.1 |
-| `authentik.tpe` | A | 172.20.2.1 |
-| `camel.tpe` | A | 172.20.2.1 |
-| `tpe-agent.tpe` | A | 172.20.2.1 |
-| `netdata.tpe` | A | 172.20.2.1 |
+| `komodo.tpe` | A | 100.64.0.1 |
+| `dns.tpe` | A | 100.64.0.1 |
+| `headscale.tpe` | A | 100.64.0.1 |
 
-### tpe-dbx1 (172.20.3.1)
+### tpe-px1-rmt1 (100.64.0.2)
 
 | Hostname | Type | Value |
 |----------|------|-------|
-| `db.tpe` | A | 172.20.3.1 |
-| `redis.tpe` | A | 172.20.3.1 |
+| `kafka.tpe` | A | 100.64.0.2 |
+| `apisix.tpe` | A | 100.64.0.2 |
+| `airflow.tpe` | A | 100.64.0.2 |
+| `superset.tpe` | A | 100.64.0.2 |
+| `authentik.tpe` | A | 100.64.0.2 |
+| `camel.tpe` | A | 100.64.0.2 |
+| `tpe-agent.tpe` | A | 100.64.0.2 |
+| `netdata.tpe` | A | 100.64.0.2 |
+
+### tpe-dbx1 (100.64.0.3)
+
+| Hostname | Type | Value |
+|----------|------|-------|
+| `db.tpe` | A | 100.64.0.3 |
+| `redis.tpe` | A | 100.64.0.3 |
 
 **Forwarders:** External queries (`!.tpe`) are forwarded to `1.1.1.1` and `8.8.8.8`.
 
-All servers' `/etc/resolv.conf` is set to `nameserver 172.20.1.1` by the `common` role.
+## `/etc/resolv.conf` on each server
+
+Written by the **`dns_client`** role — not `common`, and no longer `technitium_dns`.
+
+```
+nameserver 100.64.0.1        # Technitium — VPN-only, serves .tpe
+nameserver <provider-dns-1>  # auto-detected, proven to answer UDP/53
+nameserver <provider-dns-2>
+search tpe
+options timeout:2 attempts:1
+```
+
+The fallbacks are **not** hardcoded. Each host detects its own provider's resolvers and
+every candidate must answer a live UDP/53 query before it is written, because `100.64.0.1`
+is unreachable when the VPN is down and `tailscaled` needs working DNS to bring the VPN
+back. Currently: `185.12.64.1/.2` on the Hetzner nodes, `46.38.252.230`/`46.38.225.230` on
+the netcup node (which blocks UDP/53 to third-party resolvers). Only two fallbacks fit —
+glibc reads at most three nameservers.
+
+See the [DNS resilience section](../README.md#dns-resilience--provider-fallback-resolvers)
+in the main README.

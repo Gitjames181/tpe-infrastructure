@@ -73,13 +73,17 @@ This means the entire business infrastructure can be recreated from scratch in u
 
 ### Infrastructure Topology
 
-The platform runs on three dedicated servers at separate Hetzner Cloud locations, connected via a private Tailscale/Headscale VPN mesh. All servers can communicate with each other over encrypted WireGuard tunnels regardless of physical location.
+The platform runs on three dedicated servers across two hosting providers, connected via a private Tailscale/Headscale VPN mesh. All servers can communicate with each other over encrypted WireGuard tunnels regardless of physical location.
 
-| Node | Role | Public IP | VPN IP | Location |
+| Node | Role | Public IP | VPN IP | Provider / Location |
 |---|---|---|---|---|
 | `tpe-px1` | Control Plane | `89.167.82.220` | `100.64.0.1` | Hetzner EU (primary) |
-| `tpe-px1-rmt1` | Compute / Runtime | `152.53.116.230` | `100.64.0.2` | Hetzner EU (secondary, ARM64) |
+| `tpe-px1-rmt1` | Compute / Runtime | `152.53.116.230` | `100.64.0.2` | **netcup** EU (ARM64) |
 | `tpe-dbx1` | Database Server | `204.168.152.247` | `100.64.0.3` | Hetzner EU (storage) |
+
+> **`tpe-px1-rmt1` is a netcup VPS, not Hetzner.** This matters operationally: netcup
+> blocks outbound UDP/53 to third-party resolvers, so `1.1.1.1`/`8.8.8.8` do not work
+> from that host. See [DNS resilience](#dns-resilience--provider-fallback-resolvers).
 
 VPN subnet: `100.64.0.0/10` (RFC 6598 CGNAT range — avoids conflicts with private network ranges).
 
@@ -154,6 +158,12 @@ Identity provider offering SSO via OIDC, SAML, and OAuth2. All internal applicat
 #### Technitium DNS (tpe-px1)
 Internal DNS server managing the `.tpe` zone. Every internal service has an A record resolving to the VPN IP of its host. All three servers use `100.64.0.1` as their primary nameserver. Forwards all non-`.tpe` queries to `1.1.1.1` and `8.8.8.8`.
 
+Because `100.64.0.1` is reachable **only over the VPN**, each server also carries two
+fallback resolvers belonging to its own hosting provider, auto-detected and proven to
+answer before being written. Those fallbacks are what allow a node to resolve the
+Headscale control server — and therefore rejoin the VPN — when the overlay is down. See
+[DNS resilience](#dns-resilience--provider-fallback-resolvers).
+
 #### PostgreSQL + pgBouncer (tpe-dbx1)
 Postgres 16 is the primary relational database. pgBouncer provides connection pooling in transaction mode — all application connections use `db.tpe:6432` (pgBouncer), never the direct Postgres port. Both are bound to the VPN IP only. WAL archiving continuously ships transaction logs to S3.
 
@@ -220,12 +230,18 @@ sequenceDiagram
 
 #### SSH Access
 
-All three servers must be reachable as `root` using the key at `~/.ssh/id_rsa`.
+All three servers must be reachable as `root` using the key at `~/.ssh/id_ed25519_tpe`, which
+is what `ansible_ssh_private_key_file` in `ansible/inventory/hosts.yml` points to. If your key
+lives elsewhere, override it per-run rather than editing the inventory:
 
 ```bash
-ssh root@89.167.82.220  'hostname'   # tpe-px1
-ssh root@152.53.116.230 'hostname'   # tpe-px1-rmt1
-ssh root@204.168.152.247 'hostname'  # tpe-dbx1
+ansible-playbook playbooks/tpe-px1.yml -e ansible_ssh_private_key_file=~/.ssh/your_key
+```
+
+```bash
+ssh -i ~/.ssh/id_ed25519_tpe root@89.167.82.220  'hostname'   # tpe-px1
+ssh -i ~/.ssh/id_ed25519_tpe root@152.53.116.230 'hostname'   # tpe-px1-rmt1
+ssh -i ~/.ssh/id_ed25519_tpe root@204.168.152.247 'hostname'  # tpe-dbx1
 ```
 
 #### Age Encryption Key
@@ -655,8 +671,9 @@ ssh root@$DBX1   'dig +short komodo.tpe'
 
 **If it fails:**
 - Check Technitium: `ssh root@$PX1 'docker ps | grep technitium'`
-- Check `/etc/resolv.conf` on the failing node — should show `nameserver 100.64.0.1`
-- Reset DNS: `resolvectl revert <interface>`
+- Check `/etc/resolv.conf` on the failing node — should show `nameserver 100.64.0.1` first, then two provider resolvers
+- Repair it in place: `ssh root@<node> '/usr/local/sbin/tpe-dns-watchdog'` (prints what it does)
+- Do **not** run `resolvectl revert` — `/etc/resolv.conf` is a static file that deliberately bypasses systemd-resolved, and reverting will replace the proven fallbacks with resolved's stub
 
 ---
 
@@ -786,40 +803,29 @@ ssh root@$PX1RMT 'docker ps --filter name=tpe-agent --format "{{.Status}}"'
 
 ### Automated Health Check Script
 
+Lives at [`scripts/health-check.sh`](scripts/health-check.sh) — it used to exist only as a
+copy-paste block in this README, which meant it was never actually run.
+
 ```bash
-#!/bin/bash
-PX1=89.167.82.220; PX1RMT=152.53.116.230; DBX1=204.168.152.247
-SSH="ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no"
-PASS=0; FAIL=0
-
-check() {
-  local label=$1; shift
-  if eval "$@" &>/dev/null; then echo "  [PASS] $label"; ((PASS++))
-  else echo "  [FAIL] $label"; ((FAIL++)); fi
-}
-
-echo "=== TPE Infrastructure Health Check ==="
-check "VPN: 3 nodes online"         "$SSH root@$PX1 'docker exec headscale headscale nodes list | grep -c online | grep -q 3'"
-check "DNS: tpe-px1"                "$SSH root@$PX1 'dig +short komodo.tpe @127.0.0.1 | grep -q 100.64.0.1'"
-check "DNS: tpe-px1-rmt1"           "$SSH root@$PX1RMT 'dig +short komodo.tpe | grep -q 100.64.0.1'"
-check "DNS: tpe-dbx1"               "$SSH root@$DBX1 'dig +short komodo.tpe | grep -q 100.64.0.1'"
-check "Authentik health"             "$SSH root@$PX1 'curl -sf http://127.0.0.1:19000/-/health/ready/'"
-check "Komodo Core HTTP 200"         "$SSH root@$PX1 'curl -sf http://127.0.0.1:9120/ -o /dev/null'"
-check "Technitium DNS API"           "$SSH root@$PX1 'curl -sf http://127.0.0.1:5380/ -o /dev/null'"
-check "PostgreSQL accepting conns"   "$SSH root@$DBX1 'docker exec postgres pg_isready'"
-check "Redis auth enforced"          "$SSH root@$DBX1 'docker exec redis redis-cli ping 2>&1 | grep -q NOAUTH'"
-check "CrowdSec: tpe-px1"           "$SSH root@$PX1 'cscli version'"
-check "CrowdSec: tpe-px1-rmt1"      "$SSH root@$PX1RMT 'cscli version'"
-check "CrowdSec: tpe-dbx1"          "$SSH root@$DBX1 'cscli version'"
-check "Netdata VPN reachable"        "$SSH root@$PX1 'curl -sf http://100.64.0.1:19999/api/v1/info'"
-check "Public Headscale HTTPS"       "curl -sf https://headscale.thrillingpursuit.org/health"
-check "nginx .tpe ingress"           "$SSH root@$PX1 'curl -sk https://komodo.tpe/ -o /dev/null'"
-check "TPE Agent healthy"            "$SSH root@$PX1RMT 'docker ps --filter name=tpe-agent --format {{.Status}} | grep -q healthy'"
-
-echo ""
-echo "Results: $PASS passed, $FAIL failed"
-[ $FAIL -eq 0 ] && exit 0 || exit 1
+bash scripts/health-check.sh   # exit 0 = all green
 ```
+
+Overridable via env: `PX1`, `PX1RMT`, `DBX1`, `SSH_KEY`, `CONTROL_NAME`.
+
+Section 1 is the important addition. The previous version only asserted that `komodo.tpe`
+resolved — which always passed, because the internal resolver is `nameserver` #1 and
+answered everything while the VPN was up. Both public fallbacks on `tpe-px1-rmt1` had been
+dead since provisioning and this script reported green for six weeks, right up to the
+outage. So section 1 deliberately tests the resolvers that are **not** currently in use:
+
+- every non-VPN nameserver in `/etc/resolv.conf` answers a live UDP/53 query
+- `/etc/resolv.conf` has not been clobbered by Tailscale MagicDNS
+- `tailscale debug prefs` shows `CorpDNS: false`
+- the DNS watchdog is scheduled
+
+A failure there means *"this host will be unreachable after its next VPN interruption"* —
+the class of fault that must never wait for an outage to be discovered. See
+[DNS resilience](#dns-resilience--provider-fallback-resolvers).
 
 ---
 
@@ -1453,11 +1459,147 @@ networksetup -getdnsservers Wi-Fi
 
 ```bash
 ssh root@<node-ip>
-cat /etc/resolv.conf  # Should show nameserver 100.64.0.1
-resolvectl status     # Verify DNS configuration
+cat /etc/resolv.conf                    # nameserver 100.64.0.1 + 2 provider resolvers
+/usr/local/sbin/tpe-dns-watchdog        # diagnose and self-repair, verbosely
 ```
 
-If `/etc/resolv.conf` is wrong, redeploy the Technitium role.
+If `/etc/resolv.conf` is wrong, the watchdog restores it from
+`/etc/tpe/resolv.conf.known-good`. To make the fix permanent, redeploy the `dns_client`
+role (**not** `technitium_dns` — it no longer writes `resolv.conf`):
+
+```bash
+cd ansible && ansible-playbook playbooks/<host>.yml --tags dns_client
+```
+
+#### `.tpe` returns NXDOMAIN but the VPN is up
+
+Almost always Tailscale MagicDNS having taken over `/etc/resolv.conf`. MagicDNS
+(`100.100.100.100`) does not serve the `.tpe` zone under self-hosted Headscale.
+
+```bash
+dig komodo.tpe | grep SERVER          # 100.100.100.100 confirms it
+tailscale debug prefs | grep CorpDNS  # must be false
+tailscale set --accept-dns=false      # fix the pref
+/usr/local/sbin/tpe-dns-watchdog      # restore resolv.conf
+```
+
+`--accept-dns=false` on `tailscale up` only applies at **enrolment**. The pref persists,
+so one bare `tailscale up` re-enables it and the damage appears only on the next
+`tailscaled` restart — possibly weeks later. The `tailscale` role now re-asserts it on
+every run and the watchdog checks it every 10 minutes.
+
+### DNS Resilience — Provider Fallback Resolvers
+
+#### The failure this prevents
+
+`/etc/resolv.conf` lists the internal Technitium server (`100.64.0.1`) first, and that
+address is reachable **only over the VPN**. So the fallback resolvers are not a
+convenience — they are the only thing a node can use when the overlay is down, and
+`tailscaled` needs them to resolve `headscale.thrillingpursuit.org` in order to bring the
+VPN back up.
+
+If those fallbacks do not work, a node that loses its VPN can never rejoin it. It becomes
+reachable only over its public IP. This is not hypothetical: on **2026-09-09**
+`tpe-px1-rmt1` was unreachable for ~35 minutes after its VPS was suspended and
+reactivated. The host was healthy the whole time.
+
+The cause was that provisioning hardcoded `1.1.1.1` and `8.8.8.8` on every host, and
+**netcup blocks outbound UDP/53 to third-party resolvers**. Both fallbacks on that node
+had been dead since day one. Nothing noticed for six weeks, because `100.64.0.1` answered
+every query while the VPN was up — the dead resolvers were never reached.
+
+#### How it works now
+
+The `dns_client` role runs on each node and:
+
+1. **Detects** that host's own provider resolvers via an ordered chain (`tpe-dns-detect`):
+   DHCP leases → netplan → `resolved.conf` → `resolvectl`. No single source works across
+   providers — Hetzner supplies resolvers via DHCP lease, netcup only via `resolved.conf`.
+2. **Proves** each candidate answers a real UDP/53 query (`tpe-dns-probe`). Being listed
+   in a config file means nothing; netcup lists working resolvers while blackholing
+   everything else. This is the check that would have caught the outage on day one.
+3. **Writes** `/etc/resolv.conf` with the internal resolver plus the first two *validated*
+   fallbacks. If nothing validates, the run **aborts** and leaves the existing file alone
+   — it will never install an unproven resolver.
+4. **Installs a watchdog** (cron, every 10 min) that self-heals without human involvement.
+
+Because detection is per-host, the playbook works on any provider — nothing about Hetzner
+or netcup is hardcoded.
+
+| Node | Provider | Detected fallbacks | Source |
+|---|---|---|---|
+| `tpe-px1` | Hetzner | `185.12.64.1`, `185.12.64.2` | DHCP lease |
+| `tpe-px1-rmt1` | netcup | `46.38.252.230`, `46.38.225.230` | `resolved.conf` |
+| `tpe-dbx1` | Hetzner | `185.12.64.2`, `185.12.64.1` | DHCP lease |
+
+> Only **two** fallbacks are installed by design: glibc's `MAXNS` is 3, and the internal
+> resolver takes the first slot. A third fallback would be written but never read.
+
+#### What the watchdog does
+
+`/usr/local/sbin/tpe-dns-watchdog`, every 10 minutes. Safe to run by hand at any time —
+it prints what it does and logs to the journal (`journalctl -t tpe-dns-watchdog`).
+
+1. Restores `/etc/resolv.conf` from `/etc/tpe/resolv.conf.known-good` if it has drifted
+   (usually Tailscale MagicDNS having clobbered it). Checked **unconditionally**, because
+   a broken `resolv.conf` is invisible to any test that queries a resolver by IP.
+2. Re-detects and re-validates if the recorded fallbacks stop answering — e.g. the
+   provider renumbers its resolvers, which would otherwise silently restore the original
+   lockout risk.
+3. Re-asserts `tailscale set --accept-dns=false`.
+4. Restarts `tailscaled` if the VPN is down *and* the control server is resolvable —
+   rate-limited to once per 15 minutes so a persistent fault cannot cause a restart loop.
+
+It never installs a resolver that has not answered a live query, and all writes are
+atomic, so it cannot itself break DNS.
+
+#### Files on each host
+
+| Path | Purpose |
+|---|---|
+| `/etc/resolv.conf` | Live config: internal resolver + 2 validated fallbacks |
+| `/etc/tpe/resolv.conf.known-good` | Byte-identical copy the watchdog restores from |
+| `/etc/tpe/provider-resolvers` | What this box was born with. Written **once**; never updated, so our own config can never be re-ingested. Delete to force re-detection |
+| `/etc/tpe/dns-client.conf` | Watchdog config — IP literals only, so it works with DNS fully broken |
+| `/usr/local/sbin/tpe-dns-{probe,detect,watchdog}` | The helpers, all dependency-free Python 3 / bash |
+
+#### Recovering a locked-out node
+
+If a node is unreachable on its VPN IP, go in over its **public** IP and check DNS first:
+
+```bash
+ssh -i ~/.ssh/id_ed25519_tpe root@<public-ip>
+/usr/local/sbin/tpe-dns-watchdog          # usually fixes it outright
+/usr/local/sbin/tpe-dns-detect --verbose  # what resolvers this host has, and from where
+/usr/local/sbin/tpe-dns-probe <ip> headscale.thrillingpursuit.org   # does one actually answer
+```
+
+On a host that has never run the playbook, or where the helpers are missing:
+
+```bash
+scp -i ~/.ssh/id_ed25519_tpe ansible/roles/dns_client/files/tpe-dns-* root@<public-ip>:/usr/local/sbin/
+scp -i ~/.ssh/id_ed25519_tpe scripts/dns-client-apply.sh root@<public-ip>:/root/
+ssh -i ~/.ssh/id_ed25519_tpe root@<public-ip> 'bash /root/dns-client-apply.sh'
+```
+
+`scripts/dns-client-apply.sh` applies the same configuration without needing Ansible, for
+exactly the situation where you are on a box that cannot resolve anything.
+
+#### If your provider blocks UDP/53 entirely
+
+Detection plus validation handles this automatically as long as the provider's *own*
+resolvers work. If nothing validates, the playbook fails loudly with the list of
+candidates it tried rather than writing a config that looks fine and fails later. Find a
+resolver the provider permits and pin it:
+
+```yaml
+# ansible/inventory/host_vars/<host>.yml
+dns_fallback_resolvers:
+  - 203.0.113.53
+```
+
+Overrides are still probed before being written, so a wrong value fails the run instead of
+bricking the host.
 
 #### Port 53 already in use (Technitium won't start)
 

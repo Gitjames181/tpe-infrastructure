@@ -1,0 +1,261 @@
+#!/bin/bash
+# =============================================================================
+# tpe-dns-watchdog — keep DNS and the VPN healthy without human intervention.
+#
+# Managed by Ansible (roles/dns_client). Do not edit on the host.
+#
+# Exists because of the 2026-09-09 tpe-px1-rmt1 incident: /etc/resolv.conf listed
+# the internal resolver (reachable only over the VPN) plus two public resolvers
+# the provider blackholes. With the VPN down the node had no DNS at all, so
+# tailscaled could not resolve the headscale control server and the VPN could
+# never come back. Recovery required SSH over the public IP.
+#
+# The ordering below is deliberate and was the subject of a bug in the first
+# version of this script. Checks that query the internal resolver by IP literal
+# succeed even when /etc/resolv.conf is completely broken, because they never go
+# through it. So resolv.conf is validated FIRST and UNCONDITIONALLY. Skipping
+# that when internal resolution looks fine is exactly how tpe-dbx1 sat one reboot
+# away from a lockout for a week with everything apparently green: tailscaled had
+# rewritten resolv.conf to MagicDNS, .tpe still resolved, and every VPN-
+# independent resolver was gone.
+#
+# Safety rules, because this runs as root on a timer and touches DNS:
+#   * every address is an IP literal — it must work with DNS fully broken
+#   * it never installs a resolv.conf unless a nameserver in it actually answers
+#   * writes are atomic (temp file + mv), so a kill mid-run cannot truncate DNS
+#   * tailscaled restarts are rate limited, so a persistent fault cannot become
+#     a restart loop
+# =============================================================================
+
+set -uo pipefail
+
+CONF=/etc/tpe/dns-client.conf
+PROBE=/usr/local/sbin/tpe-dns-probe
+DETECT=/usr/local/sbin/tpe-dns-detect
+KNOWN_GOOD=/etc/tpe/resolv.conf.known-good
+RESOLV_CONF=/etc/resolv.conf
+STATE_DIR=/var/lib/tpe
+RESTART_STAMP="$STATE_DIR/dns-watchdog.last-tailscaled-restart"
+MIN_RESTART_INTERVAL=900   # 15 min minimum between tailscaled restarts
+PROBE_TIMEOUT=3
+MAX_FALLBACKS=2            # glibc MAXNS=3, minus the internal resolver
+
+log() {
+    logger -t tpe-dns-watchdog -- "$*" 2>/dev/null || true
+    if [ -t 1 ]; then printf '%s\n' "$*"; fi
+    return 0
+}
+
+die_ok() { log "$*"; exit 0; }
+
+[ -x "$PROBE" ] || die_ok "probe $PROBE missing or not executable — nothing to do"
+[ -r "$CONF" ]  || die_ok "config $CONF missing — dns_client has not run yet, nothing to do"
+
+# INTERNAL_DNS, PROVIDER_RESOLVERS, HEALTHCHECK_NAME, CONTROL_NAME
+# shellcheck source=/dev/null
+. "$CONF"
+
+: "${INTERNAL_DNS:=}"
+: "${PROVIDER_RESOLVERS:=}"
+: "${HEALTHCHECK_NAME:=}"
+: "${CONTROL_NAME:=}"
+
+probe() { "$PROBE" -q "$1" "$2" --require-answer --timeout "$PROBE_TIMEOUT" >/dev/null 2>&1; }
+
+# Return 0 if any resolver in $1 (space separated) answers for $2.
+any_resolver_answers() {
+    local resolvers=$1 name=$2 r
+    for r in $resolvers; do
+        if probe "$r" "$name"; then return 0; fi
+    done
+    return 1
+}
+
+# Nameservers in a resolv.conf that must answer while the overlay is DOWN — i.e.
+# everything except the internal resolver, MagicDNS and loopback.
+external_nameservers() {
+    awk -v internal="$INTERNAL_DNS" '
+        /^[[:space:]]*nameserver/ {
+            ip = $2
+            if (ip == "" || ip == internal) next
+            if (ip == "100.100.100.100") next        # tailscale MagicDNS
+            if (ip ~ /^127\./ || ip == "::1") next   # loopback / resolved stub
+            print ip
+        }' "$1" 2>/dev/null
+}
+
+# Atomically place stdin at $1. A truncated resolv.conf is worse than a stale one.
+install_atomically() {
+    local dest=$1 tmp
+    tmp=$(mktemp "${dest}.watchdog.XXXXXX") || { log "mktemp for $dest failed"; return 1; }
+    if cat >"$tmp"; then
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dest"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Render a resolv.conf using the known-good file as the template, so the header
+# comments and `search`/`options` lines survive verbatim and the result stays
+# byte-comparable with what Ansible writes. $* = fallback resolvers.
+render_resolv_conf() {
+    awk -v internal="$INTERNAL_DNS" -v fallbacks="$*" '
+        function emit() {
+            print "nameserver " internal
+            n = split(fallbacks, a, " ")
+            for (i = 1; i <= n; i++) print "nameserver " a[i]
+            done = 1
+        }
+        /^[[:space:]]*nameserver/ { if (!done) emit(); next }
+        { print }
+        END { if (!done) emit() }
+    ' "$KNOWN_GOOD"
+}
+
+changed=0
+
+# ---------------------------------------------------------------------------
+# 1. Has /etc/resolv.conf drifted from the file we know to be good?
+#    Unconditional. See the header — this must not be gated behind a health
+#    check that bypasses resolv.conf.
+# ---------------------------------------------------------------------------
+if [ ! -r "$KNOWN_GOOD" ]; then
+    log "no known-good resolv.conf at $KNOWN_GOOD — cannot check for drift"
+elif ! cmp -s "$RESOLV_CONF" "$KNOWN_GOOD"; then
+    if grep -qs '100\.100\.100\.100' "$RESOLV_CONF"; then
+        log "resolv.conf was rewritten to Tailscale MagicDNS, which does not serve .tpe here"
+    else
+        log "resolv.conf has drifted from $KNOWN_GOOD"
+    fi
+
+    # Never trade a working file for a broken one: prove the replacement first.
+    kg_fallbacks=$(external_nameservers "$KNOWN_GOOD" | tr '\n' ' ')
+    if [ -z "${kg_fallbacks// /}" ]; then
+        log "known-good has no external nameservers — refusing to install it"
+    elif [ -n "$CONTROL_NAME" ] && ! any_resolver_answers "$kg_fallbacks" "$CONTROL_NAME"; then
+        log "no nameserver in known-good answers for $CONTROL_NAME — refusing to install it"
+    elif install_atomically "$RESOLV_CONF" <"$KNOWN_GOOD"; then
+        log "REPAIRED $RESOLV_CONF from known-good (fallbacks:${kg_fallbacks% })"
+        changed=1
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Do the fallback resolvers still work? A provider can retire or renumber
+#    its resolvers, which silently returns the node to the pre-incident state:
+#    fine until the VPN drops, unrecoverable after. Re-detect and re-validate
+#    rather than waiting for a deploy to notice.
+# ---------------------------------------------------------------------------
+if [ -n "$CONTROL_NAME" ]; then
+    current=$(external_nameservers "$RESOLV_CONF" | tr '\n' ' ')
+    if [ -z "${current// /}" ] || ! any_resolver_answers "$current" "$CONTROL_NAME"; then
+        log "NO working fallback resolver in resolv.conf (tried:${current:+ }${current% }) — re-detecting"
+        if [ -x "$DETECT" ]; then
+            validated=""
+            count=0
+            for ip in $("$DETECT" 2>/dev/null); do
+                if probe "$ip" "$CONTROL_NAME"; then
+                    validated="$validated $ip"
+                    count=$((count + 1))
+                    [ "$count" -ge "$MAX_FALLBACKS" ] && break
+                fi
+            done
+            validated=${validated# }
+            if [ -n "$validated" ] && [ -r "$KNOWN_GOOD" ]; then
+                if render_resolv_conf $validated | install_atomically "$RESOLV_CONF"; then
+                    render_resolv_conf $validated | install_atomically "$KNOWN_GOOD"
+                    log "RECOVERED fallback resolvers via re-detection: $validated"
+                    changed=1
+                fi
+            else
+                log "re-detection found no working resolver — leaving resolv.conf as is"
+            fi
+        else
+            log "$DETECT missing — cannot re-detect resolvers"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Stop tailscaled from taking resolv.conf again. Setting --accept-dns=false
+#    at enrolment is not enough: the pref persists and one bare `tailscale up`
+#    re-enables it, with the damage appearing only on the next daemon restart.
+# ---------------------------------------------------------------------------
+if command -v tailscale >/dev/null 2>&1; then
+    if tailscale debug prefs 2>/dev/null | grep -qs '"CorpDNS": *true'; then
+        if tailscale set --accept-dns=false >/dev/null 2>&1; then
+            log "disabled tailscale MagicDNS takeover (CorpDNS was true)"
+            changed=1
+        else
+            log "WARNING: could not disable CorpDNS — resolv.conf will be clobbered on restart"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Internal .tpe resolution. If this works we are done.
+# ---------------------------------------------------------------------------
+if [ -n "$INTERNAL_DNS" ] && [ -n "$HEALTHCHECK_NAME" ]; then
+    if probe "$INTERNAL_DNS" "$HEALTHCHECK_NAME"; then
+        [ "$changed" -eq 1 ] && log "DNS healthy again after repair"
+        exit 0
+    fi
+    log "internal DNS $INTERNAL_DNS cannot resolve $HEALTHCHECK_NAME"
+else
+    die_ok "INTERNAL_DNS/HEALTHCHECK_NAME not set in $CONF — resolv.conf checks done"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Internal DNS is down, so the overlay probably is too. Restart tailscaled,
+#    but only if the control server actually resolves — cycling the daemon does
+#    nothing when the real fault is upstream DNS, and this is the step that
+#    would have recovered the 2026-09-09 outage with nobody logged in.
+# ---------------------------------------------------------------------------
+command -v tailscale >/dev/null 2>&1 || die_ok "tailscale not installed — nothing further to do"
+
+backend_state() {
+    tailscale status --json 2>/dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("BackendState",""))
+except Exception: print("")' 2>/dev/null
+}
+
+backend=$(backend_state)
+if [ "$backend" = "Running" ]; then
+    die_ok "tailscaled is Running but $HEALTHCHECK_NAME does not resolve — the internal resolver is down, not the VPN"
+fi
+log "tailscaled backend state is '${backend:-unknown}'"
+
+[ -n "$CONTROL_NAME" ] || die_ok "CONTROL_NAME not set — refusing to restart tailscaled blindly"
+
+if ! any_resolver_answers "$(external_nameservers "$RESOLV_CONF" | tr '\n' ' ') $PROVIDER_RESOLVERS" "$CONTROL_NAME"; then
+    die_ok "no resolver can reach $CONTROL_NAME — DNS egress is broken, restarting tailscaled will not help"
+fi
+
+now=$(date +%s)
+last=0
+[ -r "$RESTART_STAMP" ] && last=$(cat "$RESTART_STAMP" 2>/dev/null || echo 0)
+case $last in ''|*[!0-9]*) last=0 ;; esac
+
+if [ $((now - last)) -lt "$MIN_RESTART_INTERVAL" ]; then
+    die_ok "tailscaled was restarted $((now - last))s ago (minimum ${MIN_RESTART_INTERVAL}s) — backing off"
+fi
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+printf '%s\n' "$now" >"$RESTART_STAMP" 2>/dev/null || true
+
+log "restarting tailscaled ($CONTROL_NAME resolves, so the VPN should be able to re-establish)"
+systemctl restart tailscaled 2>/dev/null || die_ok "systemctl restart tailscaled failed"
+
+sleep 15
+log "post-restart tailscaled state: $(backend_state || true)"
+
+# tailscaled may have rewritten resolv.conf on the way up.
+if ! cmp -s "$RESOLV_CONF" "$KNOWN_GOOD" 2>/dev/null; then
+    tailscale set --accept-dns=false >/dev/null 2>&1 || true
+    install_atomically "$RESOLV_CONF" <"$KNOWN_GOOD" \
+        && log "restored resolv.conf after tailscaled restart"
+fi
+
+exit 0

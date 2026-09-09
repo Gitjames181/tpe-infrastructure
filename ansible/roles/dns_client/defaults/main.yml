@@ -1,0 +1,27 @@
+---
+# =============================================================================
+# ROLE DEFAULTS: dns_client
+# =============================================================================
+
+# Manual override. Leave EMPTY unless auto-detection genuinely cannot see the
+# provider's resolvers — these are still probed before being written, so a wrong
+# value here fails the run rather than bricking DNS. Set per host in host_vars.
+dns_fallback_resolvers: []
+
+# Internal name used to prove .tpe resolution actually works. Must be an A
+# record in the Technitium zone (see technitium_dns_records).
+dns_healthcheck_name: "komodo.{{ technitium_zone | default('tpe') }}"
+
+# Name that MUST resolve without the VPN, or the node can never rejoin it.
+dns_control_name: "headscale.{{ base_domain }}"
+
+# glibc reads at most MAXNS=3 nameservers. Slot 1 is the internal resolver, so
+# only 2 provider resolvers can ever be used — more would be silently ignored.
+dns_max_fallbacks: 2
+
+# Seconds tpe-dns-probe waits for a resolver to answer.
+dns_probe_timeout: 3
+
+# Self-healing timer. This is what recovers a node with no human present.
+dns_watchdog_enabled: true
+dns_watchdog_minutes: 10

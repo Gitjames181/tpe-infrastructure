@@ -73,15 +73,16 @@
   loop: "{{ technitium_dns_records }}"
   when: item.ip != "0.0.0.0"
 
-- name: Configure all servers to use internal DNS
-  copy:
-    dest: /etc/resolv.conf
-    content: |
-      # TPE Internal DNS — Technitium on tpe-px1
-      nameserver {{ hostvars[groups['control'][0]]['vpn_ip'] }}
-      nameserver 1.1.1.1
-      nameserver 8.8.8.8
-      search tpe
-    mode: '0644'
-  delegate_to: "{{ item }}"
-  loop: "{{ groups['tpe_all'] }}"
+# NOTE: this role no longer writes /etc/resolv.conf on any host. That moved to
+# the dns_client role, which runs ON each node and detects that node's own
+# provider resolvers, then proves each one answers over UDP/53 before writing it.
+#
+# Two reasons it could not stay here:
+#   * it fanned out with delegate_to across groups['tpe_all'], so it wrote the
+#     same hardcoded fallbacks (1.1.1.1/8.8.8.8) to every host regardless of what
+#     that host's provider actually permits. netcup blackholes UDP/53 to third
+#     parties, so tpe-px1-rmt1 had two dead fallbacks from provisioning day and
+#     locked itself out of its own VPN on 2026-09-09.
+#   * as a delegated loop inside this role it also aborted the whole play (before
+#     komodo_core) if any single node was unreachable.
+# Detection has to happen on the host being configured, not from the DNS server.

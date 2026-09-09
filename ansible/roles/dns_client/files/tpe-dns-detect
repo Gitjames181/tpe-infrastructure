@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""
+tpe-dns-detect — report the resolvers this host's provider handed it.
+
+Managed by Ansible (roles/dns_client). Do not edit on the host.
+
+No single source works across providers. Verified on the two in this fleet:
+
+    source                                   Hetzner        netcup
+    /run/systemd/netif/leases/*  DNS=        185.12.64.1/.2  absent
+    /etc/netplan/*.yaml  nameservers         IPv6 only       absent
+    resolved.conf  DNS=                      unset           46.38.252.230/.225.230
+    resolvectl dns                           Link 2 (eth0)   Global only
+
+So this walks an ordered chain and prints every distinct candidate, best source
+first, one per line. Callers are expected to *probe* each one before trusting it
+(see tpe-dns-probe) — a resolver being configured is not the same as it working,
+which is exactly how the 2026-09-09 lockout stayed hidden for six weeks.
+
+Our own addresses are filtered out, otherwise re-runs would re-ingest them:
+/run/systemd/resolve/resolv.conf on tpe-px1 lists 100.64.0.1, 1.1.1.1 and 8.8.8.8
+because our config leaks into resolved's Global scope. A snapshot that captured
+those would be worthless as a "what was this box born with" record.
+
+Filtering by address is not enough, though — our old config wrote 1.1.1.1 and
+8.8.8.8, and those are indistinguishable from a provider that legitimately hands
+out public resolvers. Only the *source* tells them apart, which is what
+--exclude-source is for: the role omits the two sources our own config can leak
+into (resolvectl-global, resolved-resolv.conf) when recording the snapshot, while
+still accepting them as live candidates.
+
+Usage:
+    tpe-dns-detect [--snapshot FILE] [--no-last-resort]
+                   [--exclude-source NAME ...] [--verbose]
+
+Sources, in priority order: snapshot, dhcp-lease, netplan, resolved.conf,
+resolvectl-link, resolvectl-global, resolved-resolv.conf, last-resort.
+
+Exit codes: 0 = at least one candidate printed, 1 = none found.
+"""
+
+import argparse
+import glob
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+
+SNAPSHOT = "/etc/tpe/provider-resolvers"
+
+# Reached only after every provider source comes up empty, and still probed
+# before use — an unusual provider stays deployable without us ever writing an
+# unproven resolver.
+LAST_RESORT = ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+
+# Ours, not the provider's. 100.64.0.0/10 is the VPN overlay (which includes
+# 100.100.100.100, Tailscale MagicDNS — listed for documentation).
+EXCLUDED_NETS = [
+    ipaddress.ip_network("100.64.0.0/10"),   # headscale/tailscale overlay
+    ipaddress.ip_network("127.0.0.0/8"),     # loopback / resolved stub
+    ipaddress.ip_network("0.0.0.0/32"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),       # link-local, not routable off-link
+]
+
+IP_RE = re.compile(r"[0-9a-fA-F:.]{2,}")
+
+
+def usable(text):
+    """Return a normalised IP string if this is a resolver we may consider."""
+    try:
+        addr = ipaddress.ip_address(text.strip().rstrip("%").split("%")[0])
+    except ValueError:
+        return None
+    if addr.is_multicast or addr.is_unspecified:
+        return None
+    for net in EXCLUDED_NETS:
+        if addr.version == net.version and addr in net:
+            return None
+    return str(addr)
+
+
+def ips_in(text):
+    return [ip for ip in (usable(m) for m in IP_RE.findall(text)) if ip]
+
+
+def read(path):
+    try:
+        with open(path, "r", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def from_snapshot(path):
+    """Our own durable record, written on the first successful run."""
+    return ips_in(read(path))
+
+
+def from_dhcp_leases():
+    """Hetzner: DNS= in /run/systemd/netif/leases/<ifindex>."""
+    found = []
+    for lease in sorted(glob.glob("/run/systemd/netif/leases/*")):
+        for line in read(lease).splitlines():
+            if line.strip().startswith("DNS="):
+                found += ips_in(line.split("=", 1)[1])
+    return found
+
+
+def from_netplan():
+    """nameservers: addresses: [...] in /etc/netplan/*.yaml.
+
+    Scanned textually rather than with PyYAML, which is not guaranteed present
+    at the point in the playbook where this first runs.
+    """
+    found = []
+    for conf in sorted(glob.glob("/etc/netplan/*.yaml")) + sorted(glob.glob("/etc/netplan/*.yml")):
+        in_nameservers = False
+        ns_indent = 0
+        for raw in read(conf).splitlines():
+            line = raw.split("#", 1)[0]
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            if re.match(r"\s*nameservers:", line):
+                in_nameservers, ns_indent = True, indent
+                continue
+            if in_nameservers:
+                # Dedent to a sibling key ends the nameservers block.
+                if indent <= ns_indent and not line.lstrip().startswith("-"):
+                    in_nameservers = False
+                    continue
+                if "search" in line:
+                    continue
+                found += ips_in(line)
+    return found
+
+
+def from_resolved_conf():
+    """netcup: DNS= in resolved.conf and its drop-ins."""
+    found = []
+    paths = ["/etc/systemd/resolved.conf"]
+    paths += sorted(glob.glob("/etc/systemd/resolved.conf.d/*.conf"))
+    paths += sorted(glob.glob("/run/systemd/resolved.conf.d/*.conf"))
+    for path in paths:
+        for line in read(path).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith(";"):
+                continue
+            if stripped.startswith("DNS=") or stripped.startswith("FallbackDNS="):
+                found += ips_in(stripped.split("=", 1)[1])
+    return found
+
+
+def _resolvectl(args):
+    try:
+        proc = subprocess.run(
+            ["resolvectl"] + args,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else ""
+
+
+def from_resolvectl_links():
+    """Link-scoped resolvers — what the provider's DHCP actually attached."""
+    found = []
+    for line in _resolvectl(["dns"]).splitlines():
+        if line.strip().startswith("Link "):
+            found += ips_in(line.split(":", 1)[-1])
+    return found
+
+
+def from_resolvectl_global():
+    """Global scope. Lower priority: our config can leak in here."""
+    found = []
+    for line in _resolvectl(["dns"]).splitlines():
+        if line.strip().startswith("Global"):
+            found += ips_in(line.split(":", 1)[-1])
+    return found
+
+
+def from_resolved_resolv_conf():
+    """Last provider-derived source, and the most contaminated one."""
+    found = []
+    for path in ("/run/systemd/resolve/resolv.conf",
+                 "/run/systemd/resolve/stub-resolv.conf"):
+        for line in read(path).splitlines():
+            if line.strip().startswith("nameserver"):
+                found += ips_in(line.split(None, 1)[-1])
+    return found
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--snapshot", default=SNAPSHOT,
+                        help="path to the provider-resolver snapshot (default: %s)" % SNAPSHOT)
+    parser.add_argument("--no-last-resort", action="store_true",
+                        help="omit the public fallbacks when no provider source yields anything")
+    parser.add_argument("--exclude-source", action="append", default=[], metavar="NAME",
+                        help="skip a source entirely; repeatable (see docstring for names)")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="print the source of each candidate to stderr")
+    args = parser.parse_args()
+
+    sources = [
+        ("snapshot", lambda: from_snapshot(args.snapshot)),
+        ("dhcp-lease", from_dhcp_leases),
+        ("netplan", from_netplan),
+        ("resolved.conf", from_resolved_conf),
+        ("resolvectl-link", from_resolvectl_links),
+        ("resolvectl-global", from_resolvectl_global),
+        ("resolved-resolv.conf", from_resolved_resolv_conf),
+    ]
+
+    unknown = [s for s in args.exclude_source if s not in [n for n, _ in sources] + ["last-resort"]]
+    if unknown:
+        print("error: unknown --exclude-source: %s" % ", ".join(unknown), file=sys.stderr)
+        return 2
+
+    ordered, seen = [], set()
+    for name, fetch in sources:
+        if name in args.exclude_source:
+            continue
+        try:
+            candidates = fetch()
+        except Exception as exc:  # a broken source must never abort detection
+            print("warning: source %s failed: %s" % (name, exc), file=sys.stderr)
+            continue
+        for ip in candidates:
+            if ip not in seen:
+                seen.add(ip)
+                ordered.append((ip, name))
+
+    if not ordered and not args.no_last_resort and "last-resort" not in args.exclude_source:
+        for ip in LAST_RESORT:
+            if ip not in seen:
+                seen.add(ip)
+                ordered.append((ip, "last-resort"))
+
+    # IPv4 first: glibc tries nameservers in order, and an IPv6-only resolver is
+    # useless on a host without IPv6 egress.
+    ordered.sort(key=lambda pair: 1 if ":" in pair[0] else 0)
+
+    for ip, source in ordered:
+        if args.verbose:
+            print("%-39s %s" % (ip, source), file=sys.stderr)
+        print(ip)
+
+    return 0 if ordered else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

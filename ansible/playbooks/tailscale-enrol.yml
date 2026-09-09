@@ -24,4 +24,12 @@
         file: ../vars/vault.yml
 
   roles:
+    # BEFORE tailscale, deliberately. This playbook does not run `common`, and a
+    # node whose resolv.conf has been clobbered by MagicDNS (or points only at
+    # the VPN-only internal resolver) cannot resolve the headscale control
+    # server, so `tailscale up` fails — the same chicken-and-egg that caused the
+    # 2026-09-09 outage, one layer up. dns_client guarantees a proven,
+    # VPN-independent resolver is in place first.
+    - role: dns_client
+      tags: [dns_client, dns]
     - tailscale
