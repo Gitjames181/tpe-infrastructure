@@ -1423,13 +1423,44 @@ was recorded as the one part of the control stack that worked.
 - Passwords are generated alphanumeric-only. They are interpolated into a SQLAlchemy URI, where
   `/ + @ : #` require percent-encoding and otherwise produce a URI parse error that looks nothing
   like an authentication problem.
-- `superset-init`'s `superset fab create-admin` is now `|| true`-guarded. It exits non-zero when
-  the admin already exists, and the webserver gates on `service_completed_successfully`, so the
-  first deploy would have succeeded and **every** subsequent deploy would have refused to start
-  Superset.
+- `superset fab create-admin` is now `|| true`-guarded. It exits non-zero when the admin already
+  exists, and it gated Superset's startup, so the first deploy would have succeeded and **every**
+  subsequent deploy would have refused to start Superset. `superset db upgrade` and `superset init`
+  are deliberately left unguarded — they are idempotent, and their failures must stay fatal.
 - `.env.example` and `secrets/control.secrets.yaml.template` rewritten: every variable compose
-  references is present (verified mechanically by diffing `${VAR}` occurrences against the file),
-  each with its generation command and a note on which are optional.
+  references is present (verified mechanically by diffing `${VAR}` occurrences against the file,
+  in both directions), each with its generation command and a note on which are optional.
+
+#### Both init containers were then removed
+
+The fix above was written with `airflow-init` and `superset-init` still present. A one-shot init
+container is the upstream pattern, but it necessarily leaves an `Exited (0)` container behind
+after a *successful* deploy, and at a glance that is indistinguishable from a crash. On a stack
+whose faults hid inside healthy-looking output for six weeks, two containers that are permanently
+exited-and-fine are exactly the wrong thing to add. Both were folded into their long-running
+service instead, and in both cases by reading the image rather than assuming:
+
+| | Mechanism | Verified by |
+|---|---|---|
+| Airflow | `/entrypoint` runs the `_AIRFLOW_DB_MIGRATE` and `_AIRFLOW_WWW_USER_CREATE` hooks **unconditionally**, before `exec "airflow" "$@"`, so `command: webserver` migrates and then serves in one container | reading `/entrypoint` lines 253-263 in `apache/airflow:2.9.1` |
+| Superset | no equivalent hook, so `db upgrade && init && {create-admin \|\| true} && exec /usr/bin/run-server.sh` is the container's own command; `run-server.sh` is a bare `gunicorn` call, so `exec`ing it yields the same process tree the image's default `CMD` produces | `docker inspect` (`ENTRYPOINT` null, `CMD ["/usr/bin/run-server.sh"]`) plus `cat` of the script |
+
+Two consequences worth recording:
+
+- **Exactly one container migrates each database.** `airflow-scheduler` deliberately has no
+  `_AIRFLOW_DB_MIGRATE` and waits on `airflow-webserver`'s healthcheck with
+  `condition: service_healthy` — not `service_started` — so two Airflow processes can never run
+  `db migrate` against `af_workflow` concurrently.
+- **`start_period` had to grow to 180s on both.** Migration now happens inside the container
+  Docker is health-checking. At the old 60s the retries expire mid-migration and Docker reports
+  `unhealthy` for a container that is bootstrapping correctly — the same false signal that made
+  APISIX look like the broken service (INC-2026-09-10-04).
+
+The stack is now eight services, all `restart: unless-stopped`, no `restart: "no"` anywhere:
+`docker compose config -q` exits 0 and `config --services` lists `airflow-scheduler`,
+`airflow-webserver`, `apisix`, `camel`, `etcd`, `kafka`, `schema-registry`, `superset`. No stale
+`tpe-airflow-init` / `tpe-superset-init` containers exist on rmt1 to be orphaned by the change
+(checked: `docker ps -a` for the `control-stack` project returns those eight and nothing else).
 
 #### Consequence to be aware of
 
