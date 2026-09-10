@@ -1,0 +1,16 @@
+[Unit]
+Description=Watch tpe-control nginx vhosts for changes
+Documentation=https://github.com/Gitjames181/tpe-control/blob/main/nginx/README.md
+
+[Path]
+# Komodo Periphery runs as a *container*. It clones tpe-control into
+# {{ custom_nginx_tpe_control_dir }} and can restart containers, but it has no way to
+# `systemctl reload nginx` on the host — nginx here is a host package (tpe-nginx), not a
+# service in the stack. Without this watcher, a vhost change is pulled to disk and then
+# silently ignored until someone reloads nginx by hand, which is how the host and the repo
+# drifted apart in the first place.
+PathChanged={{ custom_nginx_tpe_control_dir }}/nginx/conf.d
+Unit=tpe-control-nginx-reload.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+---
+# Keep the deprecated mysql_native_password plugin enabled. MySQL 8.4 disables it
+# by default; it was found enabled by hand on tpe-dbx1, so the default here
+# preserves the live state rather than silently breaking whatever client needs it.
+# Flip to false once no client depends on caching_sha2_password being the only
+# option -- that is the desired end state, not this.
+mysql_native_password_enabled: true

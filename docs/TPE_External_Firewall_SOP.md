@@ -2,145 +2,191 @@
 
 **External Firewall SOP**
 
-Standard Operating Procedure | Build Phase & Production Phase | Ansible Playbook
+Standard Operating Procedure | Build Phase & Production Phase
 
 |  | **tpe-px1** | **tpe-px1-rmt1** | **tpe-dbx1** |
 | --- | --- | --- | --- |
 | Provider | Hetzner Cloud | netcup VPS | Hetzner Cloud |
-| Firewall | tpe-production-firewall-px1 | tpe-policy (SCP) | tpe-production-firewall-dbx1 |
-| Role | Control Plane / NetBird Mgmt | Compute / Runtime | Database |
+| Firewall | Hetzner Cloud Firewall | tpe-policy (SCP) | Hetzner Cloud Firewall |
+| Role | Control plane — Headscale, Komodo Core, Technitium DNS, **the only public ingress** | Compute / runtime | Database |
+| Arch | amd64 | **aarch64** | amd64 |
 | Public IP | 89.167.82.220 | 152.53.116.230 | 204.168.152.247 |
-| VPN IP | 100.66.201.11 | 100.126.51.211 | 100.115.16.40 |
+| VPN IP | 100.64.0.1 | 100.64.0.2 | 100.64.0.3 |
 
-This SOP defines the exact inbound and outbound firewall rules that must be applied at the cloud provider level (Hetzner Console and netcup SCP) for each phase of the TPE deployment lifecycle. It is the authoritative reference for all external firewall configuration.
+This SOP defines the inbound and outbound rules that must be applied at the **cloud provider
+level** (Hetzner Console and netcup SCP) for each phase of the TPE deployment lifecycle. The
+OS-level layer is `ansible/roles/ufw`, which is code and needs no procedure.
 
-# **1. Firewall Architecture Overview**
+> ### ⚠ Revised 2026-09-10 — this document previously described a VPN that no longer exists
+>
+> Every port table in the earlier version was written for **NetBird**: UDP 51820, the management
+> API on TCP 8090, signal on 10000, STUN on 3478, a TURN range of 49125–65535 and relay on 33080.
+> NetBird was replaced by **self-hosted Headscale/Tailscale** and none of those ports are used by
+> anything now. Following the old tables would have done two harmful things at once: left six
+> unnecessary public ports open, and **omitted the one port the current VPN actually wants**
+> (41641/udp). The old §5 verification steps also ran `netbird status` against `100.66.x` /
+> `100.126.x` / `100.115.16.x` addresses that have not existed since the migration.
+>
+> **Authoritative sources, in order.** `ansible/inventory/` for addresses; `ansible/roles/ufw` for
+> the OS layer; `CONSTITUTION.md` Article 6 for the policy this implements. This document is the
+> authority only for the *provider* layer, which is not codified anywhere — see §0.
 
-TPE uses a two-layer firewall model. The outer layer is managed at the cloud provider level (Hetzner Firewall / netcup SCP Firewall Policy). The inner layer is UFW managed by Ansible on each server. Both layers are required. Neither is a substitute for the other.
+# **0. What is and is not codified**
 
-| **Layer** | **Tool** | **Managed By** | **Purpose** |
+The provider layer is the one part of this estate with **no working automation**, which is why it
+needs an SOP at all. Be aware of three things before you touch it:
+
+| | State |
+| --- | --- |
+| netcup SCP policy (`tpe-policy`) | Manual only. netcup exposes no API this repo uses. |
+| Hetzner firewall | **`terraform/main.tf` declares one and it has never been applied** — there is no `terraform.tfstate`, no `.terraform/` and no `terraform.tfvars` in the repo. The live firewalls were created by hand and this repo does not know their contents. |
+| OS firewall (ufw) | Fully codified, `ansible/roles/ufw`. Re-asserted on every deploy. |
+
+> **Do not run `terraform apply` to "fix" the firewall.** `terraform/main.tf` is an unapplied
+> reference template and it is wrong in ways that would cost real money and real confusion. It
+> declares a single firewall named `tpe-firewall` opening 22/tcp and **51820/udp** — the dead
+> NetBird port — and neither 41641/udp nor 80/443. Worse, it declares `tpe-px1-rmt1` as a Hetzner
+> `cax41`; rmt1 is a **netcup** VPS, so applying it would provision a **fourth server** alongside
+> the real one. See the note added to `terraform/README.md`.
+
+**Two layers, both required.** The provider layer drops traffic before it reaches the OS. ufw
+enforces the VPN-subnet scoping. Neither substitutes for the other, and there is one class of
+traffic **neither** can filter: tailnet traffic to published Docker ports, which is governed only
+by the bind address in the compose file. See `CONSTITUTION.md` Article 7.
+
+|  |  |
+| --- | --- |
+| **PRINCIPLE** | The public internet reaches exactly three things: **41641/udp** (Tailscale WireGuard, all hosts), **22/tcp** (build phase only, all hosts), and **80+443/tcp on tpe-px1 alone**. Everything else is reachable only across the tailnet. |
+
+**Why 80/443 are public on tpe-px1 and nowhere else.** px1 terminates
+`headscale.thrillingpursuit.org`; Headscale's `server_url` is that HTTPS name and it binds
+`127.0.0.1:8085` behind nginx, so **443 is the tailnet enrollment path** and closing it strands
+every new peer. Port 80 is needed for ACME `http-01` renewal of that certificate. rmt1 and dbx1
+serve only internal `.tpe` vhosts, so their 80/443 are scoped to `100.64.0.0/10` by ufw and must
+stay closed at the provider. Until 2026-09-10 they were world-open in ufw *and* bound `0.0.0.0`,
+and the netcup policy was the only thing preventing public access to every internal vhost via a
+spoofed `Host:` header — an undocumented dependency on someone else's firewall. See
+`INCIDENT_LOG.md` INC-2026-09-10-13.
+
+## **0.1 Phase Definitions**
+
+| **Phase** | **Description** | **SSH open publicly?** | **Duration** |
 | --- | --- | --- | --- |
-| Outer (provider) | Hetzner Firewall / netcup SCP | Manually via console or Ansible | First line — drops traffic before it reaches the OS |
-| Inner (OS) | UFW (Uncomplicated Firewall) | Ansible role: ufw | Second line — VPN-subnet restriction, service isolation |
+| BUILD | Servers freshly provisioned. VPN not yet active. Ansible bootstrapping over public IPs. | Yes — TCP 22, ideally from operator IPs only | Until the §3.1 checks pass |
+| PRODUCTION | Tailnet up and proven. Inter-host traffic over the overlay. SSH via VPN only. | No — remove at the provider | Permanent |
 
 |  |  |
 | --- | --- |
-| **PRINCIPLE** | The public internet must never reach any TPE service directly. Only two things are publicly exposed on any server: WireGuard UDP 51820 (NetBird VPN) and SSH TCP 22 during the build phase only. Everything else routes over the VPN. |
+| **ACTION** | The BUILD → PRODUCTION transition is a manual step performed once. Do not perform it until **every** check in §3.1 passes, including the DNS resilience check. |
 
-## **1.1 Phase Definitions**
+# **1. Required rules — all three hosts**
 
-| **Phase** | **Description** | **SSH Open Publicly?** | **Duration** |
+### Inbound
+
+| **Rule** | **Proto** | **Port** | **Source** | **Which hosts** | **Phase** |
+| --- | --- | --- | --- | --- | --- |
+| Tailscale WireGuard | UDP | 41641 | Any v4 + v6 | all | both |
+| SSH | TCP | 22 | operator IPs (Any if unavoidable) | all | **BUILD only** |
+| ICMP | ICMP | — | Any v4 + v6 | all | both |
+| HTTP | TCP | 80 | Any v4 + v6 | **tpe-px1 only** | both |
+| HTTPS | TCP | 443 | Any v4 + v6 | **tpe-px1 only** | both |
+
+Nothing else. In particular: Headscale's own port (8085) is **not** opened — it binds loopback and
+is reached through nginx on 443. Postgres (5432), pgBouncer (6432), Redis (6379), MySQL (3306),
+Technitium (53), Netdata (19999), Komodo Core (9120), Komodo Periphery (8120) and every
+control-stack port (9080/9443/9180, 8080, 8088, 8090, 9092, 8081) are tailnet-only and must never
+appear at the provider layer.
+
+### Outbound
+
+| **Rule** | **Proto** | **Port** | **Destination** |
 | --- | --- | --- | --- |
-| BUILD | Servers freshly provisioned. VPN not yet active. Ansible bootstrap running over public IPs. | Yes — TCP 22 from any | Until VPN confirmed active on all nodes |
-| PRODUCTION | VPN active and verified. All inter-server traffic over NetBird overlay. SSH accessible via VPN only. | No — remove from provider firewall | Permanent |
+| All | TCP / UDP / ICMP | any | Any |
+
+Outbound is fully open at both providers **except** two upstream blocks you cannot see in either
+panel — see §2.2 (netcup UDP/53) and the netcup mail-port DROP rules.
+
+## **1.1 No DERP server runs here, so there is no STUN or TURN to open**
+
+`roles/headscale/templates/config.yaml.j2` sets `derp.server.enabled: false` and pulls the public
+map from `https://controlplane.tailscale.com/derpmap/default`. That is the whole reason the old
+STUN/TURN/relay rows are gone rather than renamed: relaying is Tailscale's public infrastructure,
+reached **outbound**. Nothing inbound is required for it.
+
+The trade-off is a live dependency, and it is currently load-bearing:
+
+> **Measured 2026-09-10 — px1 ↔ rmt1 is relayed, not direct.** `tailscale status` on tpe-px1:
+>
+> ```
+> 100.64.0.5  jamess-macbook-air   active; direct 41.133.206.140:63509, tx 75431132 rx 11639428
+> 100.64.0.2  tpe-px1-rmt1         active; relay "nue", tx 7464952 rx 34556088
+> ```
+>
+> A workstation behind consumer NAT gets a **direct** path; the two servers do not. Every byte
+> between the control plane and the compute host — including all Komodo Core → Periphery traffic —
+> is being relayed through a third party's DERP node in Nuremberg. It is still end-to-end
+> encrypted, so this is not a confidentiality problem; it is a **latency, throughput and
+> availability** problem, and an unrecorded dependency.
+>
+> **Likely cause and the fix to try:** 41641/udp is not accepted inbound at either provider (the
+> netcup policy still lists 51820, and the Hetzner firewalls were built by hand from the same
+> stale table). Add the 41641/udp rule from §1 on both, then re-check. Direct beats relay as soon
+> as one side can accept inbound. Confirm with `tailscale status` — the word `relay` should be
+> replaced by `direct`.
+>
+> Note the macbook's direct path proves both providers' firewalls are **stateful**: px1's outbound
+> UDP creates return state, so hole-punching works without an inbound rule when both peers
+> participate. Server-to-server it evidently does not hold. Do not conclude from "the VPN works"
+> that 41641 is open.
+
+# **2. Per-provider notes**
+
+## **2.1 Hetzner Cloud — tpe-px1 and tpe-dbx1**
+
+Hetzner Cloud Firewalls are stateful and attach to servers by ID or label. The live firewalls were
+created in the console and their contents are not in this repo, so treat §1 as the target state and
+reconcile by inspection:
+
+```bash
+# Requires a read-only HCLOUD_TOKEN; hcloud CLI is not a repo dependency
+hcloud firewall list
+hcloud firewall describe <name>
+```
+
+If you adopt Terraform for this later, fix the three defects in §0 first — and give rmt1 no
+Hetzner resource at all.
+
+> **Measured baseline, from off-network, 2026-09-10.** `nc -z` from a workstation outside the estate:
+>
+> | Port | tpe-px1 | tpe-px1-rmt1 | tpe-dbx1 |
+> |---|---|---|---|
+> | 22 | **open** | **open** | **open** |
+> | 80 | **open** | refused | refused |
+> | 443 | **open** | refused | refused |
+> | 8082 | refused | refused | refused |
+>
+> Three things this establishes. First, the estate is still in **BUILD** phase — 22 is public on all
+> three, so §3 has not been performed. Second, the target surface for 80/443 is already in force *at
+> the provider layer*: ufw still permits 80/443 from anywhere on rmt1 and dbx1, so something upstream
+> is refusing them. Third — and this is why Terraform's single shared firewall is wrong — **px1
+> allows 80/443 while dbx1 refuses them**, so the live Hetzner setup has at least two distinct
+> firewalls. `terraform/main.tf` attaches one `tpe_firewall` to both.
+>
+> Re-run this table after §3 and after any ufw deploy. The 8082 refusals are the FreeSWITCH shadow
+> being contained by the provider layer only — see §2.2.
+
+**dbx1 is the one to be strictest with.** It holds Postgres, MySQL and the WAL-G backup origin. Its
+only legitimate public inbound rules are 41641/udp and ICMP. If public SSH is still open on dbx1
+after the transition, that is the finding to fix before anything else in this document.
+
+## **2.2 netcup SCP — tpe-px1-rmt1 (`tpe-policy`)**
+
+netcup uses a rule-based policy rather than named profiles. Rules evaluate top to bottom, first
+match applies, and netcup appends an implicit drop-all inbound.
 
 |  |  |
 | --- | --- |
-| **ACTION** | Transition from BUILD to PRODUCTION firewall rules is a manual step performed once, immediately after confirming SSH access to all three servers via their VPN IPs. Remove SSH TCP 22 from provider firewalls at that point. |
-
-# **2. tpe-px1 — Hetzner Cloud (tpe-production-firewall-px1)**
-
-tpe-px1 is the control plane. It runs the NetBird management stack (management API, signal server, STUN/TURN relay, dashboard) plus Komodo Core and Technitium DNS. It has the most public-facing ports during the build phase because NetBird management must be reachable by all peers during initial enrollment.
-
-|  |  |
-| --- | --- |
-| **PHASE 1**  **BUILD** | Active from first provision until VPN is confirmed on all three servers |
-
-### **Inbound — Build Phase**
-
-| **Rule Name** | **Protocol** | **Port / Range** | **Source** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- |
-| SSH | TCP | 22 | Any IPv4, Any IPv6 | Bootstrap Ansible access before VPN is active |
-| ICMP | ICMP | — | Any IPv4, Any IPv6 | Ping / connectivity testing during build |
-| NetBird WireGuard | UDP | 51820 | Any IPv4, Any IPv6 | VPN peer formation — must be public |
-| NetBird Management API | TCP | 8090 | Any IPv4, Any IPv6 | Peer enrollment calls management HTTP API |
-| NetBird Signal Server | TCP | 10000 | Any IPv4, Any IPv6 | Peer-to-peer signalling during VPN formation |
-| NetBird STUN (coturn) | UDP | 3478 | Any IPv4, Any IPv6 | NAT traversal for peer connections |
-| NetBird TURN Relay | UDP | 49125–65535 | Any IPv4, Any IPv6 | TURN relay range for coturn |
-| NetBird Relay Server | TCP | 33080 | Any IPv4, Any IPv6 | NetBird relay fallback |
-
-### **Outbound — Build Phase (and permanent)**
-
-| **Rule Name** | **Protocol** | **Port / Range** | **Destination** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- |
-| ICMP Any | ICMP | — | Any | Ping outbound, health checks |
-| UDP Any | UDP | Any | Any | Package downloads, DNS, NetBird |
-| TCP Any | TCP | Any | Any | apt, curl, Docker pulls, NetBird |
-
-|  |  |
-| --- | --- |
-| **PHASE 2**  **PRODUCTION** | Active permanently once VPN is confirmed on all nodes |
-
-### **Inbound — Production Phase**
-
-| **Rule Name** | **Protocol** | **Port / Range** | **Source** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- |
-| ICMP | ICMP | — | Any IPv4, Any IPv6 | Infrastructure monitoring ping |
-| NetBird WireGuard | UDP | 51820 | Any IPv4, Any IPv6 | VPN peer formation — always public |
-| NetBird Signal Server | TCP | 10000 | Any IPv4, Any IPv6 | Ongoing peer signalling |
-| NetBird STUN (coturn) | UDP | 3478 | Any IPv4, Any IPv6 | NAT traversal for peer connections |
-| NetBird TURN Relay | UDP | 49125–65535 | Any IPv4, Any IPv6 | TURN relay for peer fallback |
-| NetBird Relay Server | TCP | 33080 | Any IPv4, Any IPv6 | Relay fallback for peer connections |
-| NetBird Management API | TCP | 8090 | Any IPv4, Any IPv6 | Peers re-enrol, key rotation, policy sync |
-
-|  |  |
-| --- | --- |
-| **REMOVE** | SSH TCP 22 must be deleted from tpe-production-firewall-px1 when transitioning to Production. SSH access continues via VPN (UFW allows 100.64.0.0/10 on port 22). |
-
-|  |  |
-| --- | --- |
-| **KEEP** | NetBird Management API (8090) remains open in Production. Peers must be able to reach it for policy sync, key rotation, and new peer enrollment from any location. |
-
-# **3. tpe-dbx1 — Hetzner Cloud (tpe-production-firewall-dbx1)**
-
-tpe-dbx1 is the database server. It runs Postgres, Redis, pgBouncer, and WAL-G. It has the simplest firewall of all three servers — minimal public exposure in both phases. No NetBird management services run here; it is purely a peer in the VPN overlay.
-
-|  |  |
-| --- | --- |
-| **PHASE 1**  **BUILD** | Active from first provision until VPN confirmed |
-
-### **Inbound — Build Phase**
-
-| **Rule Name** | **Protocol** | **Port / Range** | **Source** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- |
-| SSH | TCP | 22 | Any IPv4, Any IPv6 | Bootstrap Ansible access before VPN |
-| ICMP | ICMP | — | Any IPv4, Any IPv6 | Connectivity testing |
-| NetBird WireGuard | UDP | 51820 | Any IPv4, Any IPv6 | VPN enrollment and peer formation |
-
-### **Outbound — Build Phase (and permanent)**
-
-| **Rule Name** | **Protocol** | **Port / Range** | **Destination** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- |
-| ICMP Any | ICMP | — | Any | Ping, health checks |
-| UDP Any | UDP | Any | Any | DNS, NetBird, package mirrors |
-| TCP Any | TCP | Any | Any | apt, Docker, WAL-G S3 uploads |
-
-|  |  |
-| --- | --- |
-| **PHASE 2**  **PRODUCTION** | Active permanently once VPN confirmed |
-
-### **Inbound — Production Phase**
-
-| **Rule Name** | **Protocol** | **Port / Range** | **Source** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- |
-| ICMP | ICMP | — | Any IPv4, Any IPv6 | Infrastructure monitoring |
-| NetBird WireGuard | UDP | 51820 | Any IPv4, Any IPv6 | VPN peer maintenance |
-
-|  |  |
-| --- | --- |
-| **REMOVE** | SSH TCP 22 must be deleted from tpe-production-firewall-dbx1 when transitioning to Production. This is the most important firewall change — a database server with public SSH is unacceptable long-term. |
-
-|  |  |
-| --- | --- |
-| **NOTE** | Postgres (5432), pgBouncer (6432), and Redis (6379) are never opened at the provider firewall layer. They are accessible only via the VPN, and restricted further by UFW to 100.64.0.0/10. |
-
-# **4. tpe-px1-rmt1 — netcup VPS (tpe-policy)**
-
-tpe-px1-rmt1 is the compute and runtime server. It runs Komodo Periphery and all Control Stack services (Kafka, APISIX, Airflow, Superset, Camel, Authentik). The netcup SCP firewall uses a rule-based policy rather than named firewall profiles. Rules evaluate top to bottom; the first match applies. Implicit drop-all inbound is applied by netcup at the end.
-
-|  |  |
-| --- | --- |
-| **CRITICAL — netcup blocks outbound UDP/53 to third-party resolvers.** | This is enforced **upstream of the SCP policy**, not by any rule you can see or change in the panel. The "all outbound allowed" rows below describe the SCP ruleset accurately and are still misleading: on this host only netcup's own resolvers — `46.38.252.230` and `46.38.225.230` — answer a UDP/53 query. `1.1.1.1`, `8.8.8.8` and `9.9.9.9` time out silently. TCP/53, DNS-over-TLS (TCP/853), TCP/443 and ICMP to those same addresses all work, so the block is specific to UDP/53. Verified 2026-09-09. |
+| **CRITICAL — netcup blocks outbound UDP/53 to third-party resolvers.** | This is enforced **upstream of the SCP policy**, not by any rule you can see or change in the panel. The "all outbound allowed" rows are accurate about the ruleset and still misleading: on this host only netcup's own resolvers — `46.38.252.230` and `46.38.225.230` — answer a UDP/53 query. `1.1.1.1`, `8.8.8.8` and `9.9.9.9` time out silently. TCP/53, DNS-over-TLS (TCP/853), TCP/443 and ICMP to those same addresses all work, so the block is specific to UDP/53. Verified 2026-09-09. |
 
 Consequence: a `/etc/resolv.conf` on this host listing only the VPN-internal resolver plus
 public fallbacks has **zero working DNS whenever the VPN is down**, which is what locked
@@ -153,59 +199,57 @@ per provider and **proven with a live UDP/53 query** before being written, by th
 Do not assume this is netcup-specific when provisioning elsewhere. Any provider may filter
 outbound DNS; `dns_client` validates rather than assumes, which is why it is provider-agnostic.
 
-|  |  |
-| --- | --- |
-| **PHASE 1**  **BUILD** | Active from first provision until VPN confirmed |
+### **`tpe-policy` — target ruleset**
 
-### **tpe-policy Rules — Build Phase**
-
-| **Priority** | **Action** | **Direction** | **Protocol** | **Port** | **Reason** | **Phase** |
+| **Priority** | **Action** | **Direction** | **Proto** | **Port** | **Reason** | **Phase** |
 | --- | --- | --- | --- | --- | --- | --- |
-| 8 | ACCEPT | INCOMING | TCP | 22 | Bootstrap Ansible over public IP |
-| 9 | ACCEPT | INCOMING | UDP | 51820 | NetBird VPN peer formation |
-| — | DROP (implicit) | INCOMING | ANY | ANY | netcup default — all other inbound dropped |
-| 1–3 | DROP | OUTGOING | TCP | 25, 465, 587 | netcup default mail block — keep |
-| 4–7 | ACCEPT | BOTH | ICMP | — | netcup Ping allow — keep |
-| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit — all outbound allowed **by this policy**; UDP/53 to third-party resolvers is blocked upstream regardless (see callout above) |
+| 1–3 | DROP | OUTGOING | TCP | 25, 465, 587 | netcup default mail block — keep | both |
+| 4–7 | ACCEPT | BOTH | ICMP | — | netcup Ping allow — keep | both |
+| 8 | ACCEPT | INCOMING | TCP | 22 | Bootstrap Ansible over the public IP | **BUILD only — remove** |
+| 9 | ACCEPT | INCOMING | UDP | **41641** | Tailscale WireGuard. **Replaces the old 51820 (NetBird) rule** — see §1.1 for what leaving it stale is costing. | both |
+| — | DROP (implicit) | INCOMING | ANY | ANY | netcup default — everything else | both |
+| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit. **Exception:** UDP/53 to non-netcup resolvers is blocked upstream regardless — see the callout above. | both |
 
 |  |  |
 | --- | --- |
-| **PHASE 2**  **PRODUCTION** | Active permanently once VPN confirmed |
+| **DO NOT OPEN 80/443 HERE** | rmt1's nginx serves only internal `.tpe` vhosts. ufw now scopes 80/443 to `100.64.0.0/10` on this host, but that is the second layer, not the first. |
 
-### **tpe-policy Rules — Production Phase**
+> **This host has a listener neither repo manages.** FreeSWITCH runs on rmt1 as a hand-started
+> process — `systemctl is-enabled freeswitch` returns *not-found* — bound to the **public** IPv4
+> and IPv6 on 8081/8082 plus `0.0.0.0:8021` (ESL). It belongs to the FusionPBX estate and is
+> defined in neither this repo nor `tpe-control`. The netcup drop-all is the only thing keeping it
+> off the internet. Note also that ufw mirrors bare port rules to IPv6 but **CIDR-scoped rules are
+> IPv4-only**, so the v6 surface and the v4 surface are not the same set. If you ever add an
+> inbound ACCEPT to `tpe-policy`, re-check `ss -ltnp` first. See `CONSTITUTION.md` V-8.
 
-| **Priority** | **Action** | **Direction** | **Protocol** | **Port** | **Reason** | **Phase** |
-| --- | --- | --- | --- | --- | --- | --- |
-| 9 | ACCEPT | INCOMING | UDP | 51820 | NetBird VPN — only public exposure in production |
-| — | DROP (implicit) | INCOMING | ANY | ANY | netcup default — all other inbound dropped |
-| 1–3 | DROP | OUTGOING | TCP | 25, 465, 587 | netcup default mail block — keep |
-| 4–7 | ACCEPT | BOTH | ICMP | — | netcup Ping allow — keep |
-| 11 | ACCEPT | OUTGOING | ANY | ANY | netcup implicit — all outbound allowed **by this policy**; UDP/53 to third-party resolvers is blocked upstream regardless (see callout above) |
+> **The OS layer on rmt1 also carries telephony rules that live outside Ansible.** `ufw status`
+> on 2026-09-10 showed ESL 8021/tcp from `172.16.0.0/12`, SIP 5060/udp+tcp and RTP
+> 16384:32768/udp from the tailnet — none of which were in `roles/ufw`, which begins with
+> `state: reset`. The next deploy would have deleted all four. They have since been transcribed
+> into the role verbatim. If you add more by hand, add them there too. See `CONSTITUTION.md` V-10.
 
-|  |  |
-| --- | --- |
-| **REMOVE** | Rule 8 (SSH TCP 22 INCOMING ACCEPT) must be deleted from tpe-policy when transitioning to Production. All services on this server are accessed via the VPN overlay only. |
+# **3. Build → Production Transition Procedure**
 
-|  |  |
-| --- | --- |
-| **NOTE** | Kafka (9092), APISIX (9080), Airflow (8080), Superset (8088), Authentik (9000), and all other Control Stack ports are never opened at the provider firewall. They bind to the VPN IP (100.126.51.211) and are reachable only from within the NetBird overlay. |
+Perform once, after the bootstrap and configuration playbooks complete and the tailnet is proven on
+all three nodes.
 
-# **5. Build → Production Transition Procedure**
-
-Perform this procedure exactly once, after the bootstrap and server configuration playbooks complete successfully and NetBird is confirmed connected on all three nodes.
-
-## **5.1 Verification Before Transition**
+## **3.1 Verification before transition — all of it, no exceptions**
 
 | **Check** | **Command** | **Expected** |
 | --- | --- | --- |
-| tpe-px1 VPN connected | ssh root@100.66.201.11 'netbird status' | Status: Connected |
-| tpe-px1-rmt1 VPN connected | ssh root@100.126.51.211 'netbird status' | Status: Connected |
-| tpe-dbx1 VPN connected | ssh root@100.115.16.40 'netbird status' | Status: Connected |
-| SSH via VPN works (px1) | ssh root@100.66.201.11 'hostname' | tpe-px1 |
-| SSH via VPN works (rmt1) | ssh root@100.126.51.211 'hostname' | tpe-px1-rmt1 |
-| SSH via VPN works (dbx1) | ssh root@100.115.16.40 'hostname' | tpe-dbx1 |
-| UFW SSH rule active (all) | ssh root@<vpn\_ip> 'ufw status | grep 22' | 22/tcp ALLOW 100.64.0.0/10 |
-| **DNS survives VPN loss (all)** | `bash scripts/health-check.sh` — section 1 | All DNS resilience checks pass |
+| px1 tailnet up | `ssh root@100.64.0.1 'tailscale status'` | self + peers listed, no `logged out` |
+| rmt1 tailnet up | `ssh root@100.64.0.2 'tailscale status'` | as above |
+| dbx1 tailnet up | `ssh root@100.64.0.3 'tailscale status'` | as above |
+| SSH via VPN (px1) | `ssh root@100.64.0.1 'hostname'` | `tpe-px1` |
+| SSH via VPN (rmt1) | `ssh root@100.64.0.2 'hostname'` | `tpe-px1-rmt1` |
+| SSH via VPN (dbx1) | `ssh root@100.64.0.3 'hostname'` | `tpe-dbx1` |
+| ufw SSH rule active | `ssh root@<vpn_ip> 'ufw status \| grep 22'` | `22/tcp ALLOW Anywhere` |
+| **DNS survives VPN loss** | `bash scripts/health-check.sh` — section 1 | all DNS resilience checks pass |
+| Headscale reachable publicly | `curl -s https://headscale.thrillingpursuit.org/health` | `{"status":"pass"}` (HTTP 200) — proves 443 is open on px1 and enrollment works. Verified from off-network 2026-09-10. |
+
+Use `~/.ssh/id_ed25519_tpe`. Note ufw allows 22 from anywhere by design — the OS layer keeps SSH
+open deliberately so that removing it at the provider is a single reversible change made in one
+place, with fail2ban and CrowdSec behind it.
 
 The DNS check is not optional. Every non-VPN nameserver in each host's `/etc/resolv.conf`
 must answer a live UDP/53 query, `/etc/resolv.conf` must not have been rewritten to
@@ -217,66 +261,68 @@ tpe-px1-rmt1 was lost for 35 minutes on 2026-09-09.
 
 |  |  |
 | --- | --- |
-| **CRITICAL** | Do not remove public SSH from provider firewalls until all six SSH-via-VPN checks **and the DNS resilience check** above pass. If you lock yourself out before VPN is working, recovery requires provider console/KVM access. |
+| **CRITICAL** | Do not remove public SSH until all six SSH-via-VPN checks **and** the DNS resilience check pass. Recovery from a lockout requires provider console/KVM. |
 
-> **Note:** the `100.66.x` / `100.126.x` / `100.115.16.x` addresses in this section are
-> stale NetBird-era assignments. Current Headscale VPN IPs are `100.64.0.1` (tpe-px1),
-> `100.64.0.2` (tpe-px1-rmt1) and `100.64.0.3` (tpe-dbx1) — see `ansible/inventory/`,
-> which is the single source of truth.
+## **3.2 Firewall changes**
 
-## **5.2 Firewall Changes — Production Transition**
+| **Server** | **Firewall** | **Action** |
+| --- | --- | --- |
+| tpe-px1 | Hetzner Cloud Firewall | DELETE SSH TCP 22. **Keep 80, 443, 41641/udp, ICMP.** |
+| tpe-dbx1 | Hetzner Cloud Firewall | DELETE SSH TCP 22. Keep only 41641/udp and ICMP. |
+| tpe-px1-rmt1 | `tpe-policy` (netcup SCP) | DELETE rule 8 (TCP 22). Keep 41641/udp, the mail DROPs and the ICMP ACCEPTs. |
 
-| **Server** | **Firewall** | **Action** | **Rule to Remove** |
-| --- | --- | --- | --- |
-| tpe-px1 | tpe-production-firewall-px1 (Hetzner) | DELETE rule | SSH — TCP 22 — Any IPv4/IPv6 |
-| tpe-dbx1 | tpe-production-firewall-dbx1 (Hetzner) | DELETE rule | SSH — TCP 22 — Any IPv4/IPv6 |
-| tpe-px1-rmt1 | tpe-policy (netcup SCP) | DELETE rule | Rule 8: ACCEPT INCOMING TCP 22 |
+If you have not yet replaced 51820/udp with 41641/udp (§1.1), do that **before** removing SSH, not
+after. Changing the VPN's transport and closing your out-of-band access in the same maintenance
+window is how you lose a host.
 
-## **5.3 Post-Transition Verification**
+## **3.3 Post-transition verification**
 
 | **Check** | **How** | **Expected** |
 | --- | --- | --- |
-| Public SSH blocked (px1) | ssh root@89.167.82.220 (should fail) | Connection refused / timeout |
-| Public SSH blocked (rmt1) | ssh root@152.53.116.230 (should fail) | Connection refused / timeout |
-| Public SSH blocked (dbx1) | ssh root@204.168.152.247 (should fail) | Connection refused / timeout |
-| VPN SSH still works | ssh root@100.66.201.11 | tpe-px1 shell |
-| NetBird management reachable | curl http://89.167.82.220:8090/api/users | 401 Unauthorized (expected) |
-| No other public ports open | nmap -sS -p 1-65535 89.167.82.220 | Only UDP 51820, TCP 8090, 10000, 33080, 3478 |
+| Public SSH blocked (px1) | `nc -vz 89.167.82.220 22` | refused / timeout |
+| Public SSH blocked (rmt1) | `nc -vz 152.53.116.230 22` | refused / timeout |
+| Public SSH blocked (dbx1) | `nc -vz 204.168.152.247 22` | refused / timeout |
+| VPN SSH still works | `ssh root@100.64.0.1 'hostname'` | `tpe-px1` |
+| Public ingress still works | `curl -s https://headscale.thrillingpursuit.org/health` | `{"status":"pass"}` |
+| rmt1 internal vhosts NOT public | `nc -vz 152.53.116.230 80` and `443` | refused |
+| rmt1 has no stray public listener | `nc -vz 152.53.116.230 8082` | refused (see the FreeSWITCH note in §2.2) |
+| Nothing else open | `nmap -Pn -p 1-65535 <public_ip>` | px1: 80, 443 only. rmt1/dbx1: nothing. |
 
-# **6. Quick Reference — Final Production Ruleset**
+Run the `nc` checks from a network **outside** the tailnet and outside the estate — from px1 they
+prove nothing, and a host in the tailnet will succeed for the wrong reason. Run `nmap` against the
+v6 address too where one exists; the v6 surface has diverged from the v4 surface on rmt1 before.
 
-## **tpe-px1 (Hetzner) — Production**
+# **4. Quick reference — final production ruleset**
 
-| **Direction** | **Protocol** | **Port** | **Source / Dest** | **Keep?** |
+## **tpe-px1 (Hetzner)**
+
+| **Direction** | **Proto** | **Port** | **Source / Dest** | **Keep?** |
 | --- | --- | --- | --- | --- |
+| INBOUND | UDP | 41641 | Any | Yes — Tailscale |
+| INBOUND | TCP | 80 | Any | Yes — ACME http-01 + redirect |
+| INBOUND | TCP | 443 | Any | Yes — public ingress + Headscale enrollment |
 | INBOUND | ICMP | — | Any | Yes |
-| INBOUND | UDP | 51820 | Any | Yes |
-| INBOUND | TCP | 10000 | Any | Yes |
-| INBOUND | UDP | 3478 | Any | Yes |
-| INBOUND | UDP | 49125–65535 | Any | Yes |
-| INBOUND | TCP | 33080 | Any | Yes |
-| INBOUND | TCP | 8090 | Any | Yes |
-| INBOUND | TCP | 22 | Any | REMOVE on Production transition |
-| OUTBOUND | ICMP / UDP / TCP | Any | Any | Yes — fully open |
+| INBOUND | TCP | 22 | operator IPs | **REMOVE on transition** |
+| OUTBOUND | TCP / UDP / ICMP | any | Any | Yes — fully open |
 
-## **tpe-dbx1 (Hetzner) — Production**
+## **tpe-dbx1 (Hetzner)**
 
-| **Direction** | **Protocol** | **Port** | **Source / Dest** | **Keep?** |
+| **Direction** | **Proto** | **Port** | **Source / Dest** | **Keep?** |
 | --- | --- | --- | --- | --- |
+| INBOUND | UDP | 41641 | Any | Yes — Tailscale |
 | INBOUND | ICMP | — | Any | Yes |
-| INBOUND | UDP | 51820 | Any | Yes |
-| INBOUND | TCP | 22 | Any | REMOVE on Production transition |
-| OUTBOUND | ICMP / UDP / TCP | Any | Any | Yes — fully open |
+| INBOUND | TCP | 22 | operator IPs | **REMOVE on transition** |
+| OUTBOUND | TCP / UDP / ICMP | any | Any | Yes — includes WAL-G S3 uploads |
 
-## **tpe-px1-rmt1 (netcup) — Production**
+## **tpe-px1-rmt1 (netcup `tpe-policy`)**
 
-| **Priority** | **Direction** | **Protocol** | **Port** | **Action** | **Keep?** |
+| **Priority** | **Direction** | **Proto** | **Port** | **Action** | **Keep?** |
 | --- | --- | --- | --- | --- | --- |
 | 1–3 | OUTGOING | TCP | 25, 465, 587 | DROP | Yes — netcup default |
 | 4–7 | BOTH | ICMP | — | ACCEPT | Yes — netcup default |
-| 8 | INCOMING | TCP | 22 | ACCEPT | REMOVE on Production transition |
-| 9 | INCOMING | UDP | 51820 | ACCEPT | Yes |
+| 8 | INCOMING | TCP | 22 | ACCEPT | **REMOVE on transition** |
+| 9 | INCOMING | UDP | **41641** | ACCEPT | Yes — **replaces 51820** |
 | 10 | INCOMING | ANY | ANY | DROP (implicit) | Yes — netcup default |
-| 11 | OUTGOING | ANY | ANY | ACCEPT (implicit) | Yes — netcup default. **Exception:** UDP/53 to non-netcup resolvers is blocked upstream of this policy — use `46.38.252.230` / `46.38.225.230`. See §4. |
+| 11 | OUTGOING | ANY | ANY | ACCEPT (implicit) | Yes. **Exception:** UDP/53 to non-netcup resolvers is blocked upstream — use `46.38.252.230` / `46.38.225.230`. See §2.2. |
 
-A Thrilling Pursuit Enterprises | External Firewall SOP v1.0 | Strictly Confidential
+A Thrilling Pursuit Enterprises | External Firewall SOP v2.0 | Revised 2026-09-10

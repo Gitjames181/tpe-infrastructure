@@ -1,10 +1,21 @@
 ---
 # =============================================================================
 # ROLE: tpe_agent
-# Builds the TPE Agent Docker image on tpe-px1-rmt1 from source.
+# Builds AND runs the TPE Agent on tpe-px1-rmt1 from source in this repo.
 # Runs after the 'docker' role (Docker Engine must be present).
-# The running container is managed by Komodo via stacks/control/compose.yml.
-# Build is skipped unless source files have changed (hash sentinel).
+#
+# The agent is control-plane tooling for the tech stack itself — it proxies Docker,
+# Komodo and Netdata. It is deliberately NOT part of the tpe-control GitOps stack, which
+# holds applications. Its compose file used to live in stacks/control/compose.yml, a
+# second divergent definition of the control stack that has now been deleted; the role
+# owns its own single-service stack instead.
+#
+# FUTURE PROJECT: the agent is intended to grow into something that manages a stack
+# (start/stop/redeploy via Komodo). Until then it exposes only /actuator/health plus its
+# API-key-guarded endpoints, which is why tpe-agent.tpe looks sparse rather than broken.
+# See docs/CONTROL_PANEL.md.
+#
+# Build is skipped unless the source has changed OR the image is missing.
 # =============================================================================
 
 - name: Install tpe-agent build dependencies (JDK 21 + Maven)
@@ -17,27 +28,49 @@
 
 - name: Create tpe-agent build directory
   file:
-    path: /opt/tpe-agent
+    path: "{{ tpe_agent_dir }}"
     state: directory
     mode: '0750'
 
+# Runs on the operator's workstation, not the target. become: false is required:
+# the play sets become: true, which local_action inherits, so this tried to sudo
+# locally and aborted the run with "sudo: a password is required". Hashing local
+# source files needs no privileges. check_mode: false so --check still computes a
+# hash — otherwise the set_fact below gets an undefined stdout.
 - name: Compute tpe-agent source checksum
-  local_action:
-    module: shell
-    _raw_params: find {{ playbook_dir }}/../../tpe-agent/src -type f | sort | xargs md5sum | md5sum | cut -d' ' -f1
+  shell: >-
+    find {{ playbook_dir }}/../../tpe-agent/src -type f | sort
+    | xargs md5sum | md5sum | cut -d' ' -f1
+  delegate_to: localhost
+  become: false
   register: tpe_agent_src_hash
   changed_when: false
+  check_mode: false
 
 - name: Read current tpe-agent build hash
   slurp:
-    src: /opt/tpe-agent/.build_hash
+    src: "{{ tpe_agent_dir }}/.build_hash"
   register: tpe_agent_build_hash
   failed_when: false
+
+# The hash sentinel alone is not enough to decide whether a build is needed. On
+# 2026-09-10 /opt/tpe-agent/.build_hash was present and current from 2026-07-28 while
+# `docker images tpe-agent` returned nothing at all — the image had been pruned. Ansible
+# therefore skipped the build on every run and the container could never start, which is
+# how tpe-agent.tpe ended up silently answering from tpe-mautic on the port it used to
+# share. Ask Docker, not just the sentinel.
+- name: Check whether the tpe-agent image exists
+  command: docker image inspect {{ tpe_agent_image }}:{{ tpe_agent_tag }}
+  register: tpe_agent_image_check
+  failed_when: false
+  changed_when: false
+  check_mode: false
 
 - name: Set tpe-agent rebuild fact
   set_fact:
     tpe_agent_needs_rebuild: >-
       {{
+        tpe_agent_image_check.rc != 0 or
         tpe_agent_build_hash.failed | default(true) or
         (tpe_agent_build_hash.get('content', '') | b64decode | trim) != (tpe_agent_src_hash.stdout | trim)
       }}
@@ -45,27 +78,31 @@
 - name: Copy tpe-agent source to server
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../tpe-agent/"
-    dest: /opt/tpe-agent/
+    dest: "{{ tpe_agent_dir }}/"
     mode: preserve
   when: tpe_agent_needs_rebuild
 
 - name: Build tpe-agent fat jar
   command: mvn clean package -DskipTests
   args:
-    chdir: /opt/tpe-agent
+    chdir: "{{ tpe_agent_dir }}"
   when: tpe_agent_needs_rebuild
 
+# check_mode: false — a read-only lookup. Ansible skips `command` under --check,
+# leaving stdout empty, and the .split(':')[2] below then failed with "object of
+# type 'list' has no attribute 2", aborting the check run.
 - name: Get docker group GID
   command: getent group docker
   register: docker_group_entry
   changed_when: false
+  check_mode: false
 
 - name: Build tpe-agent Docker image
   community.docker.docker_image:
-    name: tpe-agent
-    tag: "1.0.0"
+    name: "{{ tpe_agent_image }}"
+    tag: "{{ tpe_agent_tag }}"
     build:
-      path: /opt/tpe-agent
+      path: "{{ tpe_agent_dir }}"
       args:
         DOCKER_GID: "{{ docker_group_entry.stdout.split(':')[2] }}"
     source: build
@@ -76,6 +113,28 @@
 - name: Write tpe-agent build hash sentinel
   copy:
     content: "{{ tpe_agent_src_hash.stdout | trim }}"
-    dest: /opt/tpe-agent/.build_hash
+    dest: "{{ tpe_agent_dir }}/.build_hash"
     mode: '0644'
   when: tpe_agent_needs_rebuild
+
+# ── Run the agent ────────────────────────────────────────────────────────────
+
+- name: Deploy tpe-agent compose file
+  template:
+    src: compose.yml.j2
+    dest: "{{ tpe_agent_dir }}/compose.yml"
+    mode: '0640'
+
+- name: Deploy tpe-agent environment file
+  template:
+    src: env.j2
+    dest: "{{ tpe_agent_dir }}/.env"
+    mode: '0600'
+
+- name: Start tpe-agent container
+  community.docker.docker_compose_v2:
+    project_src: "{{ tpe_agent_dir }}"
+    state: present
+    # The image exists only on this host, built above. Any pull attempt fails.
+    pull: never
+  when: not ansible_check_mode

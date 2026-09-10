@@ -349,22 +349,93 @@ Komodo manages all Docker stacks across tpe-px1-rmt1 via a Core/Periphery archit
 
 ---
 
-## Control Stack — tpe-px1-rmt1
+## Control Stack — tpe-px1-rmt1 — NOT IN THIS REPO
 
-All data pipeline services are in `/opt/stacks/control/compose.yml`, managed by Komodo Periphery. Secrets injected from `/opt/stacks/control/.env` (Ansible-rendered from `stacks/control/.env.j2`). All ports bind to `127.0.0.1` on tpe-px1-rmt1 — nginx on that host proxies each `.tpe` subdomain.
+**Ansible does not deploy the control stack.** It lives in `Gitjames181/tpe-control` and is
+deployed by Komodo Resource Sync to `/opt/stacks/tpe-control`. Read that repo's `CLAUDE.md` for
+the service table, ports, secrets and nginx contract.
+
+The table that used to be here described `stacks/control/` — a **second, divergent copy** that
+this repo rewrote to `/opt/stacks/control` on every run and that **never once ran**. No
+`control_*` Docker volumes were ever created; the live Compose project is `control-stack`. Every
+fault in that copy had already been fixed in `tpe-control`: `bitnami/etcd:3.5` (delisted from
+Docker Hub), an invalid Kafka `CLUSTER_ID`, no `superset-init` (so Superset started unmigrated),
+a `config/apisix.yml` mount that pointed at a file Ansible never copied, `platform:` asserted in
+a comment but not set, plus a *second* Authentik sharing the `authentik` database on `db.tpe:6432`
+with the real one on tpe-px1. It was deleted on 2026-09-10 along with the five control-stack
+vhosts in `roles/custom_nginx/templates/tpe-internal.conf.j2`. Do not recreate either.
+
+Note the old table also had the bindings wrong in a way that mattered: the live stack publishes on
+`100.64.0.2`, not `127.0.0.1`, so nginx must proxy to the VPN IP. A hand-edit on the host had
+already corrected this; a deploy would have reverted it and 502'd four vhosts.
+
+### What Ansible still owns on that host
+
+| Concern | Where |
+|---|---|
+| Docker Engine, `daemon.json`, qemu-user-static/binfmt for camel's amd64 image | `roles/docker` |
+| The bespoke `tpe-nginx` host package, and the shim that includes tpe-control's vhosts | `roles/custom_nginx` |
+| `/etc/nginx/conf.d/00-tpe-control.conf` + `tpe-control-nginx-reload.{path,service}` | `roles/custom_nginx` |
+| Every `.tpe` DNS record, including the control stack's | `roles/technitium_dns` |
+| ufw, CrowdSec, fail2ban, Netdata, the VPN | respective roles |
+| Komodo Periphery, incl. `PERIPHERY_REPO_DIR: /opt/stacks` — the cross-repo contract | `roles/komodo_periphery` |
+| **tpe-agent** — deliberately not part of the control stack | `roles/tpe_agent` |
+
+Periphery runs as a container, so it cannot `systemctl reload` the host nginx after a git pull.
+That is why the shim is paired with a systemd **path unit** watching
+`/opt/stacks/tpe-control/nginx/conf.d`, which runs `nginx -t && systemctl reload nginx`. The
+`nginx -t` guard is load-bearing: the same nginx serves four other stacks' vhosts.
+
+### The control stack is one of five — the same pattern applies to all of them
+
+`/opt/stacks/` holds five Komodo-deployed clones, which is worth knowing before touching nginx or
+git on this host:
+
+| Clone | Compose project | `.tpe` vhost(s) |
+|---|---|---|
+| `tpe-control` | `control-stack` | `apisix`, `airflow`, `superset`, `camel`, `kafka`, `schema-registry` |
+| `tpe-support` | `support-stack` | `fusionpbx` |
+| `tpe-admin` | `admin-stack` | `admin`, `mail` |
+| `tpe-marketing` | `marketing-stack` | `mautic` |
+| `tpe-storage` | `storage-stack` | `files` |
+
+Those five vhosts were long described here and elsewhere as "unmanaged". **They are not** — each
+stack repo ships its own vhost as `<name>.tpe.nginx.conf`. What is unmanaged is the *delivery*:
+nothing installs them, so they have been hand-copied into `/etc/nginx/conf.d/` one at a time over
+six weeks. Two consequences:
+
+- **The shim is deliberately scoped to `tpe-control` only.** Widening the glob to
+  `/opt/stacks/*/*.tpe.nginx.conf` would pull in repo copies that reference
+  `/etc/ssl/certs/<name>.tpe.crt` — a per-vhost certificate nothing issues. `nginx -t` fails, the
+  path unit refuses the reload, and those vhosts stop tracking their repos. Fix the cert path in the
+  four repos first; see the comment block in `roles/custom_nginx/templates/00-tpe-control.conf.j2`
+  and `INCIDENT_LOG.md` INC-2026-09-10-17.
+- **A single GitHub PAT is embedded in all five `.git/config` origin URLs.** Rotating it breaks all
+  five stacks, not one, so establish the replacement credential before revoking. `CONSTITUTION.md`
+  V-7 has the ordered sequence.
+
+### tpe-agent — tpe-px1-rmt1
 
 | Service | Image | Port | Purpose |
 |---------|-------|------|---------|
-| Kafka (KRaft mode) | confluentinc/cp-kafka:7.6.1 | 127.0.0.1:9092 | Event streaming — no Zookeeper |
-| Schema Registry | confluentinc/cp-schema-registry:7.6.1 | 127.0.0.1:8081 | Kafka Avro/Protobuf schema management |
-| etcd | bitnami/etcd:3.5 | internal | APISIX distributed config store |
-| APISIX | apache/apisix:3.9.0-debian | 127.0.0.1:9080, 9443, 9180 | API gateway — data plane + admin API |
-| Airflow webserver | apache/airflow:2.9.1 | 127.0.0.1:8080 | DAG pipeline orchestration UI |
-| Airflow scheduler | apache/airflow:2.9.1 | — | DAG scheduling daemon |
-| Superset | apache/superset:3.1.3 | 127.0.0.1:8088 | Analytics dashboards |
-| Apache Camel | apache/camel-jbang:4.6.0 | 127.0.0.1:8090 | Integration routes (EIP patterns) |
-| Authentik (compute) | ghcr.io/goauthentik/server:2024.6 | 127.0.0.1:9000 | OIDC provider for compute-side apps |
-| tpe-agent | tpe-agent:1.0.0 | 127.0.0.1:8082 | Spring Boot proxy for Docker/Komodo/Netdata APIs |
+| tpe-agent | `tpe-agent:1.0.0` (built on the host; exists in no registry) | `127.0.0.1:8083` | Spring Boot proxy for Docker/Komodo/Netdata APIs |
+
+Deployed by `roles/tpe_agent` to `/opt/tpe-agent` with its own `compose.yml` and `.env`. It was
+previously defined inside the deleted `stacks/control/compose.yml`, which is why it needed a home
+of its own.
+
+Two things to know before touching it:
+
+- **The port moved from 8082 to 8083.** `tpe-mautic` took `127.0.0.1:8082`, so `tpe-agent.tpe`
+  served the Mautic dashboard — a 302, which every code-only health check counted as a pass. The
+  port is now `tpe_agent_host_port` in `roles/tpe_agent/defaults/main.yml` and the vhost reads it
+  from there. Never hardcode it again.
+- **Its build is sentinel-guarded and the sentinel lied.** `/opt/tpe-agent/.build_hash` existed
+  while the `tpe-agent` image did not, so Ansible skipped the build on every run and the container
+  could never start. The role now checks `docker image inspect` as well as the hash.
+
+It is a **future project**: intended to manage stacks, currently exposing only
+`/actuator/health`. See `../docs/CONTROL_PANEL.md`.
 
 ---
 

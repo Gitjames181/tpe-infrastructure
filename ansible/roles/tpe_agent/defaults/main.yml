@@ -1,0 +1,21 @@
+---
+# TPE Agent — control-plane tooling for the tech stack itself (Docker/Komodo/Netdata
+# proxy). Deliberately NOT part of the tpe-control GitOps application stack: it operates
+# on the infrastructure, so Ansible owns it end to end, including its compose file.
+
+tpe_agent_dir: /opt/tpe-agent
+tpe_agent_image: tpe-agent
+tpe_agent_tag: "1.0.0"
+
+# Port inside the container. Fixed by src/main/resources/application.properties
+# (server.port=8080) — changing this alone will not move it.
+tpe_agent_container_port: 8080
+
+# Loopback port on tpe-px1-rmt1, fronted by the tpe-agent.tpe vhost.
+#
+# This was 8082 until 2026-09-10. tpe-mautic (a container outside this repo entirely) later
+# took 127.0.0.1:8082, so tpe-agent.tpe silently served the Mautic dashboard: a 302 that
+# health-check.sh counted as a PASS for a container that did not exist. 8083 was verified
+# free on the host on 2026-09-10. Anything reading this port must reference the variable —
+# roles/custom_nginx/templates/tpe-internal.conf.j2 does.
+tpe_agent_host_port: 8083

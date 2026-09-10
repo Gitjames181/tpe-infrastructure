@@ -146,3 +146,30 @@
   command: tailscale set --accept-dns=false
   changed_when: false
   when: not ansible_check_mode
+
+# --snat-subnet-routes defaults to ON, which makes tailscaled install
+#   nat ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+# alongside
+#   filter ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000
+#
+# Any tailnet packet that Docker DNATs to a published container port stops being locally
+# delivered and becomes *forwarded*, so it gets marked and then masqueraded: the container
+# sees the Docker bridge gateway instead of the caller's VPN address. Every app-level IP
+# allowlist on a VPN-published container port therefore fails, and ufw never sees the
+# traffic at all (ts-input ACCEPTs on tailscale0 as INPUT rule 1, and ts-forward's ACCEPT
+# ends FORWARD before DOCKER-USER).
+#
+# That is what broke Komodo on 2026-09-10: Periphery's allowed_ips saw 10.10.0.1 rather
+# than Core's 100.64.0.1 and returned 401 to every request, so no stack operation could run
+# (INC-2026-09-10-03). APISIX's admin allowlist depends on the same property.
+#
+# No host in this fleet advertises subnet routes, so the MASQUERADE has no legitimate
+# function here. Turning it off is proven, not assumed: APISIX's access log recorded
+# GET /masq-probe-marker from 10.10.0.1 before the change and GET /snat-off-probe from
+# 100.64.0.1 after it. Enforced on every run because it is a persisted pref — and because
+# the Docker/tailscaled race for FORWARD position 1 is re-run at every boot, so a host that
+# looks fine now can break on its next reboot.
+- name: Ensure tailscale does not masquerade tailnet traffic (source IPs preserved)
+  command: tailscale set --snat-subnet-routes=false
+  changed_when: false
+  when: not ansible_check_mode

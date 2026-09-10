@@ -1,9 +1,25 @@
 # =============================================================================
 # TPE INFRASTRUCTURE — TERRAFORM
-# Provider: Hetzner Cloud
-# Servers: tpe-px1, tpe-px1-rmt1, tpe-dbx1
-# All servers placed in same Hetzner network for low-latency internal comms
-# VPN overlay (NetBird) handles cross-host secure routing
+#
+# ⚠ NEVER APPLIED. DO NOT `terraform apply` THIS AS WRITTEN. Reviewed 2026-09-10.
+#
+# There is no tfstate, no .terraform/ and no tfvars in this directory, and the live Hetzner
+# firewalls are named nothing like the resource below. The running estate was built by hand.
+# Three defects would cost money or connectivity on a first apply:
+#
+#   1. tpe_px1_rmt1 is declared as a Hetzner cax41. That host is a NETCUP VPS. Applying this
+#      creates a FOURTH server that nothing in ansible/inventory/ points at. Delete the resource.
+#   2. tpe_firewall opens 51820/udp — NetBird's port. NetBird is decommissioned; the VPN is
+#      Headscale/Tailscale on 41641/udp, which is not opened here at all.
+#   3. tpe_firewall opens neither 80 nor 443, and tpe-px1 is the estate's only public ingress —
+#      it terminates headscale.thrillingpursuit.org, which is the tailnet ENROLLMENT path.
+#      Attaching this to px1 strands every new peer and breaks ACME renewal.
+#
+# Authority for the provider firewall layer: docs/TPE_External_Firewall_SOP.md
+# Authority for addresses and host→provider mapping: ansible/inventory/
+#
+# Servers: tpe-px1 (Hetzner, amd64), tpe-dbx1 (Hetzner, amd64), tpe-px1-rmt1 (NETCUP, aarch64)
+# VPN overlay: self-hosted Headscale + Tailscale on 100.64.0.0/10 — not NetBird
 # =============================================================================
 
 terraform {
@@ -91,7 +107,13 @@ resource "hcloud_firewall" "tpe_firewall" {
     source_ips = var.operator_ips
   }
 
-  # NetBird WireGuard UDP — must be open for VPN overlay to form
+  # ⚠ WRONG PORT — this is NetBird's 51820 and NetBird no longer exists. The VPN is
+  # Headscale/Tailscale, which uses 41641/udp. Left as-is rather than silently "fixed" because
+  # nothing here has ever been applied and a plausible-looking correction in an unapplied,
+  # otherwise-wrong file invites someone to trust the rest of it. Change it as part of correcting
+  # the whole resource, against docs/TPE_External_Firewall_SOP.md §1, not on its own.
+  #
+  # Also missing from this firewall: 80/tcp and 443/tcp, which tpe-px1 requires. See the banner.
   rule {
     direction  = "in"
     protocol   = "udp"

@@ -11,5 +11,16 @@ custom_nginx_package_url: "https://raw.githubusercontent.com/Gitjames181/tpe-ngi
 custom_nginx_package_tmp_path: "/tmp/{{ custom_nginx_package_name }}.artifact"
 custom_nginx_extract_dir: "/tmp/{{ custom_nginx_package_name }}-extract"
 custom_nginx_service_name: "nginx"
+
+# The tpe-nginx package installs its binary here and does NOT put it on PATH — there is no
+# /usr/sbin/nginx. `nginx -t` from a plain shell fails with "command not found", which is
+# why the systemd unit and the reload watcher both use the absolute path.
+custom_nginx_nginx_binary: "/usr/share/nginx/sbin/nginx"
+
 custom_nginx_internal_cert_dir: "/etc/ssl/tpe-internal"
 custom_nginx_internal_cert_name: "tpe-internal"
+
+# Where Komodo Periphery clones the tpe-control repo. Derived from PERIPHERY_REPO_DIR
+# (/opt/stacks, set in the komodo_periphery role) plus the repo name. The control stack's
+# .tpe vhosts are included from here — see templates/00-tpe-control.conf.j2.
+custom_nginx_tpe_control_dir: "/opt/stacks/tpe-control"

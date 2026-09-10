@@ -152,6 +152,43 @@
     state: started
     enabled: true
 
+# ── Control stack ingress (tpe-px1-rmt1 only) ────────────────────────────
+#
+# The apisix/airflow/superset/camel/kafka vhosts are NOT in this role. They live in the
+# tpe-control repo and are cloned to {{ custom_nginx_tpe_control_dir }} by Komodo
+# Periphery. All this role does is include them and reload nginx when they change.
+# Periphery runs as a container, so it cannot reload the host's nginx itself.
+
+- name: Deploy control stack nginx include shim
+  template:
+    src: 00-tpe-control.conf.j2
+    dest: /etc/nginx/conf.d/00-tpe-control.conf
+    mode: '0644'
+  when: inventory_hostname in groups['compute']
+  notify: Reload custom nginx
+
+- name: Deploy control stack nginx reload watcher units
+  template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: '0644'
+  loop:
+    - tpe-control-nginx-reload.service
+    - tpe-control-nginx-reload.path
+  when: inventory_hostname in groups['compute']
+
+# Only the .path unit is enabled. The .service is oneshot and gets pulled in by the path
+# unit; enabling it too would fire a reload at every boot for no reason.
+- name: Enable control stack nginx reload watcher
+  systemd:
+    name: tpe-control-nginx-reload.path
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - inventory_hostname in groups['compute']
+    - not ansible_check_mode
+
 # ── Control plane public ingress (tpe-px1 only) ──────────────────────────
 
 - name: Install certbot (control plane)

@@ -1,0 +1,1398 @@
+# TPE Infrastructure — Incident Log
+
+Every fault that has taken a service down, or that was found latent and would have,
+gets an entry here. The purpose is traceability: when something breaks, grep this file
+for the error string **before** re-diagnosing it from scratch. Several entries below
+describe faults that had already been diagnosed once, forgotten, and then rediscovered
+the hard way.
+
+## How to use this file
+
+1. Take the literal error text, the failing hostname, or the port and grep this file.
+2. Start at the [symptom index](#symptom-index) — it maps observable symptoms to entries.
+3. Each entry records **root cause**, **why it was not detected sooner**, and **what now
+   prevents recurrence**. If an entry says a check was added, that check is the thing to
+   run first.
+
+Entry IDs are `INC-<discovery date>-<nn>`. Discovery date, not occurrence date — several
+of these were latent for weeks. Status is one of `RESOLVED`, `MITIGATED` (fixed in repo,
+not yet applied to hosts), or `OPEN`.
+
+## Conventions
+
+| Host | Public IP | VPN IP | Provider | Arch |
+|---|---|---|---|---|
+| tpe-px1 | 89.167.82.220 | 100.64.0.1 | Hetzner | amd64 |
+| tpe-px1-rmt1 | 152.53.116.230 | 100.64.0.2 | netcup | **arm64** |
+| tpe-dbx1 | 204.168.152.247 | 100.64.0.3 | Hetzner | amd64 |
+
+VPN is self-hosted Headscale/Tailscale on `100.64.0.0/10` (RFC 6598 CGNAT). Internal DNS
+is Technitium on `100.64.0.1`, serving the `.tpe` zone, reachable **only over the VPN**.
+Control server is `headscale.thrillingpursuit.org`.
+
+---
+
+## Symptom index
+
+| Symptom / error string | Entry |
+|---|---|
+| Host unreachable on both public IP and VPN IP after a reboot or VPS reactivation | [INC-2026-09-09-01](#inc-2026-09-09-01) |
+| `;; connection timed out; no servers could be reached` for any name, VPN down | [INC-2026-09-09-01](#inc-2026-09-09-01) |
+| `tailscaled` logs cannot resolve `headscale.thrillingpursuit.org` | [INC-2026-09-09-01](#inc-2026-09-09-01) |
+| `.tpe` names stop resolving after `systemctl restart tailscaled` or a reboot | [INC-2026-09-09-02](#inc-2026-09-09-02) |
+| `/etc/resolv.conf` contains `100.100.100.100` and nothing else | [INC-2026-09-09-02](#inc-2026-09-09-02) |
+| Komodo Core shows a Periphery server as unreachable / stacks will not deploy | [INC-2026-09-10-03](#inc-2026-09-10-03) |
+| `requesting ip ::ffff:192.168.0.1 not allowed` in Periphery logs | [INC-2026-09-10-03](#inc-2026-09-10-03) |
+| `failed to prune images on server … operation timed out` in Komodo Core's log | [INC-2026-09-10-03](#inc-2026-09-10-03) |
+| A probe of Periphery returns HTTP code `000` / curl exits 1, but `nc -z` says the port is open | [INC-2026-09-10-03](#inc-2026-09-10-03) — it serves HTTPS; use `curl -k https://` |
+| An app-level IP allowlist rejects a tailnet peer that is definitely in the list | [INC-2026-09-10-03](#inc-2026-09-10-03) |
+| A ufw rule for a published Docker port has no effect | [INC-2026-09-10-03](#inc-2026-09-10-03) |
+| `docker ps` reports a container healthy while the service is refusing all callers | [INC-2026-09-10-04](#inc-2026-09-10-04) |
+| Health check passes while a server node is offline | [INC-2026-09-10-04](#inc-2026-09-10-04) |
+| `UNREACHABLE`, `no such identity: ~/.ssh/id_rsa: No such file or directory` | [INC-2026-09-10-05](#inc-2026-09-10-05) |
+| `Permission denied (publickey,password)` from every host at Gathering Facts | [INC-2026-09-10-05](#inc-2026-09-10-05) |
+| `object of type 'dict' has no attribute 'json'` under `--check` | [INC-2026-09-10-06](#inc-2026-09-10-06) |
+| `object of type 'list' has no attribute 2` under `--check` | [INC-2026-09-10-06](#inc-2026-09-10-06) |
+| `sudo: a password is required` on the operator's own workstation | [INC-2026-09-10-06](#inc-2026-09-10-06) |
+| A task fails after all retries reporting only `{"attempts": N}` | [INC-2026-09-10-06](#inc-2026-09-10-06) |
+| A hand-edit to a config file on a host disappears after the next deploy | [INC-2026-09-10-07](#inc-2026-09-10-07) |
+| `airflow.tpe` / `superset.tpe` websockets or log streaming broken | [INC-2026-09-10-07](#inc-2026-09-10-07) |
+| MySQL client cannot authenticate after a deploy | [INC-2026-09-10-07](#inc-2026-09-10-07) |
+| `502 Bad Gateway` on a `.tpe` vhost | [INC-2026-09-10-08](#inc-2026-09-10-08) |
+| `exec format error` from a container on tpe-px1-rmt1 | [INC-2026-09-10-09](#inc-2026-09-10-09) |
+| A foreign-architecture container works until the host reboots | [INC-2026-09-10-09](#inc-2026-09-10-09) |
+| A fix to the control stack does not stick, or two diagnoses contradict each other | [INC-2026-09-10-10](#inc-2026-09-10-10) |
+| `FATAL: password authentication failed for user "airflow"` | [INC-2026-09-10-10](#inc-2026-09-10-10) |
+| The same secret has different values in Ansible's vault, Komodo, and a SOPS file | [INC-2026-09-10-10](#inc-2026-09-10-10) |
+| `sops --encrypt` produces a file no `creation_rules` entry matches | [INC-2026-09-10-10](#inc-2026-09-10-10) |
+| A container is `unhealthy` but the service answers fine | [INC-2026-09-10-08](#inc-2026-09-10-08) |
+| `/bin/sh: 1: curl: not found` in a healthcheck | [INC-2026-09-10-08](#inc-2026-09-10-08) |
+| `apisix.tpe` returns 404 on `/` | [INC-2026-09-10-08](#inc-2026-09-10-08) |
+| A container runs with zero bytes of log output and never opens its port | [INC-2026-09-10-08](#inc-2026-09-10-08) |
+| A `.tpe` vhost answers with a completely different application | [INC-2026-09-10-11](#inc-2026-09-10-11) |
+| Ansible never rebuilds an image that does not exist | [INC-2026-09-10-11](#inc-2026-09-10-11) |
+| `ghp_` / a token visible in `git remote -v` | [INC-2026-09-10-12](#inc-2026-09-10-12) |
+| An internal-only vhost is bound `0.0.0.0` / reachable with a spoofed `Host:` header | [INC-2026-09-10-13](#inc-2026-09-10-13) |
+| A ufw rule does not restrict a container port on the tailnet | [INC-2026-09-10-13](#inc-2026-09-10-13), [INC-2026-09-10-03](#inc-2026-09-10-03) |
+| A service on rmt1 has no systemd unit / disappears after reboot | [INC-2026-09-10-14](#inc-2026-09-10-14) |
+| Something unexpected owns port 8081, 8082 or 8021 on tpe-px1-rmt1 | [INC-2026-09-10-14](#inc-2026-09-10-14) |
+| A document or `.tf` file still names NetBird, 51820, `100.66.x`, `100.126.x` or `100.115.16.x` | [INC-2026-09-10-15](#inc-2026-09-10-15) |
+| `tailscale status` shows `relay "nue"` instead of `direct` between two servers | [INC-2026-09-10-15](#inc-2026-09-10-15) |
+| A firewall port table lists STUN/TURN/signal ports nothing listens on | [INC-2026-09-10-15](#inc-2026-09-10-15) |
+| `terraform apply` would create a server that already exists elsewhere | [INC-2026-09-10-15](#inc-2026-09-10-15) |
+| SIP registers but no call connects, or calls connect with no audio, after a deploy | [INC-2026-09-10-16](#inc-2026-09-10-16) |
+| A ufw rule you added by hand has vanished | [INC-2026-09-10-16](#inc-2026-09-10-16) |
+| A rule is enforced on IPv4 but not IPv6 | [INC-2026-09-10-16](#inc-2026-09-10-16) |
+| A successful, all-green Ansible run caused an outage | [INC-2026-09-10-16](#inc-2026-09-10-16) |
+| A `.tpe` vhost exists in `/etc/nginx/conf.d/` but in no Ansible template | [INC-2026-09-10-17](#inc-2026-09-10-17) |
+| `nginx -t` fails on a missing `ssl_certificate` file after wiring in a repo's vhost | [INC-2026-09-10-17](#inc-2026-09-10-17) |
+| Two instances of the same service are running, one containerised and one native | [INC-2026-09-10-14](#inc-2026-09-10-14) |
+| `files.tpe` returns 503 | [INC-2026-09-10-17](#inc-2026-09-10-17) |
+| A token in a `.git/config` — check **all** of `/opt/stacks/*/`, not one | [INC-2026-09-10-12](#inc-2026-09-10-12) |
+| `AllowTcpForwarding` reported changed on every single tpe-dbx1 run | [Not a fault](#not-a-fault--known-benign-churn) |
+
+---
+
+## INC-2026-09-09-01
+
+### tpe-px1-rmt1 self-sealing DNS lockout after VPS reactivation
+
+- **Status:** RESOLVED
+- **Severity:** High — total loss of a node, unrecoverable without console access
+- **Discovered:** 2026-09-09
+- **Latent since:** provisioning (~6 weeks)
+- **Hosts:** tpe-px1-rmt1 (tpe-dbx1 found in the same latent state — see INC-2026-09-09-02)
+- **Duration:** ~35 minutes unreachable
+
+#### What was observed
+
+The netcup VPS hosting tpe-px1-rmt1 was suspended over an unpaid bill and then
+reactivated. After reactivation the box would not respond to ping and SSH timed out,
+while the provider panel showed it up with network traffic sitting at baseline for
+~25 minutes. It was unreachable on **both** its public IP and its VPN IP.
+
+#### Root cause
+
+`/etc/resolv.conf` on rmt1 listed, in order:
+
+```
+nameserver 100.64.0.1     # Technitium, reachable ONLY over the VPN
+nameserver 1.1.1.1        # unreachable from netcup
+nameserver 8.8.8.8        # unreachable from netcup
+```
+
+**netcup blocks outbound UDP/53 to third-party resolvers.** Only netcup's own resolvers
+answer. So the two "fallbacks" had never worked, on any day, since the host was built.
+
+That produces a self-sealing lockout:
+
+1. VPN drops (any reboot, any provider maintenance, any suspension).
+2. `100.64.0.1` is unreachable, because it is only reachable *over the VPN*.
+3. `1.1.1.1` and `8.8.8.8` are unreachable, because netcup blocks UDP/53 to them.
+4. The host now has zero working DNS.
+5. `tailscaled` cannot resolve `headscale.thrillingpursuit.org`, so it cannot reach the
+   control server.
+6. The VPN can therefore never re-establish itself, so step 2 never clears.
+
+The node cannot recover on its own, ever. It is bricked from the network's point of
+view until someone intervenes out of band.
+
+#### Why it was not detected sooner
+
+The internal resolver is nameserver #1 and answered every query correctly for six weeks
+while the VPN was up. Nothing ever exercised the fallbacks. The pre-existing health
+check asserted only that `komodo.tpe` resolved — which it always did, for exactly the
+same reason. **The fault was undetectable by design until the moment it became fatal.**
+
+#### What netcup actually blocks
+
+Confirmed by direct probing from rmt1:
+
+| Path | Works? |
+|---|---|
+| UDP/53 to `1.1.1.1`, `8.8.8.8`, any third-party resolver | **No** |
+| UDP/53 to `46.38.252.230`, `46.38.225.230` (netcup's own) | Yes |
+| TCP/53 to third parties | Yes |
+| DoT (853) | Yes |
+| TCP/443 | Yes |
+| ICMP | Yes |
+
+The block is enforced **upstream of the netcup SCP firewall policy** — the SCP panel
+reports all outbound traffic as allowed, and that report is misleading. Do not assume
+this behaviour is netcup-specific when provisioning elsewhere; assume any provider may
+do it and detect rather than hardcode.
+
+#### Fix
+
+New `ansible/roles/dns_client/` role, wired into all five playbooks under
+`tags: [dns_client, dns]`. It is provider-agnostic by requirement — nothing about
+Hetzner or netcup is hardcoded anywhere in it.
+
+- `tpe-dns-detect` — 8-source ordered detection chain for candidate resolvers, with
+  `ipaddress`-based filtering. Sources include DHCP leases, cloud-init, systemd-resolved
+  global config, and the pre-existing resolv.conf.
+- `tpe-dns-probe` — pure-python3 UDP/53 prober, deliberately no dependency on `dig`,
+  because a locked-out box may not have `dnsutils` installed.
+- **Every candidate is proven with a live UDP/53 query for a real name before it is
+  written.** A resolver that does not answer is never used. This is the whole point:
+  the original failure was three configured resolvers, two of which had never worked.
+- `tpe-dns-watchdog` — cron job that repairs drift, re-detects fallbacks if one dies,
+  and restarts `tailscaled` at a rate limit if DNS is unrecoverable.
+- glibc's `MAXNS` is 3, so the written file is the internal resolver plus exactly two
+  proven fallbacks.
+- `technitium_dns` no longer writes `resolv.conf` at all; its cross-host `delegate_to`
+  fan-out was deleted. **`/etc/resolv.conf` is owned by `dns_client`.** Use
+  `--tags dns_client`, not `--tags technitium_dns`.
+- `scripts/dns-client-apply.sh` — Ansible-free recovery script for a box that is already
+  locked out and cannot be reached by a playbook.
+
+#### Verification
+
+- Detection independently found `185.12.64.1` / `185.12.64.2` on the two Hetzner nodes
+  and `46.38.252.230` / `46.38.225.230` on netcup, **with no host_vars override present**
+  — proving detection does the work, not a hardcoded value. The earlier netcup
+  `dns_fallback_resolvers` override was deleted.
+- Validation demonstrably rejects bad candidates: IPv6 candidates (`2a01:4ff:ff00::add:1`,
+  `2a01:4ff:ff00::add:2`, `2a03:4000:…`) were probed and refused on all hosts. px1's
+  contaminated `1.1.1.1` / `8.8.8.8` entries (inherited from `resolvectl-global`) ranked
+  below the provider's own and were never selected.
+- Idempotent: `37 ok / 0 changed` on all three hosts for both `--check --diff` and a real
+  run.
+- Live watchdog tests on rmt1 all passed — MagicDNS clobber repaired, `systemctl restart
+  tailscaled` survived, blackholed fallback recovered by re-detection.
+- **Negative test** proving it refuses to write an unproven resolver. Extra vars outrank
+  `set_fact`, so this forces the probe loop to test only a blackhole:
+
+  ```
+  ansible-playbook playbooks/tpe-px1.yml --tags dns_client --check \
+    -e '{"dns_candidate_resolvers": ["192.0.2.1"]}'
+  ```
+
+  Result: `fatal: "assertion": "dns_chosen_fallbacks | length > 0", "evaluated_to": false`
+  — the assert aborts the play **before** the resolv.conf template, which is the correct
+  ordering. px1's `/etc/resolv.conf` was confirmed byte-identical afterwards
+  (md5 `9b72aee14e023e83d7b4e4490c0c8fae`, matching `/etc/tpe/resolv.conf.known-good`),
+  with `komodo.tpe` → `100.64.0.1` and `headscale.thrillingpursuit.org` →
+  `89.167.82.220` both still resolving.
+
+#### Prevention
+
+`scripts/health-check.sh` section 1 now tests, on every host, **the resolvers that are
+not currently being used** — it fails while the VPN is still up. A `[FAIL]` there means
+"this host will be unreachable after its next VPN interruption". This check is now a
+blocking row in `docs/TPE_External_Firewall_SOP.md` §5.1.
+
+#### Triage commands
+
+```
+/usr/local/sbin/tpe-dns-detect --verbose                        # what resolvers exist here
+/usr/local/sbin/tpe-dns-probe <ip> headscale.thrillingpursuit.org   # does one actually answer
+/usr/local/sbin/tpe-dns-watchdog                                # repair now, verbosely
+cd ansible && ansible-playbook playbooks/<host>.yml --tags dns_client
+```
+
+---
+
+## INC-2026-09-09-02
+
+### Tailscale MagicDNS silently clobbers /etc/resolv.conf on restart
+
+- **Status:** RESOLVED
+- **Severity:** High — same lockout mechanism as INC-2026-09-09-01, on a second host
+- **Discovered:** 2026-09-09, while patching hosts for INC-2026-09-09-01
+- **Hosts:** tpe-dbx1 (found in this state), all hosts susceptible
+
+#### What was observed
+
+tpe-dbx1 was found with `CorpDNS: true` in its persisted tailscaled prefs. With that set,
+`tailscaled` rewrites `/etc/resolv.conf` to `100.100.100.100` on **every** restart.
+
+#### Root cause
+
+Two independent consequences, both bad:
+
+1. MagicDNS does **not** serve the `.tpe` zone under self-hosted Headscale, so all `.tpe`
+   resolution breaks immediately.
+2. It removes every VPN-independent resolver from the file, which reproduces
+   INC-2026-09-09-01 exactly — the host is then one VPN interruption from being bricked.
+
+tpe-dbx1 was sitting in this state and nothing had reported it.
+
+#### Fix
+
+`CorpDNS` forced false; `/etc/resolv.conf` ownership consolidated into the `dns_client`
+role; `tpe-dns-watchdog` detects and repairs a clobbered file at runtime rather than
+waiting for the next deploy.
+
+#### Prevention
+
+Three checks per host in `scripts/health-check.sh` section 1:
+
+```
+<host>: resolv.conf is not MagicDNS     # greps for 100.100.100.100
+<host>: tailscale CorpDNS is false      # reads tailscale debug prefs
+<host>: DNS watchdog scheduled          # warn-level, greps crontab
+```
+
+---
+
+## INC-2026-09-10-03
+
+### Komodo Core could not connect to Periphery — Tailscale MASQUERADE corrupted the source IP
+
+- **Status:** RESOLVED — root cause confirmed, remedy applied, and **re-verified live on rmt1
+  on 2026-09-10** (see *Verification* below). A reboot of rmt1 is still outstanding to close
+  [CONSTITUTION.md V-1](CONSTITUTION.md), because the pref this relies on is a runtime pref.
+- **Severity:** High — no stack could be deployed to tpe-px1-rmt1
+- **Discovered:** 2026-09-10
+- **Hosts:** tpe-px1-rmt1 (mechanism applies to every host in the fleet)
+
+#### What was observed
+
+Komodo Core on tpe-px1 could not reach Komodo Periphery on tpe-px1-rmt1. Periphery was
+returning 401 to Core, logging:
+
+```
+requesting ip ::ffff:192.168.0.1 not allowed
+```
+
+Periphery's allowlist is `PERIPHERY_ALLOWED_IPS: 100.64.0.1` — Core's VPN IP, which is
+correct. It was being handed the wrong source address.
+
+**This was not DNS and it was not ufw.**
+
+#### Root cause
+
+With Periphery's port published as `100.64.0.2:8120:8120`:
+
+1. Core on tpe-px1 connects to `100.64.0.2:8120`. The packet arrives on `tailscale0` on
+   rmt1.
+2. Docker's DNAT rewrites the destination to the container's bridge address. **This
+   reclassifies the packet as *forwarded* rather than locally delivered**, so it
+   traverses `filter FORWARD` instead of `INPUT`.
+3. tailscaled's rule
+   `filter ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000`
+   stamps it, because it ingressed on `tailscale0`.
+4. `nat ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE` — the **first**
+   rule in nat POSTROUTING — rewrites the source address to the output interface's
+   address: the Docker bridge gateway, `192.168.0.1`.
+5. Periphery sees `192.168.0.1` instead of `100.64.0.1`, finds no allowlist match, and
+   returns 401.
+
+Confirmed by packet counters on the DNAT and MASQUERADE rules on rmt1, not inferred.
+
+**Why that MASQUERADE exists at all:** tailscaled installs it because
+`--snat-subnet-routes` defaults on (`NoSNAT: false`, `NetfilterMode: 2`). **No host in
+this fleet advertises routes** — `AdvertiseRoutes: null` everywhere — so on this fleet the
+rule has no legitimate function whatsoever. It only corrupts source addresses.
+
+#### Why it looked intermittent — the dangerous part
+
+Whether step 3 happens depends on who owns **position 1 of `filter FORWARD`**. Docker and
+tailscaled both insert their jump at the top of that chain, so the last one to install
+rules wins.
+
+- If Docker's jumps are first, the DNAT'd packet is ACCEPTed by the `DOCKER` filter chain.
+  ACCEPT terminates the whole table, `ts-forward` never runs, no mark, no masquerade — the
+  real source IP survives and everything works.
+- tailscaled needs several seconds after its unit goes active to reach the control plane
+  and install its rules, so **on a normal boot tailscale reliably wins.**
+
+Therefore: any *working* Periphery was one where an Ansible run happened to restart Docker
+**after** tailscaled — and it was guaranteed to break on the next reboot. A VPS suspension
+and reactivation is a reboot. tpe-dbx1 demonstrates the race is not simply about unit
+order: docker's unit activated 2 seconds *after* tailscaled, yet `ts-forward` still holds
+position 1.
+
+#### Two corollaries worth remembering
+
+- **ufw does not filter this traffic at all, and a ufw rule could never have fixed it.**
+  `ts-forward`'s `-j ACCEPT` terminates the FORWARD chain before `DOCKER-USER` and
+  `ufw-before-forward` are ever reached, and `ts-input -i tailscale0 -j ACCEPT` is rule 1
+  of INPUT. Adding a ufw rule for such a port is a no-op; a missing ufw rule is never the
+  cause of this class of failure.
+- **Any app-level IP allowlist on a VPN-published container port is affected**, not just
+  Periphery's. It will silently fail closed after a reboot.
+
+#### Fix
+
+Two remedies were written. **Only the second one is in force — do not read the first as current.**
+
+*Interim workaround, since reverted.* `network_mode: host` on the Periphery container.
+Host-netns traffic is delivered via `INPUT`, so it never traverses FORWARD or POSTROUTING and
+the real peer IP survives. It worked, but it published 8120 on rmt1's public IPv4 **and** IPv6
+addresses, protected only by a `DROP` policy that `ufw status` cannot show you, and it treated a
+fleet-wide netfilter defect as a per-service networking choice. The template carried an inline
+**"Do not reinstate `ports:`"** note; **that note is now obsolete and has been removed.**
+
+*Adopted fix.* `tailscale set --snat-subnet-routes=false`, enforced on every run in
+`roles/tailscale/tasks/main.yml` beside the existing `--accept-dns=false`, plus Periphery
+restored to tier 2 — `ports: - "{{ vpn_ip }}:8120:8120"`, no `network_mode: host`. This removes
+the masquerade rather than routing around it, and is safe on this fleet because no host
+advertises routes (`AdvertiseRoutes: null` everywhere). An earlier revision of this entry said
+that option "was declined to avoid changing Tailscale configuration" — **it was subsequently
+adopted, and that sentence no longer describes reality.**
+
+#### Verification, 2026-09-10
+
+Measured on the live hosts, not inferred from the repo:
+
+| Check | Result |
+|---|---|
+| `tailscale debug prefs` on rmt1 | `"NoSNAT": true` |
+| `ss -ltn` on rmt1 | `LISTEN 100.64.0.2:8120` — published port, bridge netns, not host |
+| `docker inspect komodo-periphery` network | `komodo-periphery_default` (i.e. `network_mode: host` is gone) |
+| `nc -z 100.64.0.2 8120` from px1 | open |
+| `curl -sk https://100.64.0.2:8120/health` from px1 | `404` — immediate response, so the transport is healthy |
+| `komodo-core` log | nightly prune failed `operation timed out` on 09-06, 09-07, 09-08, 09-09 and **not since** |
+
+**Core's observed failure mode was a timeout, not a 401.** Both are real and they are the same
+root cause seen from two sides: Periphery logs the rejection (`requesting ip … not allowed`),
+while Core — which gets no usable reply — reports `error sending request for url
+(https://100.64.0.2:8120/): operation timed out`. When searching logs for this incident, grep
+Core for `timed out` and Periphery for `not allowed`; grepping Core for `401` finds nothing.
+
+> **Periphery speaks HTTPS, not HTTP.** Its startup config logs `ssl_enabled: true` with
+> `bind_ip: "[::]"`, and it serves a self-signed cert, so probes need `curl -k https://`. A
+> plain `http://` probe returns curl exit 1 / code `000`, which looks exactly like an
+> unreachable host. That cost time during this verification — an `http://` probe was briefly
+> misread as the fault having returned. The container healthcheck in
+> `roles/komodo_periphery/templates/compose.yml.j2` correctly uses `curl -sk https://…`.
+
+#### The allowlist is the *only* authentication
+
+Periphery's startup config on rmt1 logs `passkeys: []` alongside
+`allowed_ips: [100.64.0.1/32]`. There is no passkey configured, so **the source IP is the
+entire authentication boundary** for an API that can run arbitrary Docker and Compose
+operations on the host. That reframes this incident: the masquerade was not merely a
+connectivity bug, it was corrupting the one field Periphery authenticates on. Combined with
+the corollary above — ufw cannot filter this traffic at all — the correctness of that source
+address is load-bearing security, not just plumbing. Adding a passkey is worth doing and is
+not yet done.
+
+#### Caveat introduced by the adopted fix
+
+`--snat-subnet-routes=false` sets a **runtime pref**, persisted in tailscaled's state. It is
+re-asserted by Ansible on every run, but between runs a `tailscale up` invoked by hand without
+the flag can silently restore `NoSNAT: false` and reintroduce the fault. `NoSNAT` was observed
+as `false` on **tpe-px1** during this verification while `true` on rmt1 — harmless there, since
+px1 publishes nothing whose allowlist depends on it, but it demonstrates the pref drifts per
+host. Check `tailscale debug prefs | grep NoSNAT` on any host where an app-level IP allowlist
+matters, and re-check after every reboot.
+
+#### Note
+
+`komodo_periphery : Pull and start Komodo Periphery` reports `changed` on every run
+because the task uses `pull: always`. That is **not** evidence of drift.
+
+---
+
+## INC-2026-09-10-04
+
+### Health checks reported success while services were failing
+
+- **Status:** RESOLVED
+- **Severity:** High — this is the reason every other entry in this log went unnoticed
+- **Discovered:** 2026-09-10
+- **Hosts:** all
+
+Four separate checks were structurally incapable of detecting the thing they existed to
+detect. Recording them together because the pattern matters more than the instances: **a
+check that cannot fail is worse than no check, because it is trusted.**
+
+#### 4a — Periphery's healthcheck asserted the failure was success
+
+The container healthcheck grepped Periphery's response for `not allowed`. So the
+container was reported **healthy precisely because it was 401ing Core** (INC-2026-09-10-03).
+Docker health status actively concealed a total outage.
+
+Fixed to assert Periphery *answers* at all. The replacement carries an explicit comment
+that a local probe still receives 401 — `127.0.0.1` is not in `allowed_ips` — so the check
+only proves liveness, and the Core→Periphery path is deliberately **not** covered by it.
+
+#### 4b — Node check passed with a server offline
+
+`headscale nodes list | grep -c online | grep -q 3` broke the moment any workstation or
+phone was enrolled in the tailnet, and would have **passed with a server down and two
+personal devices up**.
+
+The first replacement matched hostnames in the table output and never matched anything,
+because headscale colours the column separators with ANSI escapes, so `| tpe-px1 |` is
+never a literal match. Now uses `--output json` parsed by python3, keyed on the `online`
+field, asserting the three server names specifically. Note `online` is present only when
+true.
+
+#### 4c — Ingress check only ever tested one vhost
+
+`scripts/health-check.sh` tested `komodo.tpe` and nothing else. `komodo.tpe` is served on
+tpe-px1. **Every `.tpe` vhost proxying to a service on tpe-px1-rmt1 was untested**, and
+four of them were returning 502 unnoticed — see INC-2026-09-10-08.
+
+Now loops over `apisix airflow superset camel netdata tpe-agent`.
+
+#### 4d — The obvious fix for 4c would also have been wrong
+
+Checking for "not 502" **passes on `000`**, which is what curl returns when it gets no
+HTTP response at all — DNS failure, TLS failure, connection refused. That is a total
+failure scoring as a pass. The implemented check treats `000`, empty, `502`, `503` and
+`504` as failures, and accepts 401/403/404 as success, since those prove nginx reached
+its upstream and the service declined an unauthenticated GET.
+
+#### Prevention principle
+
+Recorded at the top of `scripts/health-check.sh`: checks must be written to fail **while
+the system is still up**. A check that only fails during an outage has not detected
+anything.
+
+---
+
+## INC-2026-09-10-05
+
+### Every Ansible run failed at Gathering Facts — inventory pointed at a non-existent SSH key
+
+- **Status:** RESOLVED
+- **Severity:** Medium — no host could be managed or repaired by playbook
+- **Discovered:** 2026-09-10
+- **Hosts:** all
+
+#### What was observed
+
+```
+UNREACHABLE! => "msg": "Failed to connect to the host via ssh:
+  no such identity: /Users/falcon9/.ssh/id_rsa: No such file or directory
+  root@<host>: Permission denied (publickey,password)."
+```
+
+Every playbook, every host, at Gathering Facts.
+
+#### Root cause
+
+`ansible/inventory/hosts.yml` set `ansible_ssh_private_key_file: ~/.ssh/id_rsa`. That file
+does not exist. The key actually enrolled in every host's `authorized_keys` is
+`~/.ssh/id_ed25519_tpe`.
+
+This is worth its own entry because of *when* it was found: while trying to apply the fix
+for INC-2026-09-09-01. **The repair tooling was broken at the same time as the thing it
+was needed to repair.**
+
+#### Fix
+
+`ansible/inventory/hosts.yml` corrected, with an inline comment recording the failure mode
+and noting the override `-e ansible_ssh_private_key_file=...` for operators whose key lives
+elsewhere. `README.md` carried the same stale path in its SSH examples and was corrected,
+with `-i` added to all three.
+
+Verified: `ansible all -m ping` → 3× SUCCESS.
+
+---
+
+## INC-2026-09-10-06
+
+### `deploy.yml --check` had never been able to complete
+
+- **Status:** RESOLVED
+- **Severity:** Medium — no dry run possible, so no safe way to preview any change
+- **Discovered:** 2026-09-10
+- **Hosts:** all
+
+#### What was observed
+
+`ansible-playbook playbooks/deploy.yml --check --diff` aborted early on every attempt, at
+a different task each time as each was fixed. tpe-dbx1 was reaching only 25 tasks before
+dying.
+
+#### Root cause
+
+Ansible skips `uri`, `command` and `shell` tasks under `--check`. Any task that registers
+one and then consumes `.json`, `.stdout` or `.rc` therefore breaks — the register exists
+but is empty. Four independent instances:
+
+| Task | Failure under `--check` |
+|---|---|
+| `technitium_dns : Set Technitium session token` | `object of type 'dict' has no attribute 'json'` — the login `uri` was skipped |
+| `tpe_agent : Compute tpe-agent source checksum` | `sudo: a password is required` — see below |
+| `tpe_agent : Get docker group GID` | `object of type 'list' has no attribute 2` — `.split(':')[2]` on empty stdout |
+| `redis : Verify Redis is responding` | burned all 10 retries then failed; `until` could never be satisfied against empty stdout |
+
+The `tpe_agent` checksum task is a distinct bug, not a check-mode one: it used
+`local_action`, which **inherits the play's `become: true`**, so it attempted to sudo on
+the *operator's own laptop*. Hashing local source files needs no privileges.
+
+The redis failure was the hardest to diagnose because `no_log: true` suppressed the
+reason, reporting only `{"attempts": 10}`. Redis was healthy the entire time.
+
+#### Fix
+
+`check_mode: false` on each read-only probe, each with a comment recording the specific
+failure it prevents. The checksum task additionally moved to `delegate_to: localhost` with
+`become: false`, and the deprecated `module:` mapping form removed.
+
+`mysql : Wait for MySQL to be healthy` was given the same treatment pre-emptively — it is
+structurally identical to the redis task and the run had simply never reached it.
+
+Audited and confirmed to need no change: `postgres` skips cleanly; `headscale` and both
+`tailscale` verify tasks already carry `when: not ansible_check_mode`.
+
+#### Verification
+
+First fully clean run, all roles, all hosts:
+
+```
+tpe-dbx1      : ok=111  changed=4  unreachable=0  failed=0  skipped=70
+tpe-px1       : ok=131  changed=7  unreachable=0  failed=0  skipped=97
+tpe-px1-rmt1  : ok=100  changed=9  unreachable=0  failed=0  skipped=64
+```
+
+#### Lesson
+
+`no_log: true` on a task with `until`/`retries` will hide the cause of its own failure.
+Consider `no_log` only on the tasks that genuinely carry secrets in their output.
+
+---
+
+## INC-2026-09-10-07
+
+### Hand-edits on live hosts silently reverted by every deploy
+
+- **Status:** MITIGATED — fixed in repo, not yet applied to hosts
+- **Severity:** Medium
+- **Discovered:** 2026-09-10, by reading the `--check --diff` output enabled by INC-2026-09-10-06
+- **Hosts:** tpe-px1-rmt1, tpe-dbx1
+
+Found only because `--check --diff` could finally run. Each of these is config that exists
+on a live host, is absent from the template, and was therefore being **deleted on every
+single deploy** — then presumably re-added by hand, with no record.
+
+#### 7a — nginx WebSocket directives on tpe-px1-rmt1
+
+`/etc/nginx/conf.d/tpe-internal.conf` had been hand-edited to add, for the `airflow.tpe`
+(8080) and `superset.tpe` (8088) blocks:
+
+```
+proxy_http_version 1.1;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection "upgrade";
+proxy_read_timeout 300s;
+```
+
+Airflow's UI needs websockets for log streaming and task state updates, and DAG/task views
+exceed the 60s default read timeout. Superset issues long-running analytical queries
+against `db.tpe`. The template lacked all four directives, so every deploy broke both UIs.
+
+Folded into `ansible/roles/custom_nginx/templates/tpe-internal.conf.j2`, matching the
+pattern already present for `authentik.tpe` (19000) and `komodo.tpe` (9120).
+
+#### 7b — RETRACTED. This entry was backwards.
+
+**What it said:** the live file's hand-edited `proxy_pass http://100.64.0.2:8080` matched
+nothing, the template's `127.0.0.1` was correct, and applying the template would repair
+`airflow.tpe`.
+
+**What is actually true:** the hand edit was **correct** and the template was the bug.
+`/opt/stacks/tpe-control/compose.yml` publishes every control-stack port on `100.64.0.2`, not
+loopback — so `proxy_pass http://100.64.0.2:8080` is right. Applying the template as written
+would have pointed four vhosts (`apisix`, `airflow`, `superset`, `camel`) at a loopback port
+nothing binds and turned one 502 into four.
+
+**How the error was made, because the mechanism matters:** `ss -ltnp | grep 8080` was read as
+"only `127.0.0.1:8080` is bound". That output was from a moment when Airflow was in its restart
+loop, and — more importantly — `127.0.0.1:8080` belongs to a *different* service. The control
+stack's own binding was never checked against `compose.yml`. **A port-scan snapshot is not
+evidence of what a service is configured to bind; the compose file is.** The same class of
+mistake produced the `tpe-agent` false pass in INC-2026-09-10-08: something answered on the
+port, so the port was assumed to belong to the expected service.
+
+`airflow.tpe`'s real cause is credentials, not routing: `FATAL: password authentication failed
+for user "airflow"` against Postgres on `100.64.0.3`. See INC-2026-09-10-10.
+
+The five control-stack vhosts have since been removed from
+`tpe-internal.conf.j2` entirely — they belong to the `tpe-control` repo, which had the correct
+`100.64.0.2` upstreams all along. See [INC-2026-09-10-10](#inc-2026-09-10-10) for the
+two-sources-of-truth finding that made this possible in the first place.
+
+#### 7c — `mysql_native_password` on tpe-dbx1
+
+`/opt/mysql/config/my.cnf` contained `mysql_native_password=ON`, absent from the template.
+MySQL 8.4 ships that plugin **disabled**, so it had been enabled deliberately to let some
+client authenticate — and every deploy removed it again, breaking that client's login.
+
+Now templated as `mysql_native_password = {{ mysql_native_password_enabled | ternary('ON', 'OFF') }}`
+with a new `ansible/roles/mysql/defaults/main.yml` defaulting to `true`, i.e. preserving
+the live state rather than silently changing authentication behaviour.
+
+**Open question, deliberately not decided unilaterally:** `mysql_native_password` is a
+deprecated and weaker auth plugin. The default is `true` only because that is what the
+host actually has. If no client still requires it the correct value is `false` — set it to
+`false` rather than deleting the line, so the decision stays visible. Determining which
+users depend on it requires querying `mysql.user` with the root credential.
+
+#### Lesson
+
+`--check --diff` is the only thing that surfaces this class of fault, which is why
+INC-2026-09-10-06 mattered more than it first appeared. Run it before every real deploy
+and read the diffs.
+
+---
+
+## INC-2026-09-10-08
+
+### Four `.tpe` vhosts returning 502, undetected
+
+- **Status:** PARTLY RESOLVED — three of the four diagnosed and fixed in repo; airflow blocked
+- **Severity:** Medium
+- **Discovered:** 2026-09-10, immediately on widening the ingress check (INC-2026-09-10-04c)
+- **Hosts:** tpe-px1-rmt1
+
+These were **not** caused by the INC-2026-09-09-01 outage. They were already 502 before
+it; the health check simply never looked at them.
+
+**The table below was revised on 2026-09-10 after the causes were measured rather than inferred.
+Three of the four first-pass diagnoses were wrong.** Kept visible on purpose — the wrong guesses
+are the useful part.
+
+| vhost | Then | Now | Actual cause |
+|---|---|---|---|
+| `airflow.tpe` | 502, "hand-edited proxy_pass" | **502, still OPEN** | Not routing at all. `tpe-airflow-webserver` and `-scheduler` restart-loop on `FATAL: password authentication failed for user "airflow"` against Postgres at `100.64.0.3`. See [INC-2026-09-10-10](#inc-2026-09-10-10). |
+| `apisix.tpe` | 502, "restart-looping, no network attached" | **404 — working** | APISIX was never broken. It serves correctly and 404s `/` because **no routes are provisioned** (they live in etcd, pushed via the admin API on 9180). It reported `unhealthy` for a separate reason: its healthcheck ran `curl`, and `apache/apisix:3.9.0-debian` contains no `curl`, `wget`, `nc` or `python3` — only `bash`, `openssl` and `/usr/bin/apisix`. `/bin/sh: 1: curl: not found`, exit 1, forever. Healthcheck replaced with a bash `/dev/tcp` connect. |
+| `superset.tpe` | 502, "not yet diagnosed" | **302 — working** | Startup timing. The 502 was observed during Superset's boot; it has a 60 s `start_period` for a reason. Nothing to fix. |
+| `camel.tpe` | 502, "exec format error / binfmt" | **502 → fixed in repo** | The binfmt fault ([INC-2026-09-10-09](#inc-2026-09-10-09)) was real and *is* fixed — `qemu-user-static 1:8.2.2+ds` is installed and `/usr/lib/binfmt.d/qemu-x86_64.conf` is present. But camel stayed down for an unrelated reason that the `exec format error` had masked: the image's ENTRYPOINT is only the CLI (`jbang … camel@apache/camel`) and the compose entry passed **no arguments at all**, so the CLI printed usage and did nothing. Zero bytes of log output, 8090 never opened, `routes/` held only `.gitkeep`. Its healthcheck also probed `/actuator/health`, a Spring Boot path camel-jbang does not serve under any configuration. |
+
+Also in that sweep, and worse than any of the above:
+
+| vhost | Reported | Actually |
+|---|---|---|
+| `tpe-agent.tpe` | **PASS** (302) | **False pass — it was serving Mautic.** No `tpe-agent` container existed; the vhost proxied `127.0.0.1:8082`, which `tpe-mautic` had taken over. See [INC-2026-09-10-11](#inc-2026-09-10-11). |
+| `netdata.tpe` | 200 | Genuinely fine — but it is *host-level* netdata, not part of the control stack, so it was never evidence about the stack either way. |
+
+#### Lesson
+
+Every wrong diagnosis in the first table came from inferring a cause from a symptom that had more
+than one explanation: a 502 was read as bad routing, `unhealthy` as a broken service, an
+`exec format error` as *the* reason a container was down. In each case the cheap measurement —
+read `compose.yml`, run the healthcheck command by hand, check what the entrypoint actually
+receives — gave a different answer. **`unhealthy` describes the healthcheck, not the service.**
+
+---
+
+## INC-2026-09-10-09
+
+### tpe-camel crash-looped 300+ times — binfmt emulation did not survive the reboot
+
+- **Status:** MITIGATED — fixed in repo, not yet applied to hosts
+- **Severity:** Medium — one service down continuously
+- **Manifested:** 2026-09-09, on the reboot that caused INC-2026-09-09-01
+- **Diagnosed:** 2026-09-10
+- **Hosts:** tpe-px1-rmt1 (aarch64 — the only affected host, and only because of its arch)
+
+#### What was observed
+
+`tpe-camel` restart-looping with `exec format error`, 300+ restarts.
+
+#### Root cause
+
+tpe-px1-rmt1 is `aarch64`. The control stack's `camel` service pins
+`apache/camel-jbang`, which upstream publishes as an **amd64-only single-arch manifest on
+every tag** — there is no arm64 build to switch to. The compose entry therefore sets
+`platform: linux/amd64` and depends on binfmt emulation being registered on the host.
+
+That registration had been done by hand with `tonistiigi/binfmt --install amd64`. **That
+method writes handlers directly into the kernel and is silently lost on reboot.** So camel
+worked until the host restarted, then failed permanently with `exec format error` — and the
+restart in question was the one that produced INC-2026-09-09-01.
+
+#### Fix
+
+Install the **package**, `qemu-user-static`, rather than running the container. The package
+ships `/usr/lib/binfmt.d/qemu-*.conf`, which `systemd-binfmt.service` re-registers on
+every boot, so it is durable across restarts. Added to `ansible/roles/docker/tasks/main.yml`
+gated on `ansible_architecture == 'aarch64'`.
+
+`systemd-binfmt` is a static oneshot and cannot be enabled — it is pulled in at boot — so
+the role restarts it once, only when the package actually changed, to register handlers
+immediately rather than waiting for the next reboot.
+
+#### Lesson
+
+This is the same failure shape as INC-2026-09-10-03: **a hand-applied kernel- or
+netfilter-level change that works until reboot, in a system where reboots are exactly when
+things break.** If a fix is not in `/usr/lib/binfmt.d`, a systemd unit, or a playbook, it
+does not survive and it will fail at the worst moment. Prefer the durable mechanism even
+when the ad-hoc one is quicker.
+
+---
+
+## INC-2026-09-10-10
+
+### The control stack had two divergent definitions, and Ansible maintained the dead one
+
+- **Status:** RESOLVED in repo — `tpe-control` is now the single source of truth. One consequence
+  (Airflow's password) is still OPEN and blocked.
+- **Severity:** **High** — this is the root cause of most of INC-2026-09-10-07 and -08, and it is
+  the answer to "what was actually wrong with the control stack".
+- **Discovered:** 2026-09-10, while trying to reconcile a hand-edit that kept reverting
+- **Hosts:** tpe-px1-rmt1
+
+#### What was observed
+
+Fixes to the control stack did not stick. Diagnoses contradicted each other. Vhosts pointed at
+ports nothing bound. The same secret existed in three places with three different values.
+
+#### Root cause
+
+Two complete, divergent definitions of the same stack existed, both actively maintained:
+
+| | `tpe-infrastructure/stacks/control/` | `Gitjames181/tpe-control` |
+|---|---|---|
+| Deployed by | Ansible `copy` → `/opt/stacks/control/` | Komodo git clone → `/opt/stacks/tpe-control/` |
+| Last changed | **2026-07-28**, initial commit | 12 commits, actively fixed |
+| Live? | **No** | **Yes — this is what runs** |
+| etcd image | `bitnami/etcd:3.5` (**delisted from Docker Hub**) | `gcr.io/etcd-development/etcd:v3.5.9` |
+| `superset-init` | absent → Superset starts unmigrated | present |
+| Kafka `CLUSTER_ID` | `"tpe-kafka-cluster-001"` — **not valid base64url** | valid UUID |
+| Port bindings | `127.0.0.1:` | `100.64.0.2:` |
+| `config/apisix.yml` | mounted but **never copied to the host** — dangling | present in the clone |
+| camel `platform:` | **absent**, though `roles/docker` asserted in a comment that it was set | `linux/amd64` |
+| Extra services | `authentik-server`, `authentik-worker`, `airflow-db`, `superset-db`, `superset-redis`, `tpe-agent` | none |
+
+**The decisive evidence** that `/opt/stacks/control` had never run: no `control_*` Docker volumes
+exist on the host. Only `control-stack_*` do, belonging to the live Komodo project. A stack that
+has been deployed even once leaves volumes behind. The directory's mtime was also unchanged since
+2026-07-28 despite Ansible rewriting the files on every run — because the content it wrote was
+byte-identical to what was already there.
+
+Every fault the audit found in the Ansible copy had **already been fixed** in `tpe-control`. So
+Ansible rewrote a corpse on every run while Komodo ran the living stack, and any measurement of
+one was used to reason about the other.
+
+The `authentik-server`/`authentik-worker` pair in the dead copy deserves separate note: it was a
+**second Authentik sharing the `authentik` database on `db.tpe:6432`** with the Ansible-managed
+one on tpe-px1. Had that copy ever deployed, two independent Authentik instances would have run
+migrations against one schema.
+
+The same split existed for ingress. `roles/custom_nginx` owned
+`/etc/nginx/conf.d/tpe-internal.conf` with five control-stack vhosts, while `tpe-control/nginx/`
+carried per-service configs that **nothing installed** — no nginx service in its `compose.yml`, no
+mount, no reference in its Komodo TOML. The live file had been hand-edited on 2026-08-27 with the
+correct `100.64.0.2` upstreams; every deploy reverted it (INC-2026-09-10-07), and the reversion
+was then mistaken for the fix (7b).
+
+And for secrets — **three competing stores**, which is what broke Airflow:
+
+| Store | Fed | Status |
+|---|---|---|
+| Ansible SOPS vault (`vault_airflow_*`, `vault_superset_*`) | `/opt/stacks/control/.env` — the **dead** copy | now annotated dead in `scripts/vault-init.sh` |
+| Komodo's own Stack environment | the **live** stack | **authoritative**, and drifted |
+| `tpe-control/secrets/control.secrets.enc.yaml` | nothing | **does not exist** — `.sops.yaml`'s `path_regex` matched only the *plaintext* filename, so the encrypted file was never producible |
+
+#### Fix
+
+`tpe-control` is the single source of truth for the stack and its vhosts. In this repo:
+
+- `stacks/control/` deleted; the four control-stack tasks removed from `playbooks/tpe-px1-rmt1.yml`;
+  a one-shot task removes `/opt/stacks/control` from the host.
+- The five control-stack vhosts removed from `tpe-internal.conf.j2`. Ansible now installs only a
+  shim, `/etc/nginx/conf.d/00-tpe-control.conf`, holding the `$connection_upgrade` map plus
+  `include /opt/stacks/tpe-control/nginx/conf.d/*.conf;` — and a **systemd path unit** on that
+  directory running `nginx -t && systemctl reload nginx`. A path unit rather than a handler
+  because Periphery runs as a *container* and cannot reload the host's nginx after a git pull.
+  The `nginx -t` guard is load-bearing: the same nginx serves an unrelated FusionPBX/Mautic estate.
+- `tpe-agent` stays wholly in Ansible with its own stack at `/opt/tpe-agent` — it is tooling for
+  managing the tech stack, so it must not be one of the things the GitOps stack deploys
+  ([INC-2026-09-10-11](#inc-2026-09-10-11)).
+- DNS stays Ansible's job. `schema-registry` was added — a vhost had existed in `tpe-control` with
+  no record to resolve it.
+- Komodo's store is the runtime secret source; the SOPS file is the offline record.
+  `tpe-control/secrets/README.md` documents the split and `.sops.yaml`'s regex is fixed.
+
+#### Still open, and blocked
+
+Airflow's `AIRFLOW_DB_PASSWORD` must be reconciled with the actual `airflow` role on tpe-dbx1.
+PostgreSQL returns the same `FATAL: password authentication failed` whether the role exists with
+a different password or does not exist at all, so this needs role introspection on dbx1, which is
+not authorised. The `vault_airflow_*` entries are **deliberately not deleted yet** — they are the
+only offline record of the candidate password, and deleting them before the reconciliation would
+destroy the information needed to do it.
+
+#### Lesson
+
+Two sources of truth is not "some duplication to clean up later" — it actively generates false
+diagnoses, because every measurement is ambiguous about which definition it reflects. The tell was
+available for six weeks and cheap to check: **an undeployed stack has no volumes.** When a fix
+does not stick, stop fixing and establish which artefact is live first.
+
+---
+
+## INC-2026-09-10-11
+
+### `tpe-agent.tpe` served someone else's application, and every health check passed
+
+- **Status:** RESOLVED in repo, not yet applied to hosts
+- **Severity:** Medium — no impact, but the monitoring failure is the serious part
+- **Duration:** roughly six weeks (from `tpe-mautic`'s deployment to 2026-09-10)
+- **Hosts:** tpe-px1-rmt1
+
+#### What was observed
+
+`https://tpe-agent.tpe/` returned 302 → `/s/dashboard`. The ingress check counted it as a pass.
+
+#### Root cause
+
+Three faults stacked, each of which alone would have been visible:
+
+1. **The image did not exist.** `docker images tpe-agent` was empty.
+2. **The build sentinel said otherwise.** `/opt/tpe-agent/.build_hash` was present from a
+   2026-07-28 build, and `roles/tpe_agent` used only that file to decide whether to rebuild. So
+   every subsequent run skipped the build. The jar was still there
+   (`target/tpe-agent-1.0.0.jar`, 47 MB) — only the image had been pruned. **A sentinel that
+   records "I did the work" is not the same as checking the work is still there.**
+3. **Something else answered on its port.** The vhost proxied `127.0.0.1:8082`; `tpe-mautic`
+   had taken that port (docker-proxy pid 3103). So the check got a healthy-looking 302 from an
+   entirely different application, for a container that did not exist.
+
+#### Fix
+
+- `roles/tpe_agent` now also runs `docker image inspect` and rebuilds if the image is genuinely
+  absent, rather than trusting the hash alone.
+- The agent moved to `127.0.0.1:8083` (verified free), defined once as `tpe_agent_host_port` in
+  `roles/tpe_agent/defaults/main.yml`. The vhost reads it from there instead of hardcoding.
+- The agent gained its own compose stack at `/opt/tpe-agent` (`compose.yml` + `.env`, `pull:
+  never` — the image exists in no registry). It previously had no definition of its own at all;
+  its only one was inside the deleted `stacks/control/compose.yml`.
+- `scripts/health-check.sh` now asserts on the **response body** for this vhost —
+  `"status":"UP"` from `/actuator/health` — not the status code.
+
+#### Lesson
+
+A status-code check cannot distinguish "the service answered" from "something else answered on the
+port the service used to have". Where a port can be squatted — which is anywhere ports are
+assigned by hand — the check has to assert on something only the intended service would say. And
+a build guard must verify the artefact, not remember the action.
+
+---
+
+## INC-2026-09-10-12
+
+### A plaintext GitHub PAT is embedded in the git remote URL on tpe-px1-rmt1
+
+- **Status:** **OPEN — requires the token owner to rotate it**
+- **Severity:** **High** — a live credential in plaintext on disk
+- **Discovered:** 2026-09-10
+- **Hosts:** tpe-px1-rmt1
+
+`/opt/stacks/tpe-control/.git/config` has an `origin` URL of the form
+`https://token:ghp_n4v2…@github.com/Gitjames181/tpe-control`.
+
+The token is readable by anything that can read that file, is copied into any backup of
+`/opt/stacks`, and appears in the output of `git remote -v` — so it can leak into logs and
+terminal scrollback without anyone intending to expose it.
+
+> #### Scope corrected 2026-09-10 — it is five clones, and one token
+>
+> `/opt/stacks/` holds five Komodo-deployed clones ([INC-2026-09-10-17](#inc-2026-09-10-17)), and
+> **every one** has a credential in its origin URL: `tpe-admin`, `tpe-control`, `tpe-marketing`,
+> `tpe-storage`, `tpe-support`. Comparing SHA-256 fingerprints of the credential portion — without
+> printing it — gives the **same value for all five**. One token, reused five times.
+>
+> This changes the order of operations. **Revoking first now breaks all five stacks**, and Komodo
+> will surface it as five unrelated pull failures. The safe sequence is below.
+
+#### Required actions, in order
+
+1. **Establish the replacement first.** Set up Komodo's git-account integration, or a deploy key per
+   repo, and confirm it can authenticate — *before* the current credential dies.
+2. Re-point **all five** clones:
+   `for d in /opt/stacks/*/; do [ -d "$d/.git" ] && git -C "$d" remote set-url origin <clean-url>; done`
+3. **Revoke** `ghp_n4v2…` on GitHub.
+4. Verify: `for d in /opt/stacks/*/; do git -C "$d" remote -v; done` shows no credential, and Komodo
+   can still pull every stack.
+
+Treat the token as **compromised, not merely exposed** — it has sat in plaintext for an unknown
+period on a host that also runs publicly bound services, and in every backup taken since. Check its
+scopes: a classic PAT with `repo` has write access to every repository the account owns, not only
+these five.
+
+Rotation is the token owner's to perform, so this entry stays OPEN.
+
+#### Lesson
+
+An HTTPS clone with credentials in the URL is convenient exactly once, at setup, and then persists
+as plaintext indefinitely. Where a tool offers a credential store — Komodo does — use it.
+
+And when you find a leaked credential, **enumerate before you remediate**. The first instance found
+is rarely the only one: the same setup step that embedded it in one clone almost certainly ran four
+more times. Rotating on the strength of a single sighting would have been a self-inflicted outage
+across four stacks nobody had connected to the finding.
+
+---
+
+## INC-2026-09-10-13
+
+### Internal `.tpe` vhosts were two of three layers away from being publicly reachable
+
+- **Status:** RESOLVED in repo, not yet applied to hosts. **Latent, not an active breach.**
+- **Severity:** Medium — defence-in-depth, contained by a firewall that is not ours
+- **Discovered:** 2026-09-10
+- **Hosts:** tpe-px1-rmt1, tpe-dbx1
+
+#### What was observed
+
+On every host, `roles/ufw` opened 80 and 443 to the world, and every internal vhost in
+`tpe-internal.conf.j2` used a bare `listen 80; listen 443 ssl;` — i.e. `0.0.0.0`. Only tpe-px1 is
+public ingress; the other two serve internal `.tpe` names only.
+
+Two of the three layers would therefore have allowed anyone to reach every internal vhost with a
+spoofed `Host:` header, with whichever server block parsed first acting as `default_server`.
+
+#### Why it was not exploitable
+
+**netcup's external firewall** — which is not ours, is not in this repo, and nobody here
+configured — was the only thing blocking it. Probes from two separate networks (a workstation and
+tpe-px1) on 2026-09-10 confirmed 80, 443 and 8082 were all refused on rmt1 and only 22 connected.
+So this closes a latent hole. It is recorded at Medium rather than Low because the sole control was
+external, undocumented, and could be changed by someone with no knowledge of this estate.
+
+#### Fix — both halves are required
+
+- `roles/ufw`: world-open 80/443 is now gated `when: inventory_hostname in groups['control']`.
+  Non-control nodes get the same ports restricted to `src: 100.64.0.0/10`.
+- Every internal vhost binds explicitly: `listen {{ vpn_ip }}:80` / `:443 ssl` in
+  `tpe-internal.conf.j2`, and `listen 100.64.0.2:…` in `tpe-control`'s own configs (which already
+  did this — adopting them fixed it for free).
+
+Either half alone leaves a path open. Keep both.
+
+#### An important limitation of the ufw half
+
+**ufw cannot filter tailnet traffic to published container ports at all.** `tailscaled` installs
+`ts-input -i tailscale0 -j ACCEPT` as INPUT rule 1, and `ts-forward`'s ACCEPT terminates FORWARD
+before `DOCKER-USER` is reached. So for anything in a container, the **bind address in compose is
+the only boundary** — `127.0.0.1` or a specific VPN IP — and no firewall rule will narrow it
+further. This is the same netfilter arrangement behind INC-2026-09-10-03.
+
+#### Note on blast radius
+
+Tightening ufw on rmt1 also makes that host's hand-managed FusionPBX/Mautic vhosts (`admin`,
+`files`, `fusionpbx`, `mail`, `mautic`) VPN-only *at the firewall*. The probes above show they were
+already unreachable publicly, so this should be behaviour-neutral — but it touches an estate that
+lives in neither repo and was flagged explicitly rather than applied quietly.
+
+---
+
+## INC-2026-09-10-14
+
+### A second, hand-started FreeSWITCH shadows the managed one on tpe-px1-rmt1
+
+- **Status:** **OPEN — documented gap, deliberately not changed**
+- **Severity:** Medium
+- **Discovered:** 2026-09-10, while tracing what owned port 8082
+- **Hosts:** tpe-px1-rmt1
+
+> ### Corrected 2026-09-10 — the estate is managed; the duplicate is the problem
+>
+> This entry was originally titled "…and in neither repo", and the paragraph below said the
+> FusionPBX/Mautic estate was unmanaged. **That was wrong.** `docker inspect` shows `tpe-freeswitch`
+> is a **healthy container** in the `support-stack` project, deployed by Komodo from
+> `/opt/stacks/tpe-support` — one of five stack repos on this host
+> ([INC-2026-09-10-17](#inc-2026-09-10-17)).
+>
+> So the fault is not an absence of management. It is that **two FreeSWITCH instances are running
+> simultaneously**, one managed and one not:
+>
+> | | Managed | Shadow |
+> |---|---|---|
+> | What | `tpe-freeswitch` container, `support-stack` | `/usr/bin/freeswitch -nonat -nf`, pid 82386 |
+> | Binds | `100.64.0.2:8081` via docker-proxy | public v4 `:8081 :8082`, public v6 `:8081 :8082`, `0.0.0.0:8021` |
+> | Survives reboot | Yes | No |
+>
+> **The shadow started 2026-09-09 at 19:32:58** — during the DNS lockout
+> ([INC-2026-09-09-01](#inc-2026-09-09-01)). The likely story: someone hand-started a native
+> FreeSWITCH to get calls flowing while the box was broken, and never removed it after the container
+> returned. Two SIP stacks then contend for registrations and media, and only the shadow exposes
+> ESL on `0.0.0.0` and verto publicly.
+>
+> **How the original error was made, because the mechanism repeats.** `ps` showed a native
+> `/usr/bin/freeswitch` and `systemctl is-enabled` returned `not-found`, which is conclusive
+> evidence that *that process* is unmanaged — and I generalised it to the whole estate without
+> running `docker ps`. The five nginx vhosts appearing in no Ansible template seemed to confirm it.
+> **"This process is unmanaged" and "this service is unmanaged" are different claims**, and on a
+> host running six compose projects the second one needs `docker ps` before it is safe to make.
+
+`/usr/bin/freeswitch -nonat -nf`, pid 82386, started by hand:
+`systemctl is-active freeswitch` → `inactive`, `is-enabled` → `not-found`. **It will not survive a
+reboot**, and rmt1 has already demonstrated (INC-2026-09-09-01, INC-2026-09-10-09) that reboots
+are when this estate breaks. Note that on reboot the *container* returns and the shadow does not —
+so the post-reboot configuration differs from the current one, and whichever behaviour anyone is
+relying on today may not be the behaviour they get.
+
+Its listeners:
+
+| Socket | Note |
+|---|---|
+| `152.53.116.230:8081`, `:8082` | verto, on the **public** IPv4 |
+| `[2a0a:4cc0:c0:3609:…]:8081`, `:8082` | the same on public IPv6 — and **IPv6 is not covered by the ufw rules in INC-2026-09-10-13**, which are v4 CIDRs |
+| `0.0.0.0:8021` | **the ESL control socket** — Event Socket Layer is a remote-control interface for the switch |
+
+It also unknowingly caused the `tpe-agent` false pass: the *container* port 8082 collision was
+Mautic's, but public 8082 is FreeSWITCH's, which is why 8082 looked busy from two directions at
+once.
+
+Port **8081 has three owners on three addresses** on this host — CrowdSec on `127.0.0.1`, the
+managed container on `100.64.0.2`, and the shadow on both public addresses. Any port-based reasoning
+here has to be per-address or it will produce a confident wrong answer.
+
+#### Why nothing was changed
+
+Stopping a live telephony process is an outward-facing change to someone else's production system,
+and here the likely correct action — remove the shadow, keep the container — drops whatever calls
+the shadow currently holds. That is a decision with a maintenance window attached, not a fix to
+apply mid-session. Recorded as a gap for the owner to action.
+
+#### Recommended actions, for whoever owns the PBX
+
+1. **Decide which instance is authoritative.** Almost certainly the container: it is in a repo, it
+   is healthy, and it survives reboot. Then stop the shadow (`kill 82386`) in a window, and confirm
+   registrations and media move to the container rather than assuming they will.
+2. Do **not** simply give the shadow a systemd unit — the earlier version of this entry recommended
+   that, before the container was known about. Making a duplicate durable is worse than leaving it
+   transient.
+3. If verto *is* needed publicly, publish it from the container behind the ingress that already
+   fronts `fusionpbx.tpe`, rather than from a process bound to the public v4 and v6 addresses.
+4. Bind ESL to `127.0.0.1`. A `0.0.0.0` remote-control socket needs a specific justification. At
+   present the only thing keeping it off the internet is the netcup drop-all plus a ufw rule scoped
+   to `172.16.0.0/12` that was itself unmanaged until [INC-2026-09-10-16](#inc-2026-09-10-16).
+5. The estate's *nginx delivery* is the genuinely unowned part — see
+   [INC-2026-09-10-17](#inc-2026-09-10-17). Ansible's `custom_nginx` role runs on this host, so one
+   careless template change still reaches all five vhosts.
+
+---
+
+## INC-2026-09-10-15
+
+### The external firewall SOP, and Terraform, both described a VPN that no longer exists
+
+- **Status:** **RESOLVED (SOP rewritten) / OPEN (Terraform annotated, not corrected)**
+- **Severity:** **High** — following either document would have broken the VPN or public ingress
+- **Discovered:** 2026-09-10, while correcting the records after INC-2026-09-10-13
+- **Hosts:** all three, at the provider layer
+
+The provider firewall layer had **three** descriptions and no automation:
+
+| Source | State |
+|---|---|
+| `docs/TPE_External_Firewall_SOP.md` v1.0 | Every port table written for NetBird |
+| `terraform/main.tf` | Declares an `hcloud_firewall` — **never applied** (no tfstate, no `.terraform/`, no tfvars) |
+| The Hetzner and netcup consoles | Built by hand; contents unknown to this repo |
+
+The SOP prescribed opening UDP 51820, TCP 8090 (management API), TCP 10000 (signal), UDP 3478
+(STUN), UDP 49125–65535 (TURN) and TCP 33080 (relay). **None of those are used by anything.**
+NetBird was replaced by self-hosted Headscale/Tailscale. Meanwhile the SOP never mentioned:
+
+- **41641/udp** — the port the current VPN actually wants;
+- **80/443 on tpe-px1** — which are load-bearing, because Headscale's `server_url` is
+  `https://headscale.thrillingpursuit.org` and it binds `127.0.0.1:8085` behind nginx. **443 is the
+  tailnet enrollment path.** Verified from off-network: `GET /health` → 200 `{"status":"pass"}`.
+
+So the SOP was not merely stale. Its §5.2 said to delete SSH and its §6 "Final Production Ruleset"
+listed six ports, all wrong — an operator executing it faithfully would have opened a useless
+public surface, left the VPN's direct path closed, and had no rule for the ingress that keeps the
+VPN joinable.
+
+#### The measured cost of the stale port, which was not theoretical
+
+`tailscale status` on tpe-px1:
+
+```
+100.64.0.5  jamess-macbook-air   active; direct 41.133.206.140:63509, tx 75431132 rx 11639428
+100.64.0.2  tpe-px1-rmt1         active; relay "nue", tx 7464952 rx 34556088
+```
+
+A laptop behind consumer NAT gets a **direct** path. The two servers do **not** — every byte
+between the control plane and the compute host, including all Komodo Core → Periphery traffic, is
+relayed through Tailscale's public DERP node in Nuremberg. Headscale runs no DERP of its own
+(`derp.server.enabled: false`, public map from `controlplane.tailscale.com`), so this is a live
+third-party dependency on the control plane's own management path. Still end-to-end encrypted, so
+not a confidentiality issue — a latency, throughput and availability one.
+
+The laptop's direct path also proves both providers' firewalls are **stateful**: px1's outbound UDP
+creates return state, so hole-punching succeeds with no inbound rule when both peers participate.
+Server-to-server it evidently does not. **Do not infer from "the VPN works" that 41641 is open.**
+
+#### Terraform is the same class of problem, one layer down
+
+`terraform/main.tf` would, if applied: provision a **fourth server** (`tpe_px1_rmt1` is declared a
+Hetzner `cax41`; rmt1 is a **netcup** VPS), open 51820/udp instead of 41641/udp, and open neither
+80 nor 443. Recorded as `CONSTITUTION.md` V-11 and annotated in-file; correcting or deleting the
+directory is the owner's decision.
+
+#### Fix
+
+- SOP rewritten as **v2.0**: correct addresses, a §0 stating what is and is not codified, the
+  Tailscale/Headscale port set, the DERP-relay finding with the rule to try, per-provider sections,
+  and verification steps that use `tailscale status` and off-network `nc`.
+- `terraform/main.tf` and `terraform/README.md` given explicit do-not-apply banners naming all
+  three defects.
+- The netcup UDP/53 callout and the DNS-resilience gate were **kept verbatim** — they are correct
+  and load-bearing.
+
+#### Lesson
+
+**A migration is not finished when the new thing works; it is finished when nothing still tells you
+how to operate the old thing.** NetBird had been gone for weeks and the estate was healthy, so
+nothing forced these documents to be read — and a procedure is only ever read at the moment it is
+executed, which is the worst moment to discover it is wrong. When you decommission a technology,
+grep the whole repo for its name that day: `netbird`, `51820`, and the old address ranges would
+each have found this in seconds.
+
+---
+
+## INC-2026-09-10-16
+
+### The `ufw` role resets before it asserts, and would have dropped every phone call
+
+- **Status:** **RESOLVED 2026-09-10** — the four rules are now in the role
+- **Severity:** **High** — a total telephony outage caused by a *successful* Ansible run
+- **Discovered:** 2026-09-10, while verifying the 80/443 tightening on all three hosts
+- **Hosts:** tpe-px1-rmt1
+
+`roles/ufw/tasks/main.yml` begins with `ufw: state: reset`. This is deliberate and right — it makes
+the role authoritative, so the firewall is exactly what the repo says. The hidden second contract is
+that **the role must then contain every rule the host needs, not merely every rule this repo cares
+about.**
+
+`ufw status` on rmt1 showed four rules present in neither this repo nor `tpe-control`:
+
+| Rule | Source | Belongs to |
+|---|---|---|
+| `8021/tcp` | `172.16.0.0/12` — the Docker bridge range, not the tailnet | FusionPBX ESL |
+| `5060/udp` | `100.64.0.0/10` | SIP signalling |
+| `5060/tcp` | `100.64.0.0/10` | SIP signalling |
+| `16384:32768/udp` | `100.64.0.0/10` | RTP media |
+
+The next `deploy.yml` run deletes all four. SIP and RTP blocked means no calls connect and no audio
+flows — and `ansible-playbook` would have reported `failed=0`, every task green. **Nothing would
+have looked wrong.** Note also that the ESL rule is the only thing keeping FreeSWITCH's
+`0.0.0.0:8021` control socket off the public interface at the OS layer
+([INC-2026-09-10-14](#inc-2026-09-10-14)); removing it widens a remote-control interface.
+
+#### Fix
+
+The four rules are transcribed into the role verbatim, scoped to `groups['compute']`, with the
+reset's new contract documented at the top of the file. Adoption for safety only — nobody in this
+repo chose those values, and codifying a rule is not endorsing it.
+
+#### Two side findings from the same sweep
+
+- **The 80/443 tightening is in the repo but not on any host.** All three still show
+  `80/tcp ALLOW Anywhere` and `443/tcp ALLOW Anywhere`. px1 is supposed to, so px1's output proves
+  nothing either way; rmt1 and dbx1 confirm the change is undeployed. INC-2026-09-10-13 closes when
+  a deploy has run, not now.
+- **ufw's IPv6 handling is asymmetric.** Bare port rules are mirrored to v6 automatically
+  (`80/tcp (v6)`, `22/tcp (v6)` are present); rules **scoped to a v4 CIDR are v4-only** — `53/tcp`
+  and `19999/tcp` from `100.64.0.0/10` have no v6 counterpart. A service listening on both families
+  is protected on one. Prefer a loopback or VPN bind over a CIDR-scoped rule.
+
+#### Lesson
+
+**Idempotent and safe are different properties.** A destructive-by-design role converges the host
+to the repo's model of it; if that model is incomplete, convergence *is* the outage, and every
+signal you have says success. Before editing such a role, read the live state on every host in its
+group and reconcile. And per `CONSTITUTION.md` Article 8's corollary: the hand-added rules were not
+sloppiness — they were someone doing necessary work in the only place available to them. That the
+repo does not own the telephony estate is the real defect.
+
+---
+
+## INC-2026-09-10-17
+
+### Five stacks, one pattern: every stack repo ships an nginx vhost, and every one is hand-copied and hand-corrected
+
+- **Status:** **RESOLVED for `tpe-control`** (include shim + path unit). **OPEN for the other four**,
+  blocked on a one-line fix in repos this project does not own.
+- **Severity:** Medium — no outage, but it is the mechanism behind three separate misdiagnoses
+- **Discovered:** 2026-09-10, while verifying that the nginx shim had not disturbed the other vhosts
+- **Hosts:** tpe-px1-rmt1
+
+`/opt/stacks/` holds **five** Komodo-deployed clones, not one. This was invisible for the whole
+investigation because every command that would have shown it was aimed at `tpe-control`:
+
+| Clone | Compose project | Containers | `.tpe` vhost(s) |
+|---|---|---|---|
+| `tpe-control` | `control-stack` | apisix, airflow ×2, camel, etcd, kafka, schema-registry, superset | `apisix`, `airflow`, `superset`, `camel`, `kafka`, `schema-registry` |
+| `tpe-support` | `support-stack` | fusionpbx, freeswitch | `fusionpbx` |
+| `tpe-admin` | `admin-stack` | vikunja, roundcube | `admin`, `mail` |
+| `tpe-marketing` | `marketing-stack` | mautic, mautic-cron | `mautic` |
+| `tpe-storage` | `storage-stack` | pydio-cells | `files` |
+| `control` | — | none, ever | — (the dead Ansible copy, now deleted) |
+
+**So `admin`, `files`, `fusionpbx`, `mail` and `mautic` were never unmanaged services.** Each stack
+repo ships its own vhost as `<name>.tpe.nginx.conf` at the repo root. What is unmanaged is the
+**delivery**: nothing installs them, because Komodo Periphery runs as a container and cannot reload
+the host's nginx. Someone has been copying each file into `/etc/nginx/conf.d/<name>.conf` by hand.
+The mtimes are the fingerprint — 2026-08-16 (`files`), 08-24 (`admin`, `mail`), 08-30 (`mautic`),
+09-03 (`fusionpbx`) — five separate manual events over six weeks.
+
+#### Every hand-copy makes the identical correction
+
+Diffing all five deployed files against their repo sources produces exactly one hunk each:
+
+```
+< ssl_certificate     /etc/ssl/certs/<name>.tpe.crt;              # repo: file does not exist
+< ssl_certificate_key /etc/ssl/private/<name>.tpe.key;
+> ssl_certificate     /etc/ssl/tpe-internal/tpe-internal.crt;     # host: the real shared cert
+> ssl_certificate_key /etc/ssl/tpe-internal/tpe-internal.key;
+```
+
+Five repos independently assume a per-vhost certificate that nothing issues. The deployed versions
+point at the shared self-signed `CN=tpe.internal` cert that `roles/custom_nginx` actually creates.
+**The hand-edits are correct; all five repos are wrong.**
+
+That is the third occurrence of this inversion: the `tpe-internal.conf` upstreams
+([7b, retracted](#inc-2026-09-10-07)), the ufw telephony rules
+([INC-2026-09-10-16](#inc-2026-09-10-16)), and now these. In all three the hand-edit was the truth
+and the checked-in version was the fiction.
+
+#### Why the shim was not simply widened
+
+The obvious generalisation is `include /opt/stacks/*/*.tpe.nginx.conf;`. It would make nginx read the
+**repo** versions, whose certificate files do not exist, so `nginx -t` fails, the path unit's
+`nginx -t && systemctl reload nginx` guard refuses the reload, and the vhosts quietly stop tracking
+their repos while appearing configured. The guard catching this is a good sign for the design; it is
+not a reason to trigger it.
+
+#### Fix
+
+- `tpe-control`: done — `/etc/nginx/conf.d/00-tpe-control.conf` includes
+  `/opt/stacks/tpe-control/nginx/conf.d/*.conf`, with a systemd path unit running
+  `nginx -t && systemctl reload nginx` on change.
+- The other four: for the owner, in this order — (1) change the `ssl_certificate` pair in each repo
+  to the shared cert, which is behaviour-neutral because it matches what is already deployed;
+  (2) widen the shim and delete the five hand-copies in the *same* change, since leaving both gives
+  nginx duplicate `server_name` blocks; (3) optionally move each vhost into a `nginx/conf.d/`
+  subdirectory so one glob covers every stack.
+
+#### Also observed while probing
+
+`files.tpe` returns **503** from px1 (`admin` 200, `mail` 200, `fusionpbx` 302, `mautic` 302).
+`tpe-pydio-cells` is `Up 9 hours` with no healthcheck, so nginx is reaching a container that is
+running but not serving. Pre-existing, in someone else's stack, and nothing in this session touched
+it — recorded so it is not later attributed to the nginx work.
+
+#### Lesson
+
+**The pattern was already there to be copied.** `tpe-control` looked like a unique problem needing a
+bespoke mechanism; it was the fifth instance of one problem the estate had been absorbing by hand for
+six weeks. Two habits would have caught it on day one: run `docker ps` and read the *whole* output
+rather than grepping for what you expect, and run `ls /opt/stacks/` before concluding anything about
+what deploys there. When you find yourself designing a mechanism for one artefact, check whether its
+siblings need the same thing — and when five independent repos are wrong in the same place, the
+defect is in a shared assumption, not in five repos.
+
+---
+
+## Known-failing, pre-existing, not yet investigated
+
+Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
+and are unrelated to DNS.
+
+- **Netdata unreachable** on `100.64.0.1:19999`. The port is bound per `ss`, ufw permits
+  `100.64.0.0/10`, yet `http_code 000` is returned from tpe-px1 itself *and* from rmt1 — while
+  loopback returns 200. Netdata's own `allow connections from` ACL remains the likeliest
+  explanation and is still unconfirmed. Two things it is **not**: ufw (see
+  INC-2026-09-10-03's corollary — ufw cannot see this traffic), and the bind address (it *is*
+  listening on `100.64.0.1:19999`; a 000 from a bound port is an application-level refusal).
+- ~~**`tpe-agent` container absent** on rmt1 … managed by Komodo via `stacks/control/compose.yml`~~
+  — **superseded.** The container was absent because the *image* was absent while the build
+  sentinel said otherwise, and it was never Komodo's to manage. Fully diagnosed as
+  [INC-2026-09-10-11](#inc-2026-09-10-11); `stacks/control/` no longer exists.
+- **`postgres` pg_hba template is dead config** — mounted at a path postgres never reads.
+  The intended VPN-only database restriction is therefore **not enforced**. Fixing the
+  mount path will break every existing client, so it needs planning rather than a patch.
+- **`files.tpe` returns 503.** `tpe-pydio-cells` (`storage-stack`) is `Up` with no healthcheck, so
+  nginx is proxying to a container that runs but does not serve. In someone else's stack; not
+  touched. See [INC-2026-09-10-17](#inc-2026-09-10-17).
+- `hetzner_internal_ip` is set on the netcup box and is read by nothing.
+- `scripts/netbird-bootstrap.sh` is dead code from the pre-Headscale era.
+- ~~`docs/TPE_External_Firewall_SOP.md` §5.1 and §5.3 contain stale NetBird-era addresses~~ —
+  **resolved 2026-09-10.** Rewritten as v2.0; the problem was larger than the addresses. Every
+  port table described NetBird (51820, 8090, 10000, 3478, 33080, 49125–65535) and none mentioned
+  Tailscale's 41641/udp or the 80/443 that tpe-px1 genuinely requires, so following the SOP would
+  have left six useless ports open and closed the one that matters. See
+  [INC-2026-09-10-15](#inc-2026-09-10-15).
+- Deprecation warnings: `apt_repository` in the `tailscale` role.
+
+---
+
+## Not a fault — known benign churn
+
+Things that report `changed` on every run and are **correct**. Do not "fix" these.
+
+- **`common : Harden SSH configuration` on tpe-dbx1.** The role sets
+  `AllowTcpForwarding yes`; `ansible/playbooks/tpe-dbx1.yml` then re-applies
+  `AllowTcpForwarding no` in `post_tasks`. This is deliberate and documented at
+  `ansible/README.md` — setting it during the role breaks Ansible's own sftp file
+  transfer mid-play, so it is deferred until after all file copies complete. tpe-px1
+  keeps it enabled for VS Code Remote SSH. Net effect: two tasks report changed on every
+  dbx1 run, forever.
+- **`ufw : Reset UFW to clean state`** — always changed, by design.
+- **`komodo_periphery : Pull and start Komodo Periphery`** — `pull: always`.
+- **`custom_nginx : Remove any conflicting default nginx configs`** — deletes
+  `/etc/nginx/conf.d/tpe-px1.conf` immediately before the template rewrites it.
+- **`common : Set timezone`** on tpe-px1 and rmt1 — `Etc/UTC` → `UTC`, cosmetic
+  non-idempotence, pre-existing.
+- **`common : Install base packages`** — installs `dnsutils`, added for the DNS work;
+  will settle after one real run.
+
+---
+
+## Change record
+
+| Date | Ref | Scope |
+|---|---|---|
+| 2026-09-09 | `d0e6782` | INC-2026-09-09-01, -02, -05: `dns_client` role, health-check DNS + node checks, `hosts.yml` SSH key, firewall SOP, README. 24 files, +1788/−116. |
+| 2026-09-10 | **uncommitted** | INC-2026-09-10-03, -04a: `network_mode: host` on Periphery, `ports:` removed, healthcheck rewritten. |
+| 2026-09-10 | **uncommitted** | INC-2026-09-10-09: `qemu-user-static` + `systemd-binfmt` in the `docker` role. |
+| 2026-09-10 | **uncommitted** | INC-2026-09-10-04c/d, -06, -07: four `check_mode` fixes, nginx WebSocket restoration, `my.cnf` templating, widened ingress checks, this log. |
+
+Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
+applied to a live host by a real playbook run — every run during that work was `--check`.
+Confirm with `git status` before assuming a fix is deployed.

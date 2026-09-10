@@ -25,6 +25,10 @@ Company No. 15624052 | Incorporated in England and Wales
 15. [Troubleshooting](#15-troubleshooting)
 16. [Future Expansion](#16-future-expansion)
 
+**Debugging a live fault?** Start with [`INCIDENT_LOG.md`](INCIDENT_LOG.md), not section 15.
+Grep it for the literal error string first — it carries a symptom index, and several faults
+recorded there were diagnosed once, forgotten, and then rediscovered during an outage.
+
 ---
 
 ## 1. Executive Overview
@@ -107,9 +111,9 @@ graph TB
 
         subgraph PX1RMT["tpe-px1-rmt1 — Compute (100.64.0.2)"]
             KomodoP["Komodo Periphery\n:8120"]
-            TPEAgent["TPE Agent\n:8082"]
+            TPEAgent["TPE Agent\n:8083 (loopback)"]
             NetdataParent["Netdata\nstreaming parent\n:19999"]
-            Stacks["Application Stacks\nAPISIX · Airflow\nSuperset · Camel · Kafka"]
+            Stacks["Application Stacks\nAPISIX · Airflow · Superset\nCamel · Kafka · Schema Registry\n(tpe-control repo, not this one)"]
         end
 
         subgraph DBX1["tpe-dbx1 — Database (100.64.0.3)"]
@@ -391,11 +395,19 @@ sops ansible/vars/vault.yml
 # Set vault_komodo_api_key and vault_komodo_api_secret
 ```
 
-8. Redeploy tpe-px1-rmt1 to inject the keys into the tpe-agent:
+8. Re-render the agent's `.env` to inject the keys. The role is tagged, so this does not need a
+   full host redeploy:
 
 ```bash
-make deploy PLAYBOOK=tpe-px1-rmt1.yml
+cd ansible
+ansible-playbook playbooks/tpe-px1-rmt1.yml --tags tpe_agent
 ```
+
+> The agent is a **future project** — a control surface intended to manage stacks, which is why it
+> lives in this repo rather than the control stack. What exists today is the Spring Boot skeleton
+> plus Docker/Komodo/Netdata proxy endpoints. See `docs/CONTROL_PANEL.md` for its actual state, and
+> note it binds `127.0.0.1:8083` (not 8082 — `tpe-mautic` took that port; see
+> [INCIDENT_LOG.md](INCIDENT_LOG.md) INC-2026-09-10-11).
 
 **Register the control stack:**
 
@@ -552,13 +564,44 @@ docker exec headscale headscale nodes delete --identifier <ID>
 | **Airflow** | `airflow.tpe` | — | Workflow scheduler | Airflow credentials | Yes |
 | **Superset** | `superset.tpe` | — | Business intelligence | Superset credentials | Yes |
 | **Camel** | `camel.tpe` | — | Integration platform | Internal | Yes |
-| **Kafka** | `kafka.tpe:9092` | — | Message broker | TLS client certs | Yes — TCP only |
+| **Schema Registry** | `schema-registry.tpe` | — | Confluent Schema Registry | None (VPN-only access) | Yes |
+| **Kafka** | `kafka.tpe:9092` | — | Message broker | PLAINTEXT — no client certs | Yes — TCP only |
 | **PostgreSQL direct** | `db.tpe:5432` | — | Primary database (admin only) | `vault_pg_superuser` | Yes |
 | **pgBouncer** | `db.tpe:6432` | — | Connection pooler (apps) | `vault_pg_app_user` | Yes |
 | **MySQL** | `db.tpe:3306` | — | MySQL database | `vault_mysql_app_user` | Yes — TCP only |
 | **Redis** | `redis.tpe:6379` | — | Cache / session | `vault_redis_password` | Yes — TCP only |
 
-> Services marked "Not deployed by default" (APISIX, Airflow, Superset, Camel, Kafka) have DNS and nginx vhosts reserved but no running containers. Deploy them via Komodo stacks when needed.
+### Who owns which of the above
+
+Ownership was genuinely ambiguous until 2026-09-10 — this repo carried a full second copy of the
+control stack that was never deployed, while a different repo ran the real one. Both were being
+maintained. The split is now:
+
+| Rows | Owned by | Deployed by |
+|---|---|---|
+| Headscale, Authentik, Komodo Core, Technitium DNS, Netdata, PostgreSQL, pgBouncer, MySQL, Redis | **this repo** | Ansible |
+| TPE Agent | **this repo** (`roles/tpe_agent`) | Ansible → `/opt/tpe-agent` |
+| APISIX, Airflow, Superset, Camel, Schema Registry, Kafka | **`Gitjames181/tpe-control`** | Komodo Resource Sync → `/opt/stacks/tpe-control` |
+
+This repo still owns the *host* those last six run on — Docker, the nginx package, ufw, the VPN,
+and every `.tpe` DNS record above — but not their compose definitions and not their vhost
+content. `stacks/control/` and the five control-stack vhosts in
+`roles/custom_nginx/templates/tpe-internal.conf.j2` were deleted; do not recreate them.
+
+> **Correction.** This section previously said APISIX, Airflow, Superset, Camel and Kafka were
+> "not deployed by default … no running containers", while `ansible/README.md` simultaneously
+> documented them as deployed with an image/port table. Both were wrong. They *are* deployed and
+> running on `tpe-px1-rmt1` (`100.64.0.2`), from the `tpe-control` repo via Komodo. As of
+> 2026-09-10 Kafka, Schema Registry, etcd and Superset are healthy; Airflow cannot authenticate
+> to Postgres and APISIX serves correctly but has no routes provisioned, so `apisix.tpe/` 404s.
+> See `INCIDENT_LOG.md` and that repo's `CLAUDE.md`.
+
+> **TPE Agent is a future project, deliberately half-built.** It is intended to manage stacks —
+> a control surface for the tech stack itself, which is why it is *not* part of the control
+> stack. Today it exposes only Spring Boot's `/actuator/health` on `127.0.0.1:8083`. Its vhost
+> pointed at `127.0.0.1:8082` for six weeks after `tpe-mautic` took that port, so
+> `tpe-agent.tpe` answered with the Mautic dashboard and every health check passed. See
+> `docs/CONTROL_PANEL.md`.
 
 ---
 

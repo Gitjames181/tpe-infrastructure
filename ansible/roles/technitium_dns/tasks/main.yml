@@ -24,6 +24,11 @@
     state: present
     pull: missing
 
+# check_mode: false — this only reads a session token, it changes nothing. Ansible
+# skips `uri` under --check, which left technitium_login without a .json and made
+# the set_fact below fail with "object of type 'dict' has no attribute 'json'",
+# aborting every `--check` run of deploy.yml before it reached komodo_core or
+# dns_client. A check run that cannot complete is not a safety net.
 - name: Wait for Technitium API to be ready
   uri:
     url: "http://localhost:5380/api/user/login"
@@ -37,6 +42,7 @@
   until: technitium_login.json.status == "ok"
   retries: 12
   delay: 5
+  check_mode: false
 
 - name: Set Technitium session token
   set_fact:

@@ -1,9 +1,24 @@
 ---
 # =============================================================================
 # PLAYBOOK: tpe-px1-rmt1.yml
-# Compute / Runtime — Komodo Periphery, Docker, Control Stack host
+# Compute / Runtime — Docker, Komodo Periphery, internal ingress, tpe-agent.
 # Connects via public IP (ansible_host in inventory). vpn_ip fact is used
 # only for config templates and firewall rules, not as the SSH target.
+#
+# NOT the control stack. Kafka, Schema Registry, APISIX, etcd, Airflow, Superset
+# and Camel live in the tpe-control repo (git@github.com:Gitjames181/tpe-control.git)
+# and are deployed by Komodo Periphery from git — Ansible does not define them.
+#
+# This playbook used to also write /opt/stacks/control/{compose.yml,.env} from
+# stacks/control/, a second and by then long-dead definition of the same stack. It had
+# drifted badly (bitnami/etcd delisted upstream, an invalid Kafka CLUSTER_ID, no
+# superset-init, a duplicate Authentik sharing the live one's database, 127.0.0.1
+# bindings the running stack had moved off) and every run rewrote it, while Komodo ran
+# something else entirely from git. See INCIDENT_LOG.md INC-2026-09-10-07.
+#
+# What Ansible still owns on this host: the OS, Docker, ufw, the nginx package plus the
+# include shim that pulls in tpe-control's vhosts, DNS client config, Periphery itself,
+# and tpe-agent (infrastructure tooling, not an application — see roles/tpe_agent).
 #
 # Usage:
 #   ansible-playbook playbooks/tpe-px1-rmt1.yml
@@ -27,7 +42,11 @@
     - netdata
     - docker
     - custom_nginx
-    - tpe_agent
+    # Tagged so credentials can be re-rendered on their own. The agent's .env carries the
+    # Komodo API keypair, which is empty until Komodo Core has been through first login, so
+    # a targeted re-run is a normal part of bring-up rather than an exception.
+    - role: tpe_agent
+      tags: [tpe_agent]
     - komodo_periphery
     # Detects and proves this host's provider resolvers, then writes resolv.conf.
     # Critical here: netcup blackholes UDP/53 to third parties, which is what
@@ -36,31 +55,15 @@
       tags: [dns_client, dns]
 
   tasks:
-    - name: Create control stack directory
+    # One-shot cleanup of the dead Ansible-managed copy of the control stack. Verified
+    # 2026-09-10: the directory was untouched since 2026-07-28 and no control_* Docker
+    # volumes exist — only control-stack_*, belonging to the live Komodo project. Nothing
+    # ever ran from here, so there is no data to lose. Safe to delete this task once every
+    # host has been through a run.
+    - name: Remove dead Ansible-managed control stack directory
       file:
         path: /opt/stacks/control
-        state: directory
-        mode: '0750'
-
-    - name: Deploy control stack environment file
-      template:
-        src: ../../stacks/control/.env.j2
-        dest: /opt/stacks/control/.env
-        mode: '0600'
-
-    - name: Deploy control stack compose file
-      copy:
-        src: ../../stacks/control/compose.yml
-        dest: /opt/stacks/control/compose.yml
-        mode: '0640'
-
-    - name: Start tpe-agent container
-      community.docker.docker_compose_v2:
-        project_src: /opt/stacks/control
-        services:
-          - tpe-agent
-        state: present
-        pull: never
+        state: absent
 
   post_tasks:
     - name: Flush handlers

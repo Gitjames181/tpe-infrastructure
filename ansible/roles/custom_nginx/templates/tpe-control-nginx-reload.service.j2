@@ -1,0 +1,13 @@
+[Unit]
+Description=Validate and reload nginx after a tpe-control vhost change
+Documentation=https://github.com/Gitjames181/tpe-control/blob/main/nginx/README.md
+After=network.target
+
+[Service]
+Type=oneshot
+# `nginx -t &&` is load-bearing, not defensive habit. A bad vhost pushed to the repo would
+# otherwise be reloaded straight into a live nginx that also fronts the FusionPBX and
+# Mautic estate (admin/files/fusionpbx/mail/mautic). If validation fails the reload is
+# skipped, nginx keeps serving its last good config, and the failure is visible in
+# `systemctl status tpe-control-nginx-reload.service` and the journal.
+ExecStart=/bin/sh -c '{{ custom_nginx_nginx_binary }} -t && systemctl reload {{ custom_nginx_service_name }}'

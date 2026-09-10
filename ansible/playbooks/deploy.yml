@@ -7,7 +7,9 @@
 #   1. headscale-server.yml   — deploy Headscale on tpe-px1, create auth keys
 #   2. tailscale-enrol.yml    — enrol all servers into Headscale VPN (serial)
 #   3. tpe-px1.yml            — common + Authentik, nginx, Technitium DNS, Komodo Core
-#   4. tpe-px1-rmt1.yml       — common + Komodo Periphery, tpe-agent, control stack
+#   4. tpe-px1-rmt1.yml       — common + Komodo Periphery, nginx include shim, tpe-agent
+#                               (NOT the control stack — that is deployed by Komodo from the
+#                                tpe-control repo. See INCIDENT_LOG.md INC-2026-09-10-10.)
 #   5. tpe-dbx1.yml           — common + Postgres, Redis, pgBouncer, WAL-G
 #
 # Note: bootstrap.yml is a standalone runbook for fresh server provisioning only.

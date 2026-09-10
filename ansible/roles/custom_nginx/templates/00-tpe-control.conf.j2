@@ -1,0 +1,46 @@
+# Bridge between Ansible-managed nginx and the GitOps-managed control stack.
+#
+# Ansible owns THIS FILE ONLY. The vhosts it pulls in live in the tpe-control repo
+# (git@github.com:Gitjames181/tpe-control.git) under nginx/conf.d/, cloned to
+# {{ custom_nginx_tpe_control_dir }} by Komodo Periphery. Never add a server block here
+# and never copy one back into this role — that duplication is precisely what caused
+# INC-2026-09-10-07.
+#
+# Named 00- so it is included first: nginx processes /etc/nginx/conf.d/*.conf in glob
+# order, and the map below must be in scope before the vhosts that reference it.
+
+# Shared WebSocket upgrade map. This has to be declared exactly once in http context, and
+# the control stack's own nginx.conf (which declares it) is deliberately NOT installed —
+# it would clobber /etc/nginx/nginx.conf and drop the load_module lines for brotli,
+# headers-more, modsecurity and image-filter that the bespoke tpe-nginx package needs.
+# So the map is defined here instead, and tpe-control/nginx/README.md records that as a
+# contract. Without it, `nginx -t` fails with "unknown $connection_upgrade".
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# Not a wildcard failure: if the clone is missing or empty, nginx starts fine and the
+# .tpe control-stack vhosts simply do not exist. `include` with a glob that matches
+# nothing is not an error in nginx.
+include {{ custom_nginx_tpe_control_dir }}/nginx/conf.d/*.conf;
+
+# ── Why this covers ONE stack when there are five ─────────────────────────────────────────
+#
+# /opt/stacks/ holds five Komodo-deployed clones: tpe-control, tpe-support, tpe-admin,
+# tpe-marketing, tpe-storage. Each ships its own vhost, and the other four are still being
+# hand-copied into /etc/nginx/conf.d/ — which is the exact problem this shim exists to end.
+# So the obvious generalisation looks right:
+#
+#     include /opt/stacks/*/*.tpe.nginx.conf;      # <-- DO NOT ADD THIS YET
+#
+# It would break them. All four repo copies reference /etc/ssl/certs/<name>.tpe.crt, a
+# per-vhost certificate that nothing in this estate issues; the deployed hand-copies were
+# each corrected to the shared /etc/ssl/tpe-internal/tpe-internal.{crt,key}. Including the
+# repo versions makes `nginx -t` fail on a missing file, the reload watcher correctly
+# refuses to reload, and those vhosts silently stop tracking their repos.
+#
+# Prerequisite: fix the ssl_certificate pair in each of the four repos (behaviour-neutral —
+# it only adopts what is already live), THEN widen this glob and delete the five hand-copies
+# in the same change. Leaving both in place gives nginx duplicate server_name blocks.
+# Full detail: INCIDENT_LOG.md INC-2026-09-10-17, CONSTITUTION.md V-12.

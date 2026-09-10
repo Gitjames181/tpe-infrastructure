@@ -41,6 +41,9 @@
     state: present
     pull: missing
 
+# check_mode: false — a read-only ping, same reasoning as the redis role's
+# "Verify Redis is responding". Lets --check actually confirm readiness instead of
+# retrying against an empty result.
 - name: Wait for MySQL to be healthy
   command: >
     docker exec mysql mysqladmin ping -h localhost
@@ -50,6 +53,7 @@
   retries: 20
   delay: 5
   changed_when: false
+  check_mode: false
   no_log: true
 
 - name: Create MySQL application user

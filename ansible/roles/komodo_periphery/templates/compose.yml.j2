@@ -7,6 +7,26 @@ services:
     image: moghtech/komodo-periphery:latest
     container_name: komodo-periphery
     restart: unless-stopped
+    # Published on the VPN address only, never 0.0.0.0 — Periphery is a remote-exec agent
+    # with the Docker socket mounted, so its port is as sensitive as SSH.
+    #
+    # This was `network_mode: host` between 2026-09-10 and now, as a workaround: Docker
+    # DNATs Core's traffic to the bridge, which reclassifies it as *forwarded*, so
+    # tailscale marked it (ts-forward, on ingress via tailscale0) and MASQUERADEd it
+    # (ts-postrouting, installed because --snat-subnet-routes defaults on). Periphery then
+    # saw the bridge gateway rather than Core's VPN IP and 401d every request against
+    # allowed_ips (INC-2026-09-10-03).
+    #
+    # The published port is safe again because the *cause* is now fixed rather than
+    # side-stepped: the tailscale role enforces `tailscale set --snat-subnet-routes=false`
+    # on every run (roles/tailscale/tasks/main.yml), which is what preserves the source IP.
+    # No host here advertises subnet routes, so that MASQUERADE had no purpose. Verified
+    # with a probe pair in APISIX's access log: 10.10.0.1 before, 100.64.0.1 after.
+    #
+    # If Periphery ever starts 401ing Core again, check `tailscale debug prefs` for
+    # "NoSNAT": true FIRST — the pref is persisted and a stale one reappears at boot.
+    ports:
+      - "{{ vpn_ip }}:8120:8120"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/proc
@@ -16,10 +36,13 @@ services:
       PERIPHERY_CORE_URL: http://{{ hostvars[groups['control'][0]]['vpn_ip'] }}:9120
       PERIPHERY_ALLOWED_IPS: {{ hostvars[groups['control'][0]]['vpn_ip'] }}
       PERIPHERY_REPO_DIR: /opt/stacks
-    ports:
-      - "{{ vpn_ip }}:8120:8120"
     healthcheck:
-      test: ["CMD-SHELL", "curl -sk https://localhost:8120/ | grep -q 'not allowed'"]
+      # Must prove Periphery *answers*, not that it rejects its caller. The previous test
+      # grepped for 'not allowed', so the container reported healthy precisely because it
+      # was 401ing Core — the outage was invisible. A local probe still gets 401 (127.0.0.1
+      # is not in allowed_ips), so this only asserts liveness; curl exits non-zero if the
+      # TLS/HTTP exchange never completes. The Core -> Periphery path is not checked here.
+      test: ["CMD-SHELL", "curl -sk -o /dev/null https://localhost:8120/"]
       interval: 30s
       timeout: 10s
       retries: 5

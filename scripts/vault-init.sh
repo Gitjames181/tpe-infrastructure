@@ -67,13 +67,27 @@ vault_s3_secret_key: "CHANGE_ME"
 # Technitium DNS
 vault_technitium_admin_password: "$(gen_hex 16)"
 
-# Airflow (control stack)
+# ── Airflow / Superset — NO LONGER READ BY ANSIBLE ──────────────────────────────────
+#
+# Nothing in this repo consumes these any more. They fed stacks/control/.env.j2, which
+# rendered /opt/stacks/control/.env — a file belonging to a control-stack copy that never
+# ran and has now been deleted. The live stack is deployed by Komodo from the tpe-control
+# repo and takes its environment from Komodo's own secret store.
+#
+# Having the same secret in three places (here, Komodo, and tpe-control's SOPS file) is
+# precisely why airflow is down: it authenticates to postgres on tpe-dbx1 with whatever
+# Komodo holds, and that value has drifted from the role's actual password. See
+# tpe-control/secrets/README.md for the single-store decision.
+#
+# They are retained rather than deleted ONLY as the offline record needed to reconcile
+# that password. Delete this whole block once airflow authenticates successfully and the
+# working value is in Komodo — at that point these are stale copies of a live credential,
+# which is worse than absent.
 vault_airflow_db_password: "$(gen_hex 20)"
 vault_airflow_admin_password: "$(gen_hex 16)"
 vault_airflow_secret_key: "$(gen_hex 32)"
 vault_airflow_fernet_key: "$(python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" 2>/dev/null || gen_b64 32)"
 
-# Superset (control stack)
 vault_superset_db_password: "$(gen_hex 20)"
 vault_superset_secret_key: "$(gen_hex 32)"
 EOF

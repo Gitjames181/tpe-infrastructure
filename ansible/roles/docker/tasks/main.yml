@@ -44,6 +44,45 @@
     update_cache: true
   when: not ansible_check_mode
 
+# tpe-px1-rmt1 is aarch64, but the control stack's `camel` service pins
+# apache/camel-jbang, which upstream publishes as an amd64-only single-arch
+# manifest on every tag — there is no arm64 build to switch to. Its compose
+# entry therefore sets `platform: linux/amd64` and relies on binfmt emulation.
+#
+# That compose entry is NOT in this repo: it lives in the tpe-control repo
+# (git@github.com:Gitjames181/tpe-control.git), which Komodo deploys from git. This
+# repo's own copy of the stack asserted `platform:` in a comment while not actually
+# setting it, and has been deleted. The host-side half of the arrangement — registering
+# the amd64 binfmt handler — is genuinely Ansible's, because it is kernel state, so it
+# stays here. If camel is ever dropped from that stack, this task becomes dead weight.
+#
+# Install the *package* rather than running `tonistiigi/binfmt --install amd64`.
+# The package ships /usr/lib/binfmt.d/qemu-*.conf, which systemd-binfmt.service
+# re-registers on every boot; the container method writes handlers straight into
+# the kernel and is silently lost on reboot. That is exactly what happened on
+# 2026-09-09 — camel crash-looped 300+ times with "exec format error" because
+# the hand-run registration did not survive the restart.
+- name: Install QEMU user-mode emulation for foreign-arch containers (arm64 only)
+  apt:
+    name: qemu-user-static
+    state: present
+    update_cache: true
+  register: qemu_user_static
+  when:
+    - ansible_architecture == 'aarch64'
+    - not ansible_check_mode
+
+# systemd-binfmt is a static oneshot, so it cannot be enabled — it is pulled in
+# at boot. Re-run it here only when the package changed, to register the
+# handlers immediately instead of waiting for the next reboot.
+- name: Register binfmt handlers immediately
+  systemd:
+    name: systemd-binfmt
+    state: restarted
+  when:
+    - ansible_architecture == 'aarch64'
+    - qemu_user_static.changed | default(false)
+
 - name: Deploy Docker daemon config
   copy:
     dest: /etc/docker/daemon.json

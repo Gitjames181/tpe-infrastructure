@@ -6,15 +6,27 @@ technitium_dns_records:
   - { name: komodo,    ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
   - { name: dns,       ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
   - { name: headscale, ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
-  # Compute / runtime (tpe-px1-rmt1)
-  - { name: kafka,     ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
-  - { name: apisix,    ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
-  - { name: airflow,   ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
-  - { name: superset,  ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # Authentik runs on the control plane. It was listed under compute below, which read as
+  # though it lived on rmt1 — the target IP was always right, only the grouping was wrong.
   - { name: authentik, ip: "{{ hostvars[groups['control'][0]]['vpn_ip'] }}" }
-  - { name: camel,     ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
-  - { name: tpe-agent, ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
-  - { name: netdata,   ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # Compute / runtime (tpe-px1-rmt1)
+  #
+  # DNS for .tpe stays Ansible's job even though most of the vhosts below are now served
+  # from the tpe-control repo — Technitium is control-plane infrastructure, not part of an
+  # application stack. Adding a vhost there without a record here leaves it unreachable by
+  # name, which is exactly what had happened to schema-registry.
+  #
+  # kafka is not a vhost in the usual sense: the record exists so that Kafka's advertised
+  # EXTERNAL listener (PLAINTEXT://kafka.tpe:9092) resolves for tailnet clients.
+  - { name: kafka,           ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: apisix,          ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: airflow,         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: superset,        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: camel,           ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: schema-registry, ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # tpe-agent is Ansible's own (roles/tpe_agent), not control stack.
+  - { name: tpe-agent,       ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: netdata,         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # Database (tpe-dbx1)
   - { name: db,        ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }
   - { name: redis,     ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }

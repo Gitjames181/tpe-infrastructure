@@ -139,6 +139,40 @@ check "Netdata VPN reachable"   "$SSH root@$PX1 'curl -sf http://100.64.0.1:1999
 check "Public Headscale HTTPS"  "curl -sf https://$CONTROL_NAME/health"
 check "nginx .tpe ingress"      "$SSH root@$PX1 'curl -sk https://komodo.tpe/ -o /dev/null'"
 check "TPE Agent healthy"       "$SSH root@$PX1RMT 'docker ps --filter name=tpe-agent --format {{.Status}} | grep -q healthy'"
+
+# The ingress check above only ever exercised komodo.tpe, which nginx serves on
+# tpe-px1. Every .tpe vhost proxying to a service on tpe-px1-rmt1 went untested,
+# and several were returning 502 unnoticed.
+#
+# "Answered" means nginx reached its upstream and got an HTTP response. 401/403/404
+# all count — the service is alive and simply declined this unauthenticated GET.
+# 502/503/504 mean the upstream is down. 000 means curl got no HTTP response at
+# all (DNS, TLS or connection failure), which must NOT be treated as a pass —
+# checking only for "not 502" silently passes on a total failure.
+ingress_answered() {
+  local vhost=$1 code
+  code=$($SSH root@"$PX1" "curl -sk -o /dev/null -w '%{http_code}' --max-time 8 https://$vhost.tpe/" 2>/dev/null)
+  case "$code" in
+    000|""|502|503|504) echo "$vhost.tpe -> ${code:-no response}" >&2; return 1 ;;
+    *) return 0 ;;
+  esac
+}
+for vhost in apisix airflow superset camel schema-registry netdata kafka; do
+  check "ingress $vhost.tpe answers" "ingress_answered $vhost"
+done
+
+# tpe-agent.tpe gets its own check, because a status code is not enough to identify it.
+# Its vhost pointed at 127.0.0.1:8082 for six weeks after tpe-mautic took that port, so
+# the loop above recorded a PASS (302 -> /s/dashboard) for a container that did not exist
+# at all — the tpe-agent image had been pruned and Ansible's build sentinel made it skip
+# rebuilding. A code-only check cannot tell "the agent answered" from "something else
+# answered on the port the agent used to have", so assert on the body: the agent exposes
+# Spring Boot's health endpoint and nothing else over HTTP.
+agent_is_really_the_agent() {
+  $SSH root@"$PX1" "curl -sk --max-time 8 https://tpe-agent.tpe/actuator/health" 2>/dev/null \
+    | grep -q '"status":"UP"'
+}
+check "ingress tpe-agent.tpe is the agent (not whoever owns its port)" agent_is_really_the_agent
 echo
 
 # -----------------------------------------------------------------------------
@@ -156,6 +190,10 @@ if [ "$FAIL" -eq 0 ]; then
 fi
 
 cat <<EOF
+
+Every check in this script exists because something broke. Look the failing check
+up in INCIDENT_LOG.md at the repo root before diagnosing from scratch — it maps
+symptoms and error strings to the incident that produced them.
 
 A [FAIL] in section 1 means a host is one VPN interruption away from being
 unreachable on its VPN IP. Triage on the affected host:

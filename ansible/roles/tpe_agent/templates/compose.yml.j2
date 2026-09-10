@@ -1,0 +1,38 @@
+# TPE Agent — {{ inventory_hostname }}
+# Rendered by roles/tpe_agent from templates/compose.yml.j2. Do not edit on the host.
+#
+# This used to be one service inside stacks/control/compose.yml, which Ansible wrote to
+# /opt/stacks/control/. That file was a second, divergent definition of the control stack
+# and has been deleted — tpe-control is the single source of truth for the application
+# stack. The agent is infrastructure tooling, not an application, so it gets its own
+# single-service stack here rather than moving into tpe-control.
+
+services:
+  tpe-agent:
+    # Built locally by this role from ../../tpe-agent/. It exists in no registry, so
+    # `pull: never` is required wherever this stack is brought up.
+    image: {{ tpe_agent_image }}:{{ tpe_agent_tag }}
+    container_name: tpe-agent
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Loopback-only, fronted by the tpe-agent.tpe nginx vhost — the tier-1 exposure
+    # pattern in CONSTITUTION.md Article 5. The container port is fixed at
+    # {{ tpe_agent_container_port }} by application.properties.
+    ports:
+      - "127.0.0.1:{{ tpe_agent_host_port }}:{{ tpe_agent_container_port }}"
+    env_file:
+      - .env
+    volumes:
+      # The agent's whole purpose is proxying Docker; this is the API socket. The image
+      # runs as uid 1001 in a group created with the host's docker GID at build time, so
+      # the socket is readable without running the container as root.
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      # eclipse-temurin:21-jre-jammy does ship curl (verified 2026-09-10), and
+      # application.properties exposes only the health endpoint over web.
+      test: ["CMD", "curl", "-f", "http://localhost:{{ tpe_agent_container_port }}/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
