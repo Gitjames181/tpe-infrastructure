@@ -62,7 +62,9 @@ Control server is `headscale.thrillingpursuit.org`.
 | `exec format error` from a container on tpe-px1-rmt1 | [INC-2026-09-10-09](#inc-2026-09-10-09) |
 | A foreign-architecture container works until the host reboots | [INC-2026-09-10-09](#inc-2026-09-10-09) |
 | A fix to the control stack does not stick, or two diagnoses contradict each other | [INC-2026-09-10-10](#inc-2026-09-10-10) |
-| `FATAL: password authentication failed for user "airflow"` | [INC-2026-09-10-10](#inc-2026-09-10-10) |
+| `FATAL: password authentication failed for user "airflow"` | [INC-2026-09-10-18](#inc-2026-09-10-18) — the role does not exist; Postgres says this for a missing role too |
+| A service is `healthy` and serves pages, but its database is empty / never written to | [INC-2026-09-10-18](#inc-2026-09-10-18) — check whether the image reads your env var at all |
+| Superset works but no dashboard or user you created is present | [INC-2026-09-10-18](#inc-2026-09-10-18) — it was on SQLite in `superset_data` |
 | The same secret has different values in Ansible's vault, Komodo, and a SOPS file | [INC-2026-09-10-10](#inc-2026-09-10-10) |
 | `sops --encrypt` produces a file no `creation_rules` entry matches | [INC-2026-09-10-10](#inc-2026-09-10-10) |
 | A container is `unhealthy` but the service answers fine | [INC-2026-09-10-08](#inc-2026-09-10-08) |
@@ -844,14 +846,17 @@ And for secrets — **three competing stores**, which is what broke Airflow:
 - Komodo's store is the runtime secret source; the SOPS file is the offline record.
   `tpe-control/secrets/README.md` documents the split and `.sops.yaml`'s regex is fixed.
 
-#### Still open, and blocked
+#### Airflow's credential — RESOLVED 2026-09-10, and it was never a credential
 
-Airflow's `AIRFLOW_DB_PASSWORD` must be reconciled with the actual `airflow` role on tpe-dbx1.
-PostgreSQL returns the same `FATAL: password authentication failed` whether the role exists with
-a different password or does not exist at all, so this needs role introspection on dbx1, which is
-not authorised. The `vault_airflow_*` entries are **deliberately not deleted yet** — they are the
-only offline record of the candidate password, and deleting them before the reconciliation would
-destroy the information needed to do it.
+> **Superseded.** This section previously read: *"Airflow's `AIRFLOW_DB_PASSWORD` must be
+> reconciled with the actual `airflow` role on tpe-dbx1 … this needs role introspection on dbx1,
+> which is not authorised."* The introspection was authorised, and the premise was wrong.
+> **There is no `airflow` role and no `airflow` database.** No password would ever have worked.
+> See [INC-2026-09-10-18](#inc-2026-09-10-18).
+
+The `vault_airflow_*` / `vault_superset_*` entries in `scripts/vault-init.sh` can now be removed
+— they were retained only as the offline record of a candidate password that turns out to be
+irrelevant, since the role it was for does not exist.
 
 #### Lesson
 
@@ -1326,6 +1331,127 @@ rather than grepping for what you expect, and run `ls /opt/stacks/` before concl
 what deploys there. When you find yourself designing a mechanism for one artefact, check whether its
 siblings need the same thing — and when five independent repos are wrong in the same place, the
 defect is in a shared assumption, not in five repos.
+
+---
+
+## INC-2026-09-10-18
+
+### Airflow addressed a database that never existed, and Superset silently ran on SQLite
+
+- **Status:** RESOLVED — fixed in `tpe-control`, credentials set and verified on tpe-dbx1
+- **Severity:** High — Airflow was down for roughly six weeks; Superset was worse, because it
+  looked fine
+- **Discovered:** 2026-09-10, on being authorised to introspect Postgres roles on tpe-dbx1
+- **Hosts:** tpe-px1-rmt1 (clients), tpe-dbx1 (databases)
+
+#### What was observed
+
+`tpe-airflow-webserver` and `-scheduler` restart-looping on:
+
+```
+FATAL:  password authentication failed for user "airflow"
+```
+
+Meanwhile `tpe-superset` reported `healthy` and `superset.tpe` answered 302, so Superset was
+recorded as working in every previous entry in this log.
+
+#### Root cause — two faults with one shape
+
+**Airflow: the role and database do not exist.** One `\l` on dbx1 settled a question that had
+been open for six weeks:
+
+| Database | Owner | Application |
+|---|---|---|
+| `af_workflow` | `af_svc` | **Airflow** |
+| `ss_analytics` | `ss_svc` | **Superset** |
+| `rc_mailstore` | `rc_svc` | Roundcube |
+| `vk_taskboard` | `vk_svc` | Vikunja |
+| `authentik`, `fpbx_telecom`, `pydio` | `tpe_app` | Authentik, FusionPBX, Pydio |
+| `tpe_primary` | `tpe_admin` | — |
+
+dbx1 uses a `<prefix>_<purpose>` convention with a dedicated owner role per application. The
+stack asked for user `airflow`, database `airflow`. **Neither has ever existed**, so no value of
+`AIRFLOW_DB_PASSWORD` could have worked, and the entire hunt for "the real password" was chasing
+something that was not the fault.
+
+**PostgreSQL made this maximally misleading, and this log had already flagged it.**
+[INC-2026-09-10-10](#inc-2026-09-10-10) recorded that Postgres returns an identical
+`FATAL: password authentication failed for user "X"` whether `X` has a different password or
+does not exist — deliberate, so an attacker cannot enumerate roles. That was written as the
+*reason introspection was needed*, and then the error message was still taken at face value.
+The message names the failed role; it does not assert that the role exists.
+
+**Superset: the setting was inert, and it failed upward.** `apache/superset:3.1.3` hardcodes its
+metadata database in `superset/config.py`:
+
+```python
+SQLALCHEMY_DATABASE_URI = (
+    f"""sqlite:///{os.path.join(DATA_DIR, "superset.db")}?check_same_thread=false"""
+)
+```
+
+There is no `os.environ.get()` around it. The `DATABASE_URL` this stack passed is **read by
+nothing**, and so is `REDIS_URL`. Superset had been running on
+`/app/superset_home/superset.db` — 73,728 bytes, created 2026-08-26 — inside the `superset_data`
+volume. It was never talking to dbx1 at all, and the `ss_analytics` database was untouched.
+
+The asymmetry is the point. Airflow's misconfiguration failed **loudly** and got attention.
+Superset's failed **upward** into a working-looking service with a passing healthcheck, so it
+was recorded as the one part of the control stack that worked.
+
+#### Fix
+
+- `compose.yml` now interpolates `${AIRFLOW_DB_USER}` / `${AIRFLOW_DB_NAME}` /
+  `${AIRFLOW_DB_PORT}` rather than hardcoding `airflow`, so the real names are supplied as
+  environment and visible in one place.
+- `config/superset_config.py` added and wired via `SUPERSET_CONFIG_PATH`, which
+  `superset/config.py` execs last. It builds `SQLALCHEMY_DATABASE_URI` from the environment and
+  **raises `RuntimeError` on any empty variable** rather than defaulting — a silent fall back to
+  SQLite is the exact failure it exists to prevent, and it is invisible from outside the
+  container. It also makes `SUPERSET_REDIS_URL` real (Flask-Caching `CACHE_CONFIG`), and treats
+  it as optional so an empty value gives a clean in-process cache instead of a broken one.
+- `af_svc` and `ss_svc` passwords were reset via `ALTER ROLE` and **verified from inside the
+  stack's own Docker network on rmt1, using airflow's own `psycopg2`** — not from the database
+  host, and not with `psql`, so the test exercised the real client, the real network path and the
+  real driver:
+
+  ```
+  OK ('af_svc', 'af_workflow')
+  OK ('ss_svc', 'ss_analytics')
+  ```
+
+- Passwords are generated alphanumeric-only. They are interpolated into a SQLAlchemy URI, where
+  `/ + @ : #` require percent-encoding and otherwise produce a URI parse error that looks nothing
+  like an authentication problem.
+- `superset-init`'s `superset fab create-admin` is now `|| true`-guarded. It exits non-zero when
+  the admin already exists, and the webserver gates on `service_completed_successfully`, so the
+  first deploy would have succeeded and **every** subsequent deploy would have refused to start
+  Superset.
+- `.env.example` and `secrets/control.secrets.yaml.template` rewritten: every variable compose
+  references is present (verified mechanically by diffing `${VAR}` occurrences against the file),
+  each with its generation command and a note on which are optional.
+
+#### Consequence to be aware of
+
+Anything created in Superset before 2026-09-10 — dashboards, charts, saved queries, the admin
+user — is in the old SQLite file, not in `ss_analytics`, and **will not appear** after this
+change. The file is left in place in the `superset_data` volume rather than deleted, so it can
+still be read if something turns out to have been in it.
+
+#### Lesson
+
+**An error message names a subject; it does not vouch for its existence.** `password
+authentication failed for user "airflow"` was read for six weeks as "airflow's password is
+wrong" when it meant "there is no airflow". The check that would have settled it — `\l` — cost
+one command, and this log had already documented *why* the message was ambiguous.
+
+**A setting that is read by nothing is worse than a setting that is wrong.** A wrong value gets a
+loud failure and gets fixed. An ignored value leaves the service running on a default nobody
+chose, passing its healthcheck, and being cited as evidence that the configuration works. When a
+service is configured by environment variable, confirm the image actually reads that variable —
+`grep` its own config — before believing the setting is in force. This is the same class of fault
+as [INC-2026-09-10-04](#inc-2026-09-10-04): the failure mode that matters is the one that
+presents as success.
 
 ---
 
