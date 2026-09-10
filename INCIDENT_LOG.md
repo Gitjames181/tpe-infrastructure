@@ -1362,8 +1362,8 @@ been open for six weeks:
 
 | Database | Owner | Application |
 |---|---|---|
-| `af_workflow` | `af_svc` | **Airflow** |
-| `ss_analytics` | `ss_svc` | **Superset** |
+| `af_workflow` | `af_svc` → **`tpe_app`** (see below) | **Airflow** |
+| `ss_analytics` | `ss_svc` → **`tpe_app`** (see below) | **Superset** |
 | `rc_mailstore` | `rc_svc` | Roundcube |
 | `vk_taskboard` | `vk_svc` | Vikunja |
 | `authentik`, `fpbx_telecom`, `pydio` | `tpe_app` | Authentik, FusionPBX, Pydio |
@@ -1461,6 +1461,59 @@ The stack is now eight services, all `restart: unless-stopped`, no `restart: "no
 `airflow-webserver`, `apisix`, `camel`, `etcd`, `kafka`, `schema-registry`, `superset`. No stale
 `tpe-airflow-init` / `tpe-superset-init` containers exist on rmt1 to be orphaned by the change
 (checked: `docker ps -a` for the `control-stack` project returns those eight and nothing else).
+
+#### Then the per-application roles were abolished
+
+Same day, on the operator's decision: both databases now connect as the shared general-purpose
+`tpe_app` rather than `af_svc` / `ss_svc`. This is now
+[CONSTITUTION.md Article 18](CONSTITUTION.md#article-18--one-general-purpose-application-role-per-database-engine),
+which states the reasoning and — importantly — what is being accepted in exchange, because it
+removes per-application database isolation. It belongs in this entry because the fault above is
+the argument for it: a proliferation of per-app roles is exactly the condition that makes
+`password authentication failed for user "X"` unreadable.
+
+Ownership was transferred, not merely granted:
+
+```sql
+ALTER DATABASE af_workflow  OWNER TO tpe_app;   -- and ss_analytics
+REASSIGN OWNED BY af_svc TO tpe_app;            -- inside each database
+ALTER SCHEMA public OWNER TO tpe_app;           -- inside each database
+```
+
+That last line is load-bearing on Postgres 16, which no longer grants `CREATE` on schema
+`public` to `PUBLIC`. Connecting as a non-owner without it gives `permission denied for schema
+public` at the first `db migrate`. Both databases held **0 tables**, so `REASSIGN OWNED` moved
+nothing and the transfer carried no risk.
+
+**The password contains `%` and `&`, and that turned out to be the interesting part.** Both
+services build SQLAlchemy URIs, where `%q` is an invalid percent-escape — interpolating the
+password raw produces a *URI parse* error, which looks nothing like an authentication failure.
+This log already contains six weeks of one credential error being misread; a second, subtler one
+was not worth inviting. So no value is ever hand-encoded, and the environment holds the password
+exactly as the vault does:
+
+| Service | Mechanism | Why not the obvious thing |
+|---|---|---|
+| Superset | `quote_plus()` in `config/superset_config.py` | it already builds the URI in Python, so this is free |
+| Airflow | `AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD` runs a `python3 -c` one-liner that encodes and assembles the URI at startup | Airflow accepts **only** a complete URI for this setting, and Compose cannot percent-encode. Its config layer resolves any `AIRFLOW__<SECTION>__<KEY>_CMD` by executing the command |
+
+Verified against the live database, not by inspection:
+
+```
+airflow config get-value database sql_alchemy_conn
+  → postgresql+psycopg2://tpe_app:%25q%26CDOTFt1Dxbtuc@100.64.0.3:5432/af_workflow
+psycopg2 as tpe_app, from a container on rmt1:
+  OK ('tpe_app', 'af_workflow',  has CREATE on public)
+  OK ('tpe_app', 'ss_analytics', has CREATE on public)
+Superset's own SQLAlchemy engine, driven by superset_config.py in apache/superset:3.1.3:
+  CONNECTED: ('tpe_app', 'ss_analytics')
+```
+
+`%` and `&` were also confirmed to survive Compose's dotenv parser and rendering unmangled —
+worth checking rather than assuming, since that is the layer a human pastes into.
+
+`af_svc` and `ss_svc` still exist, own nothing, and have live passwords set earlier the same
+day. Tracked as [V-13](CONSTITUTION.md#v-13); dropping them is the remedy.
 
 #### Consequence to be aware of
 

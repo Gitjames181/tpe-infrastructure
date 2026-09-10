@@ -21,6 +21,7 @@ incident looks like bureaucracy, and an incident without its article gets re-cau
 - **IV. Secrets** — [12](#article-12--secrets-live-in-sops-never-in-a-template-a-var-file-or-a-transcript)
 - **V. Observability** — [13](#article-13--a-check-must-be-able-to-fail-while-the-system-is-still-up) · [14](#article-14--no_log-must-never-hide-a-failure-from-the-operator)
 - **VI. Structure** — [15](#article-15--role-order-is-load-bearing) · [16](#article-16--group-membership-drives-configuration-not-hostnames) · [17](#article-17--architecture-is-a-variable-not-an-assumption)
+- **VII. Data** — [18](#article-18--one-general-purpose-application-role-per-database-engine)
 - [Register of current violations](#register-of-current-violations)
 
 ---
@@ -513,6 +514,70 @@ rather than the role; keep it that way.
 
 ---
 
+## VII. Data
+
+### Article 18 — One general-purpose application role per database engine
+
+Every application on a database engine connects as that engine's **single general-purpose
+role**, and that role owns every application database on it. Per-application roles are not
+created.
+
+| Engine | Host | Role | Password |
+|---|---|---|---|
+| PostgreSQL 16 | `100.64.0.3:5432` | `tpe_app` | `vault_pg_app_password` |
+| MySQL 8.4 | `100.64.0.3:3306` | `tpe_mysql_app` | `vault_mysql_app_password` |
+
+`tpe_admin` (`vault_pg_superuser`) and `root` (`vault_mysql_root_user`) remain superusers for
+administration only. **No application connects as a superuser**, and the general-purpose role
+is not a superuser either.
+
+The `<prefix>_<purpose>` convention still governs **database names** — `af_workflow`,
+`ss_analytics`, `rc_mailstore`, `vk_taskboard`, `fpbx_telecom`. It no longer implies a matching
+`_svc` role.
+
+**Why.** Chosen deliberately for manageable credentials: one password per engine to rotate,
+one role's privileges to reason about, and no way for a stack to be pointed at a role that
+does not exist. The alternative had already cost six weeks —
+[INC-2026-09-10-18](INCIDENT_LOG.md#inc-2026-09-10-18): the control stack asked for a role
+named `airflow`, no such role had ever existed, and Postgres reports a nonexistent role with
+the **same** message as a wrong password (`password authentication failed for user "airflow"`).
+A proliferation of per-app roles is exactly the condition that makes that error unreadable.
+
+**What is accepted in exchange, stated plainly per [Article 0](#article-0--amendment).** This
+removes per-application database isolation. Any stack holding `tpe_app`'s password can read and
+write **every** application database on that engine, so a single leaked env field is an
+engine-wide exposure rather than a one-application one, and one rotation touches every stack at
+once. That is the cost of the simplicity, it is accepted knowingly, and it raises the stakes on
+[Article 12](#article-12--secrets-live-in-sops-never-in-a-template-a-var-file-or-a-transcript):
+the SOPS vault is the only copy of this credential, and `vault_pg_app_password` must never be
+regenerated per-stack.
+
+**Consequences that are not optional.**
+
+- The vault is the **source of truth** for these two passwords. A stack copies the value; it
+  never generates its own. A stack whose database password differs from the vault's is a fault,
+  not a variant.
+- Ownership must actually be transferred, not assumed. Creating a database as one role and
+  connecting as another gives `permission denied for schema public` on Postgres 16, which no
+  longer grants `CREATE` on `public` to `PUBLIC`. Transfer with `ALTER DATABASE … OWNER TO`,
+  `REASSIGN OWNED BY … TO` **inside** the database, and `ALTER SCHEMA public OWNER TO`.
+- **Never hand-encode a password.** `vault_pg_app_password` contains `%` and `&`, and these
+  credentials end up in SQLAlchemy URIs where `%q` is an invalid percent-escape — a *parse*
+  error that reads nothing like an authentication failure. Encode at the point of use, in code
+  (`urllib.parse.quote_plus`), never in the stored value; a hand-encoded secret gets encoded
+  twice by the next person and fails to authenticate.
+- Verify a credential with the application's own driver, over the real network path, from
+  inside the stack's own network. Not with `psql` from the database host — that tests neither
+  the route nor the client.
+
+**Migrated 2026-09-10.** `af_workflow` (was `af_svc`) and `ss_analytics` (was `ss_svc`)
+transferred to `tpe_app`; both were empty, so nothing was reassigned in anger. `af_svc` and
+`ss_svc` are now unused and were left in place rather than dropped — see the violations
+register. The four other stacks on rmt1 (`rc_mailstore`, `vk_taskboard`, `pydio`,
+`fpbx_telecom`) live in their own repos and have **not** been converged yet.
+
+---
+
 ## Register of current violations
 
 Known, tracked departures from the above. Each names the constitutional remedy.
@@ -891,3 +956,29 @@ a bespoke solution — it was the fifth instance of one problem, and the estate 
 problem by hand for six weeks. When you find yourself designing a mechanism for one artefact, check
 whether its siblings have the same need; and when five independent repos are all wrong in the same
 place, the defect is in the shared assumption, not the repos.
+
+### V-13 — `af_svc` and `ss_svc` still exist, unused, and four stacks are unconverged
+
+- **Violates:** [Article 18](#article-18--one-general-purpose-application-role-per-database-engine) — residually
+- **Status:** open, low urgency, deliberately not resolved unilaterally
+
+Adopting Article 18 on 2026-09-10 transferred `af_workflow` and `ss_analytics` to `tpe_app`. Two
+things were left behind.
+
+**The old roles were not dropped.** `af_svc` and `ss_svc` now own nothing and nothing connects
+as them, but they exist with passwords that were set earlier that day, and this transcript
+contains those passwords. An unused role with a live password is a credential with no owner to
+notice its misuse. `DROP ROLE af_svc; DROP ROLE ss_svc;` is the remedy and should succeed now
+that `REASSIGN OWNED` has run — but dropping roles is not reversible, and nothing was verified
+about whether some tool outside these two repos references them. Confirm, then drop.
+
+**Only this repo's stacks were converged.** `rc_mailstore`, `vk_taskboard`, `pydio` and
+`fpbx_telecom` are deployed from `tpe-admin`, `tpe-storage` and `tpe-support` — repos this
+project does not own — so their connecting roles were left exactly as they are. Until they are
+converged, Article 18 describes the intent for the engine and the fact for two databases out of
+six. Note that `authentik`, `fpbx_telecom` and `pydio` were *already* owned by `tpe_app` before
+this change, which is what made the convention look inconsistent enough to be worth settling.
+
+**Lesson.** A standard adopted for the databases you can reach is a standard with a footnote.
+Write the footnote down, or the next reader will take the article as a description of the whole
+engine and be wrong about two thirds of it.

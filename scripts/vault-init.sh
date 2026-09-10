@@ -8,6 +8,15 @@
 #   1. Edit ansible/vars/vault.yml and fill in the four S3 values
 #   2. Encrypt: sops --encrypt --age $(grep ^public ~/.age/tpe.key | awk '{print $NF}') -i ansible/vars/vault.yml
 
+#
+# ⚠ THIS SCRIPT OVERWRITES THE VAULT WITH NEW RANDOM VALUES.
+# It is for bootstrapping a fresh estate, not for repairing an existing one. Several of the
+# credentials it generates are live on tpe-dbx1 and are the source of truth for stacks in other
+# repos — vault_pg_app_password in particular is shared by every application database on the
+# Postgres engine (CONSTITUTION.md Article 18). Running this against a deployed estate replaces
+# that password in the file without changing it in the database, and every stack then fails to
+# authenticate. Decrypt and edit the existing vault instead.
+
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,9 +53,15 @@ vault_netdata_token: ""
 vault_netdata_stream_key: "$(gen_uuid)"
 
 # Postgres
-vault_pg_superuser: "postgres"
+# These two usernames are NOT free choices — they are what tpe-dbx1 actually has, and
+# CONSTITUTION.md Article 18 fixes vault_pg_app_user as the one general-purpose application
+# role for the whole engine. This script previously emitted "postgres" and "appuser", neither
+# of which exists there; regenerating the vault would have produced a file that authenticates
+# as nothing, and Postgres reports a nonexistent role identically to a wrong password
+# (INC-2026-09-10-18), so the resulting failure would have been read as a bad password.
+vault_pg_superuser: "tpe_admin"
 vault_pg_password: "$(gen_hex 24)"
-vault_pg_app_user: "appuser"
+vault_pg_app_user: "tpe_app"
 vault_pg_app_password: "$(gen_hex 24)"
 
 # Redis
