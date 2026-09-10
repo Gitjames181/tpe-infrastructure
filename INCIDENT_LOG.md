@@ -1522,12 +1522,96 @@ user — is in the old SQLite file, not in `ss_analytics`, and **will not appear
 change. The file is left in place in the `superset_data` volume rather than deleted, so it can
 still be read if something turns out to have been in it.
 
+#### Superset then refused the shared password for a reason no encoding could fix
+
+With the roles converged, `superset db upgrade` failed on the next live deploy with
+
+```
+ValueError: invalid interpolation syntax in
+'postgresql+psycopg2://tpe_app:%q…@100.64.0.3:5432/ss_analytics' at position 30
+```
+
+`config/superset_config.py` was passing the password through `quote_plus`, correctly. The URI in
+the error is nevertheless *un*encoded, and that is the whole fault. `apache/superset:3.1.3`,
+`superset/migrations/env.py` lines 45-46:
+
+```python
+decoded_uri = urllib.parse.unquote(DATABASE_URI)
+config.set_main_option("sqlalchemy.url", decoded_uri)
+```
+
+Superset **undoes** the encoding and then hands the result to `configparser`, where `%` is
+interpolation syntax. `tpe_app`'s password contains `%`.
+
+**No value satisfies both consumers.** Alembic sees `unquote(URI)`; the runtime engine sees
+`URI`. Any string that is configparser-safe after `unquote` is by construction the wrong
+password for the runtime engine, and vice versa. Encoding harder, encoding less, and
+double-encoding were all worked through on paper and all fail — this is not a tuning problem.
+
+Rotating `vault_pg_app_password` was the obvious alternative and was **rejected on measurement**:
+`\l` shows `tpe_app` also owns `authentik`, `fpbx_telecom` and `pydio`, and
+`/opt/stacks/tpe-support/.env` references it. Rotating would have broken Authentik on tpe-px1
+plus two sibling stacks simultaneously — an estate-wide outage to fix one container.
+
+The fix keeps Article 18 intact: `tpe_app` is still the connecting role with the vault password
+verbatim, but the password now travels in a **libpq connection service file** (plain key=value,
+parsed by libpq, no interpolation and no percent-encoding at any layer). The URI carries only
+`?service=…`, contains no `%`, and survives `unquote` + `configparser` byte-identical. Verified
+in-image before the change: both the runtime engine and an engine rebuilt from the configparser
+round-trip connect as `('tpe_app', 'ss_analytics')`.
+
+#### Camel was never a configuration fault — the image is amd64-only
+
+`camel.tpe` returned 502 for weeks. The route flags had already been corrected and were right.
+What was actually happening, measured on rmt1 on 2026-09-10:
+
+| Observation | Value |
+|---|---|
+| `camel version` under QEMU (prints a version string) | **15m38s** |
+| `camel run` CPU | 1.1 cores sustained, 10+ minutes |
+| `camel run` log output | **0 bytes** |
+| Network throughput while "downloading dependencies" | ~22 bytes/s |
+| jbang cache after 10 minutes | 12 KB |
+| `RestartCount` / `OOMKilled` / `ExitCode` | 1 / false / 0 |
+
+Not wedged, not out of memory, not misconfigured — just that slow. `apache/camel-jbang` publishes
+a **single-arch amd64 manifest at every tag** (4.6.0, 4.8.0, 4.10.0, 4.12.0, 4.14.0; there is no
+`latest`), checked against the Docker Hub manifest API. `platform: linux/amd64` was therefore
+running an entire JVM under emulation on an aarch64 host, and no `start_period` can cover a
+quarter of an hour.
+
+The binfmt remedy in [INC-2026-09-10-09](#inc-2026-09-10-09) was real and is still correct; it
+made emulation *possible*, which was mistaken for making it *workable*.
+
+Camel JBang is pure Java — only the published image is architecture-bound. `tpe-control`'s
+`camel/Dockerfile` now builds the same CLI on `eclipse-temurin:21-jdk` natively and pre-warms the
+caches at build time. Native `jbang version`: **3.4s**, against 15m38s emulated. In the build
+itself Camel reached `Vert.x HttpServer started on 0.0.0.0:8090` and started its route in 766ms;
+in the deployed container, 968ms. `camel.tpe` now returns 200 and the container reports `healthy`.
+
+Two things to know about that image. `pull_policy: build` is load-bearing — the tag exists in no
+registry, so a `docker compose pull` aborts the deploy. And 121 MB of jbang/Maven cache is baked
+in, but Camel's own `MavenDependencyDownloader` does not use it: `camel-rest-openapi` is absent
+from the 54 cached Camel jars and is re-fetched (~7s) on every start, leaving a soft dependency on
+Maven Central at boot. Minor, measured, not yet fixed.
+
 #### Lesson
 
 **An error message names a subject; it does not vouch for its existence.** `password
 authentication failed for user "airflow"` was read for six weeks as "airflow's password is
 wrong" when it meant "there is no airflow". The check that would have settled it — `\l` — cost
 one command, and this log had already documented *why* the message was ambiguous.
+
+**"Slow" and "broken" are not distinguishable from the outside, and the difference decides the
+fix.** Camel produced zero log output, held a port closed, failed its healthcheck and burned CPU —
+the exact signature of a hang. Two numbers separated them: 1.1 cores of real work, and 22 bytes/s
+of network. Timing one trivial operation (`camel version` → 15m38s) identified the cause outright,
+after weeks of reading the symptom as a configuration error.
+
+**When encoding a value cannot work, stop encoding it.** Superset's `unquote` → `configparser`
+path admits no correct URI, so three rounds of smarter escaping would all have failed. Taking the
+credential out of the URI altogether — a mechanism libpq has always had — cost less than the
+estate-wide password rotation that was the only other option.
 
 **A setting that is read by nothing is worse than a setting that is wrong.** A wrong value gets a
 loud failure and gets fixed. An ignored value leaves the service running on a default nobody
