@@ -45,9 +45,9 @@ vault_authentik_bootstrap_token: ENC[AES256_GCM,data:gfQOw/oTaTZ/8kqWCxXQpRbOTbs
 vault_authentik_bootstrap_password: ENC[AES256_GCM,data:635uLtPJ594O36FxYKxIhBA01lSCGtH9,iv:p1nQlQ3UmOcSB3tm8eTopFfwBd9z22PSVUb/N0BoPOo=,tag:Hgw6qr01dXLdkiznY/PLmQ==,type:str]
 #ENC[AES256_GCM,data:gzuSyP4W,iv:YBYC5k8fyhGwPh1lipBYNldrnjRrJ1yWZzi4/tcZaC0=,tag:+3pLu+lUh4EyfPoq/jyq1Q==,type:comment]
 vault_mysql_root_user: ENC[AES256_GCM,data:2c2MmA==,iv:UNZOvrArw96CbaaBfOdhelkVqqK504Mr5DN5wbY4Okw=,tag:KKze5YFhwlHwgpbuJxmGAw==,type:str]
-vault_mysql_root_password: ENC[AES256_GCM,data:VA5VokGp9J5RFMUDmRNnWd7cI3AS/ITcCvYQoOcBvOY=,iv:zXuZ9yoXgKvnoSj8T7BIVIactyt5rHrZ1XTU5u+ApBA=,tag:nps0L+AGMHcDAMiffVxJHg==,type:str]
+vault_mysql_root_password: ENC[AES256_GCM,data:XNe3p3PROkzhDeKQKzUfMRrP35nxK8p6LDGJeg==,iv:rXgrgnzkutMj9Dx4Ortn3KfJS+231QM03nfBl4Ygc+0=,tag:RUP3Sc26SvFevbtALoxA0A==,type:str]
 vault_mysql_app_user: ENC[AES256_GCM,data:HXHaNeHcdmHZzRHlRg==,iv:BlJJflldmBJoVvYucSLJvHsBZN9s3MO6oQmER+FiKGo=,tag:vCDNRkt8ZgEticOYttr1Og==,type:str]
-vault_mysql_app_password: ENC[AES256_GCM,data:RN8TDfqXialdfuBIpuicnP2JeHeTs5yuFAXe1IY2n6k=,iv:NMKUbXGe5CfJ8pgr+C4n3TTaidh+CsfUjlPIRf3afVI=,tag:GjhsRf7/naFWClX4iZ7exw==,type:str]
+vault_mysql_app_password: ENC[AES256_GCM,data:4jf/B8dJJ1z6KKmfkP9SlqlQaN79pjR94gN1RdfMy5w=,iv:mmxaspqCBxHV1z7q6VQegAyWOyKqJVG8YOeFnSI1LXg=,tag:l6aWrI0deO5QjDtZF1SfpA==,type:str]
 sops:
     age:
         - enc: |
@@ -59,7 +59,7 @@ sops:
             1h9fXiKqlNl6hjlxAiBsIf3uWh3r/QwUG4mNY+he9bTqa/soskKMUw==
             -----END AGE ENCRYPTED FILE-----
           recipient: age1t5ccfp07h5puujsav36z38zh0urgx9r7kzt7e6qpg4vc50d72esqw6uu5d
-    lastmodified: "2026-08-17T22:17:32Z"
-    mac: ENC[AES256_GCM,data:U0vdNV76mdGXSBh6rC678skbZlYu9jMBoFBYSB/O0HrO43GwdDUObxqUqUjRcsVAX0Bzqw1tOQKJ3vkSWaNAbY/DVyNM9IOxuyhH2arA4nec1Kg+i+MhKHyEsaYG8rv9Rtpcc7mQWTTBi3fpIbfTipW8b2jA6oibidcjuDTNSwU=,iv:abaP+ew+qo5DAk4ljA3czO9IUDobm/6W2kAJJsRtU9g=,tag:EuvRP1+6iq57A76D3dd+Zg==,type:str]
+    lastmodified: "2026-09-11T00:48:55Z"
+    mac: ENC[AES256_GCM,data:mudtShY2yA2SHZzwgCgsne3tgk8ZW3hLCCm2fZ7drJmu1BCtfFUKqzIaaq4uy8x2int0YPhiRX+RfjW70o4VO5jvpmC3y1CFGqMIWaZt7pLWJULU4q9LsIClQdoCKGj54UQLFwNcxU1EKViYiG/OQOQ9YZOmkunvu2iiGbBD23w=,iv:SwxRyvrhsIA6YsC7dHPUpTvmhzuXXae3PtG0dap+d24=,tag:u+y1rVEB5na5vtYX3q8QpQ==,type:str]
     unencrypted_suffix: _unencrypted
-    version: 3.13.1
+    version: 3.13.3
