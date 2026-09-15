@@ -89,7 +89,13 @@ Control server is `headscale.thrillingpursuit.org`.
 | A `.tpe` vhost exists in `/etc/nginx/conf.d/` but in no Ansible template | [INC-2026-09-10-17](#inc-2026-09-10-17) |
 | `nginx -t` fails on a missing `ssl_certificate` file after wiring in a repo's vhost | [INC-2026-09-10-17](#inc-2026-09-10-17) |
 | Two instances of the same service are running, one containerised and one native | [INC-2026-09-10-14](#inc-2026-09-10-14) |
-| `files.tpe` returns 503 | [INC-2026-09-10-17](#inc-2026-09-10-17) |
+| `files.tpe` returns 503 | [INC-2026-09-10-17](#inc-2026-09-10-17) (running-but-not-serving) / [INC-2026-09-15-19](#inc-2026-09-15-19) (resolved) |
+| Pydio upload fails `you are not allowed to upload here (403)` with correct ACLs | [INC-2026-09-15-19](#inc-2026-09-15-19) |
+| Cells gateway logs `path.not.writeable` / `Unknown datasource undefined` | [INC-2026-09-15-19](#inc-2026-09-15-19) |
+| `cells admin file create-bench` fails `Bucket name contains invalid characters` | [INC-2026-09-15-19](#inc-2026-09-15-19) |
+| Browser `ERR_CERT_AUTHORITY_INVALID` / "certificate has no `subjectAltName`" on a `.tpe` host | [INC-2026-09-15-19](#inc-2026-09-15-19) |
+| An upload/fetch XHR fails but the server logs show the request never arrived | [INC-2026-09-15-19](#inc-2026-09-15-19) |
+| A Docker named volume is mounted at a path the image never writes to (state on the writable layer) | [INC-2026-09-15-19](#inc-2026-09-15-19) |
 | A token in a `.git/config` — check **all** of `/opt/stacks/*/`, not one | [INC-2026-09-10-12](#inc-2026-09-10-12) |
 | `AllowTcpForwarding` reported changed on every single tpe-dbx1 run | [Not a fault](#not-a-fault--known-benign-churn) |
 
@@ -1623,6 +1629,140 @@ presents as success.
 
 ---
 
+## INC-2026-09-15-19
+
+### Pydio uploads 403'd for two independent reasons, and its state volume was mounted where Cells never looks
+
+- **Status:** **RESOLVED** — datasources repaired and verified; shared cert reissued with a SAN and
+  nginx reloaded; state volume migrated and the compose mount corrected in `tpe-storage` (pushed to
+  `main`). This supersedes the `files.tpe` 503 note in [INC-2026-09-10-17](#inc-2026-09-10-17).
+- **Severity:** High — `files.tpe` could not accept a single upload, and a latent third fault would
+  have destroyed all Cells state (users, workspaces, datasources) on the next container recreate.
+- **Discovered:** 2026-09-15, diagnosing a persistent upload 403 after new S3 datasources were added.
+- **Hosts:** tpe-px1-rmt1 (`tpe-pydio-cells` in the `storage-stack` project; host nginx).
+
+Pydio Cells 4.4.17, `CELLS_WORKING_DIR=/var/cells`, `CELLS_NO_TLS=1`, `CELLS_EXTERNAL=https://files.tpe`.
+Backing store is MySQL `cells` on tpe-dbx1 (`100.64.0.3:3306`); bulk files are Hetzner Object Storage
+(`https://hel1.your-objectstorage.com`, region `hel1`). TLS terminates at host nginx on rmt1 with the
+shared self-signed cert from [INC-2026-09-10-17](#inc-2026-09-10-17).
+
+#### What was observed
+
+An admin upload — into `personal`, a workspace the admin unambiguously owns — returned:
+
+```
+Upload failed: you are not allowed to upload here (403)
+```
+
+The gateway logged `path.not.writeable` and `Unknown datasource undefined`. ACLs, workspace roots and
+clock were all checked and ruled out with evidence. There turned out to be **two** unrelated faults
+stacked on top of each other, and fixing the first did not clear the symptom — which is why "harnessing
+ssl" had fixed an identical-looking 403 on another deployment months earlier.
+
+#### Fault 1 — the datasource write target was corrupted (server-side)
+
+Each Cells sync datasource writes to **one** concrete bucket, named in `.ObjectsBucket` in
+`/var/cells/pydio.json`. Reconfiguring a datasource through the UI in multi-bucket / gateway mode had
+instead populated `.StorageConfiguration.bucketsRegexp` and stuffed a **space-joined list of every
+visible bucket** into `.ObjectsBucket`. With no single valid write target:
+
+- `cells admin file create-bench -d pydiods1` failed `Bucket name contains invalid characters`, and
+- browser uploads returned 403 with `path.not.writeable` / `Unknown datasource undefined`.
+
+Fixed by forcing each service back to exactly one bucket and deleting the conflicting `bucketsRegexp`,
+across all five sync datasources (`cellsdata`, `personal`, `pydiods1`, `thumbnails`, `versions`) and
+the three internal object stores (`docstore-binaries`, `thumbs_store`, `versions-store`). Because Cells
+rewrites `pydio.json` on shutdown, the edit was done on the **stopped** container (`docker cp` out,
+`jq` transform, `docker cp` back) — not on the live file. `create-bench` then wrote and cleaned up a
+file in `tpe-ent-pydiods1-prod` successfully, confirming the server-side write path.
+
+The exact transform, the bucket map, and the apply procedure are committed in `tpe-storage` at
+`pydio/fix-datasources.jq` + `pydio/README.md`. The live `pydio.json` is **not** committed — it holds
+the S3 credentials and the DB DSN. Backups were left on the box:
+`/var/cells/pydio.json.bak-1789449072`, `…bak2-1789450199`.
+
+#### Fault 2 — the shared cert had no `subjectAltName` (client-side; this is the "ssl" part)
+
+With the write path healthy server-side, browser uploads **still** 403'd, and the gateway captured
+nothing during the failing attempts — the requests were not arriving. The browser console showed
+`net::ERR_CERT_AUTHORITY_INVALID` and a cert with **no `subjectAltName`**.
+
+The shared cert (`/etc/ssl/tpe-internal/tpe-internal.crt`, `CN=tpe.internal`) had only a Common Name
+and no SAN. Modern browsers **ignore CN entirely** for hostname matching and require a matching SAN, so
+`files.tpe` matched the certificate on nothing. The page never became a trusted secure context, and the
+upload XHR was refused client-side before it reached Cells — which is exactly why the server-side logs
+were empty for the failing uploads, and why this looked like a permissions problem rather than a
+transport one.
+
+Fixed by **reissuing the shared cert, reusing the existing private key**, with a SAN covering the whole
+`.tpe` estate:
+
+```
+subjectAltName = DNS:tpe.internal, DNS:*.tpe,
+  DNS:admin.tpe, DNS:airflow.tpe, DNS:apisix.tpe, DNS:camel.tpe, DNS:files.tpe,
+  DNS:fusionpbx.tpe, DNS:kafka.tpe, DNS:mail.tpe, DNS:matomo.tpe, DNS:mautic.tpe,
+  DNS:metabase.tpe, DNS:netdata.tpe, DNS:superset.tpe, DNS:tpe-agent.tpe, DNS:traffic.tpe
+```
+
+```bash
+openssl req -x509 -new -key /etc/ssl/tpe-internal/tpe-internal.key -sha256 -days 825 \
+  -subj "/CN=tpe.internal" \
+  -addext "subjectAltName=DNS:tpe.internal,DNS:*.tpe,DNS:admin.tpe,..." \
+  -addext "basicConstraints=CA:FALSE" \
+  -addext "keyUsage=digitalSignature,keyEncipherment" \
+  -addext "extendedKeyUsage=serverAuth"
+```
+
+`DNS:*.tpe` already covers every single-label `.tpe` host; the explicit names are belt-and-suspenders
+for clients that do not honour the wildcard. Since one shared cert fronts all nine `.tpe` vhosts
+(INC-2026-09-10-17), this reissue fixes SAN matching for **every** `.tpe` site at once, not just
+`files`. The old cert was backed up to `…/tpe-internal.crt.bak-1789450552`.
+
+**Reloading nginx had a trap.** `nginx` is not on `sudo`'s `PATH` on rmt1; the first cert script aborted
+with `nginx: command not found` and — because it was written to fail safe — reverted the cert rather than
+leaving a half-applied change. The binary was located at `/usr/share/nginx/sbin/nginx` via
+`readlink -f /proc/$(pgrep -o nginx)/exe`, after which the reissue was reinstalled and reloaded cleanly.
+After this, uploads succeeded (operator-confirmed).
+
+The cert is still **self-signed** (untrusted root). The SAN fix is what unblocked uploads; to stop the
+browser warning entirely, the `CN=tpe.internal` cert must be added to the client trust store.
+
+#### Fault 3 — the state volume was mounted where Cells never writes (latent, would have wiped everything)
+
+`docker-compose.yml` mounted the named volume at `/root/.config/pydio/cells`, but the image runs with
+`CELLS_WORKING_DIR=/var/cells` and does not use `~/.config/pydio/cells` at all. So `pydio.json`, the
+datasources, workspaces, users and flat index were **all** living on the container's ephemeral writable
+layer, and the named volume was confirmed **empty**. Any `docker compose up`-triggered recreate — a
+routine Komodo redeploy — would have silently discarded everything just repaired above.
+
+Fixed in two parts:
+
+- **On the box, atomically:** stopped the container, migrated the live `/var/cells` contents into the
+  (empty) `storage-stack_pydio-cells-state` volume, then recreated the container with the corrected
+  mount so it came back up reading its state from the now-populated volume.
+- **In the repo:** `docker-compose.yml` mount changed to `pydio-cells-state:/var/cells`, with a comment
+  explaining the coupling to `CELLS_WORKING_DIR`, pushed to `tpe-storage` `main` so Komodo shows no drift.
+
+#### Lesson
+
+**Two faults with one symptom read as one stubborn fault.** The 403 survived the server-side repair
+because a second, unrelated blocker (the cert) sat in front of it. The tell was the *empty* gateway log
+during a failing upload: a real `path.not.writeable` is loud server-side, so silence meant the request
+was dying in the browser. When a fix that should work doesn't, check whether the request is even arriving
+before re-fixing the thing you already fixed.
+
+**A certificate matches on its SAN, not its CN.** A `CN`-only self-signed cert authenticates *nothing* to
+a current browser, and the failure surfaces as a downstream application error (a 403 from a request that
+never left the client), not as an obvious TLS error. This is the "harnessing ssl" fix from the earlier
+deployment, now written down.
+
+**A volume mounted at the wrong path is invisible until a recreate.** The stack ran fine for weeks with
+its entire state on the writable layer; the volume being empty was the only sign, and nothing surfaces
+that until the day a redeploy erases the lot. When persistence matters, confirm the mount path is the one
+the image actually writes to — here, that it equals `CELLS_WORKING_DIR`.
+
+---
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -1641,9 +1781,11 @@ and are unrelated to DNS.
 - **`postgres` pg_hba template is dead config** — mounted at a path postgres never reads.
   The intended VPN-only database restriction is therefore **not enforced**. Fixing the
   mount path will break every existing client, so it needs planning rather than a patch.
-- **`files.tpe` returns 503.** `tpe-pydio-cells` (`storage-stack`) is `Up` with no healthcheck, so
-  nginx is proxying to a container that runs but does not serve. In someone else's stack; not
-  touched. See [INC-2026-09-10-17](#inc-2026-09-10-17).
+- ~~**`files.tpe` returns 503.** `tpe-pydio-cells` (`storage-stack`) is `Up` with no healthcheck, so
+  nginx is proxying to a container that runs but does not serve.~~ — **resolved 2026-09-15.** The
+  service was not serving uploads for two stacked reasons (corrupted datasource write target + a
+  CN-only cert with no SAN), and its state volume was mounted where Cells never writes. All three
+  fixed and verified; see [INC-2026-09-15-19](#inc-2026-09-15-19).
 - `hetzner_internal_ip` is set on the netcup box and is read by nothing.
 - `scripts/netbird-bootstrap.sh` is dead code from the pre-Headscale era.
 - ~~`docs/TPE_External_Firewall_SOP.md` §5.1 and §5.3 contain stale NetBird-era addresses~~ —
@@ -1686,6 +1828,7 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-09-10 | **uncommitted** | INC-2026-09-10-03, -04a: `network_mode: host` on Periphery, `ports:` removed, healthcheck rewritten. |
 | 2026-09-10 | **uncommitted** | INC-2026-09-10-09: `qemu-user-static` + `systemd-binfmt` in the `docker` role. |
 | 2026-09-10 | **uncommitted** | INC-2026-09-10-04c/d, -06, -07: four `check_mode` fixes, nginx WebSocket restoration, `my.cnf` templating, widened ingress checks, this log. |
+| 2026-09-15 | live host + `tpe-storage`@`main` | INC-2026-09-15-19: Cells datasource buckets repaired (`pydio/fix-datasources.jq`), shared cert reissued with SAN + nginx reloaded on rmt1, state volume migrated and compose mount corrected to `/var/cells`. Applied to the live host; compose + docs pushed to `tpe-storage`. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.
