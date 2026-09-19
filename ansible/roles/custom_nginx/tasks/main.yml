@@ -189,6 +189,42 @@
     - inventory_hostname in groups['compute']
     - not ansible_check_mode
 
+# ── Governance stack ingress (tpe-px1-rmt1 only) ─────────────────────────
+#
+# Same model as the control stack above: the handbook.tpe vhost lives in the tpe-governance
+# repo, cloned to {{ custom_nginx_tpe_governance_dir }} by Komodo Periphery. This role only
+# includes it and reloads nginx when it changes. The shim deliberately does NOT redeclare
+# the $connection_upgrade map — 00-tpe-control.conf owns it and loads first.
+
+- name: Deploy governance stack nginx include shim
+  template:
+    src: 00-tpe-governance.conf.j2
+    dest: /etc/nginx/conf.d/00-tpe-governance.conf
+    mode: '0644'
+  when: inventory_hostname in groups['compute']
+  notify: Reload custom nginx
+
+- name: Deploy governance stack nginx reload watcher units
+  template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: '0644'
+  loop:
+    - tpe-governance-nginx-reload.service
+    - tpe-governance-nginx-reload.path
+  when: inventory_hostname in groups['compute']
+
+# Only the .path unit is enabled; the .service is oneshot and pulled in by the path unit.
+- name: Enable governance stack nginx reload watcher
+  systemd:
+    name: tpe-governance-nginx-reload.path
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - inventory_hostname in groups['compute']
+    - not ansible_check_mode
+
 # ── Control plane public ingress (tpe-px1 only) ──────────────────────────
 
 - name: Install certbot (control plane)

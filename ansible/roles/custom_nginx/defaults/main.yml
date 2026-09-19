@@ -24,3 +24,7 @@ custom_nginx_internal_cert_name: "tpe-internal"
 # (/opt/stacks, set in the komodo_periphery role) plus the repo name. The control stack's
 # .tpe vhosts are included from here — see templates/00-tpe-control.conf.j2.
 custom_nginx_tpe_control_dir: "/opt/stacks/tpe-control"
+
+# Where Komodo Periphery clones the tpe-governance repo (Material for MkDocs handbook).
+# Its handbook.tpe vhost is included from here — see templates/00-tpe-governance.conf.j2.
+custom_nginx_tpe_governance_dir: "/opt/stacks/tpe-governance"

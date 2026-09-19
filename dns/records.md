@@ -52,6 +52,7 @@ Authoritative zone served by Technitium DNS on tpe-px1 (`100.64.0.1:53`). Access
 | `camel.tpe` | A | 100.64.0.2 |
 | `tpe-agent.tpe` | A | 100.64.0.2 |
 | `netdata.tpe` | A | 100.64.0.2 |
+| `handbook.tpe` | A | 100.64.0.2 |
 
 ### tpe-dbx1 (100.64.0.3)
 

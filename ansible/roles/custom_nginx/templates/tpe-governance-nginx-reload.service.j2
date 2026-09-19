@@ -1,0 +1,12 @@
+[Unit]
+Description=Validate and reload nginx after a tpe-governance vhost change
+Documentation=https://github.com/Gitjames181/tpe-governance/blob/main/nginx/README.md
+After=network.target
+
+[Service]
+Type=oneshot
+# `nginx -t &&` is load-bearing. A bad vhost pushed to the repo would otherwise be reloaded
+# straight into a live nginx that also fronts the control stack and the FusionPBX/Mautic
+# estate. If validation fails the reload is skipped, nginx keeps its last good config, and
+# the failure is visible in `systemctl status tpe-governance-nginx-reload.service`.
+ExecStart=/bin/sh -c '{{ custom_nginx_nginx_binary }} -t && systemctl reload {{ custom_nginx_service_name }}'

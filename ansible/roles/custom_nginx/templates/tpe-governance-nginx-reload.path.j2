@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch tpe-governance nginx vhosts for changes
+Documentation=https://github.com/Gitjames181/tpe-governance/blob/main/nginx/README.md
+
+[Path]
+# Komodo Periphery runs as a *container*. It clones tpe-governance into
+# {{ custom_nginx_tpe_governance_dir }} and can restart containers, but it cannot
+# `systemctl reload nginx` on the host — nginx here is a host package (tpe-nginx), not a
+# service in the stack. Without this watcher, a vhost change is pulled to disk and then
+# silently ignored until someone reloads nginx by hand.
+PathChanged={{ custom_nginx_tpe_governance_dir }}/nginx/conf.d
+Unit=tpe-governance-nginx-reload.service
+
+[Install]
+WantedBy=multi-user.target

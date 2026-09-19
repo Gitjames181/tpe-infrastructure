@@ -1,0 +1,14 @@
+# Bridge between Ansible-managed nginx and the GitOps-managed governance stack.
+#
+# Ansible owns THIS FILE ONLY. The vhost(s) it pulls in live in the tpe-governance repo
+# (git@github.com:Gitjames181/tpe-governance.git) under nginx/conf.d/, cloned to
+# {{ custom_nginx_tpe_governance_dir }} by Komodo Periphery. Never add a server block here.
+#
+# Named 00- like the control-stack shim so both load before other conf.d files. It does NOT
+# declare `map $http_upgrade $connection_upgrade` — 00-tpe-control.conf declares it exactly
+# once and sorts first (control < governance), so the map is already in http scope when the
+# handbook vhost references it. A second declaration here would fail `nginx -t`.
+
+# `include` with a glob that matches nothing is not an error: if the clone is missing or
+# empty, nginx starts fine and handbook.tpe simply does not exist.
+include {{ custom_nginx_tpe_governance_dir }}/nginx/conf.d/*.conf;

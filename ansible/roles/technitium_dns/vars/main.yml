@@ -27,6 +27,8 @@ technitium_dns_records:
   # tpe-agent is Ansible's own (roles/tpe_agent), not control stack.
   - { name: tpe-agent,       ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: netdata,         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # handbook is the governance stack (tpe-governance repo, Material for MkDocs).
+  - { name: handbook,        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # Database (tpe-dbx1)
   - { name: db,        ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }
   - { name: redis,     ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }
