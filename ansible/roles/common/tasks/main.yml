@@ -96,19 +96,29 @@
   blockinfile:
     path: /etc/ssh/sshd_config
     marker: "# {mark} TPE SSH HARDENING"
+    # blockinfile inserts at EOF, so the Match block below is last in the file
+    # and nothing else falls into its scope. Global directives stay above it.
     block: |
       PasswordAuthentication no
       PubkeyAuthentication yes
       PermitRootLogin prohibit-password
       MaxAuthTries 3
       X11Forwarding no
-      # AllowTcpForwarding enabled for VS Code Remote SSH and dynamic port forwarding
-      AllowTcpForwarding yes
       ClientAliveInterval 300
       ClientAliveCountMax 2
       LoginGraceTime 30
       Protocol 2
+
+      # Global default: forwarding off
+      AllowTcpForwarding no
+
+      # Allow forwarding only from the VPN range
+      Match Address 100.64.0.0/24
+          AllowTcpForwarding yes
+          PermitOpen 127.0.0.1:*
+    validate: /usr/sbin/sshd -t -f %s
   notify: restart sshd
+  tags: [ssh]
 
 - name: Configure swap
   block:
