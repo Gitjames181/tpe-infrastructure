@@ -7,34 +7,51 @@ networks:
     driver: bridge
 
 volumes:
-  postgres_data:
   pgbouncer_data:
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # Debian/glibc — musl (alpine) cannot run the glibc wal-g binary that
+    # archive_command invokes; that was the root of INC-2026-09-24-20.
+    image: postgres:16
     container_name: postgres
     restart: unless-stopped
     networks:
       - db
     ports:
       - "{{ vpn_ip }}:5432:5432"
-    env_file: .env
+    env_file:
+      - .env
+      # WALG_*/AWS_*/PG* the in-container archive_command + backup-push need.
+      # Deployed by the walg role, which MUST run before this one (play order).
+      - /etc/walg/walg-container.env
+    sysctls:
+      # Container has no IPv6 route; disabling it removes the dead AAAA path to
+      # Hetzner S3 (IPv6 was a red herring in INC-2026-09-24-20; the real fix
+      # was the CA bundle mount below).
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
     environment:
       POSTGRES_USER: ${PG_SUPERUSER}
       POSTGRES_PASSWORD: ${PG_PASSWORD}
       POSTGRES_DB: tpe_primary
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Bind mount on the root disk. Data was moved off the Hetzner Cloud Volume
+      # back onto / after INC-2026-09-24-20 (WAL now bounded + archived); this
+      # replaced a named volume. See docs/procedures/wal-g-backups.md.
+      - /opt/postgres/data:/var/lib/postgresql/data
       - /opt/postgres/config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - /usr/local/bin/wal-g:/usr/local/bin/wal-g:ro
+      # postgres:16 (Debian) ships NO CA bundle — without this, wal-g's Go TLS
+      # to Hetzner S3 hangs silently (TLS alert → retry backoff, never errors).
+      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
     command: >
       postgres
       -c wal_level=replica
       -c archive_mode=on
       -c archive_command='wal-g wal-push %p'
-      -c archive_timeout=60
+      -c archive_timeout=300
       -c max_connections=200
       -c shared_buffers=512MB
       -c effective_cache_size=2GB

@@ -18,6 +18,9 @@
     - name: Load encrypted vault variables
       community.sops.load_vars:
         file: ../vars/vault.yml
+      # 'always' so tag-limited runs (e.g. --tags walg) still get the secrets the
+      # roles template — without it, --tags skips this and vault_* is undefined.
+      tags: always
 
   roles:
     - common
@@ -27,10 +30,19 @@
     - netdata
     - docker
     - custom_nginx
-    - postgres
+    # walg MUST precede postgres/mysql: it installs /usr/local/bin/wal-g (bind-
+    # mounted into the postgres container) and /etc/walg/walg-container.env (the
+    # postgres env_file). If postgres ran first the wal-g bind would create an
+    # empty directory and the missing env_file would hard-fail `compose up`.
+    # The role only installs binaries/env/crons — it does not exec the DB
+    # containers at deploy time, so running before them is safe.
+    - role: walg
+      tags: [walg, backups]
+    - role: postgres
+      tags: [postgres]
     - redis
-    - mysql
-    - walg
+    - role: mysql
+      tags: [mysql]
     # Detects and proves this host's provider resolvers, then writes resolv.conf.
     - role: dns_client
       tags: [dns_client, dns]

@@ -8,15 +8,26 @@
 # Both ports bound to VPN IP only.
 # =============================================================================
 
-- name: Create Postgres data directories
+- name: Create Postgres directories
   file:
     path: "{{ item }}"
     state: directory
     mode: '0750'
   loop:
     - /opt/postgres
-    - /opt/postgres/data
     - /opt/postgres/config
+
+- name: Create Postgres data dir (owned by the Debian postgres UID 999)
+  # Bind-mounted to /var/lib/postgresql/data. The Debian postgres:16 image runs
+  # as UID 999 (Alpine was UID 70 — that mismatch made the entrypoint fail on
+  # mkdir during INC-2026-09-24-20). Own it so a fresh initdb succeeds and an
+  # existing cluster keeps the right ownership.
+  file:
+    path: /opt/postgres/data
+    state: directory
+    owner: "999"
+    group: "999"
+    mode: '0700'
 
 - name: Deploy pg_hba.conf
   template:
@@ -48,6 +59,18 @@
   until: pg_ready.rc == 0
   retries: 15
   delay: 5
+  changed_when: false
+
+- name: Reconcile Postgres superuser password to the vault value
+  # PG_PASSWORD in .env only takes effect at initdb; on an already-initialized
+  # cluster the ONLY way to make the vault authoritative is ALTER ROLE. Without
+  # this task, rotating vault_pg_password silently no-ops the running server.
+  # Connects over the local socket (pg_hba 'local all all trust'), so no password
+  # is needed to authenticate for the change itself.
+  command: >
+    docker exec postgres psql -U {{ vault_pg_superuser }} -d postgres -v ON_ERROR_STOP=1 -c
+    "ALTER ROLE {{ vault_pg_superuser }} PASSWORD '{{ vault_pg_password }}';"
+  no_log: true
   changed_when: false
 
 - name: Create application database user

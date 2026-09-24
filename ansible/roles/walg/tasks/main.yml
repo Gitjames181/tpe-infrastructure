@@ -5,12 +5,19 @@
 #
 # Postgres:
 #   WAL archiving: continuous via archive_command in Postgres config.
-#   Base backup: daily at 02:00 UTC. Retention: 7 daily base backups.
+#   Base backup: daily at 02:00 UTC. With WALG_DELTA_MAX_STEPS=6 this is a full
+#     roughly weekly + up to 6 daily deltas anchored to it.
+#   Retention: retain FULL 2 — keep the 2 most recent full chains (~2 weeks).
+#     Deltas are anchored to ONE full; a corrupt full/delta kills its whole
+#     chain, so FULL 2 keeps one prior chain as a fallback. This is an
+#     OPERATIONAL window, NOT the statutory archive (that is Tier 2, deferred).
 #   Binary: /usr/local/bin/wal-g (wal-g-pg-* build, mounted into container).
 #
 # MySQL:
 #   Binlog archiving: every 5 minutes via cron.
-#   Base backup: daily at 04:00 UTC. Retention: 7 daily base backups.
+#   Base backup: daily at 04:00 UTC (logical mysqldump stream — no deltas).
+#   Retention: retain FULL 7 — every dump is standalone, so this is exactly
+#     7 independent daily dumps = 7 days. Operational window, not statutory.
 #   Binary: /usr/local/bin/wal-g-mysql (wal-g-mysql-* build, runs on host).
 #   Connects to MySQL via TCP DSN — no binary-in-container needed.
 #
@@ -51,30 +58,23 @@
     state: directory
     mode: '0750'
 
-- name: Deploy WAL-G environment config
+- name: Deploy WAL-G container env config (Postgres archiver + backup-push)
+  # Mounted into the postgres container via env_file. Both archive_command and
+  # backup-push run IN-CONTAINER and read WALG_*/AWS_*/PG* from here. There is
+  # deliberately no host-side walg.env / walg-push wrapper: running wal-g on the
+  # host with PGHOST={{ vpn_ip }} is the INC-2026-09-24-20 healthcheck-hang trap.
   template:
-    src: walg.env.j2
-    dest: /etc/walg/walg.env
+    src: walg-container.env.j2
+    dest: /etc/walg/walg-container.env
     mode: '0600'
-
-- name: Deploy WAL-G wrapper script (for archive_command)
-  copy:
-    dest: /usr/local/bin/walg-push
-    content: |
-      #!/bin/bash
-      set -a
-      source /etc/walg/walg.env
-      set +a
-      exec wal-g wal-push "$@"
-    mode: '0755'
 
 - name: Deploy base backup cron job
   cron:
     name: "WAL-G daily base backup"
     hour: "2"
     minute: "0"
+    # No host env needed — the container reads WALG_*/PG* from its env_file.
     job: >
-      set -a && source /etc/walg/walg.env && set +a &&
       docker exec postgres wal-g backup-push /var/lib/postgresql/data/pgdata
       >> /var/log/walg-backup.log 2>&1
 
@@ -83,9 +83,12 @@
     name: "WAL-G retention cleanup"
     hour: "3"
     minute: "0"
+    # retain FULL 2: keep the 2 most recent full chains (~2 weeks with weekly
+    # fulls). Deltas anchor to one full, so FULL 2 keeps one prior chain as a
+    # fallback if the live full/delta is corrupt. FULL 1 would leave no fallback.
+    # Runs in-container; no host env needed.
     job: >
-      set -a && source /etc/walg/walg.env && set +a &&
-      docker exec postgres wal-g delete retain FULL 7 --confirm
+      docker exec postgres wal-g delete retain FULL 2 --confirm
       >> /var/log/walg-cleanup.log 2>&1
 
 # -----------------------------------------------------------------------------
@@ -140,16 +143,58 @@
     name: "WAL-G MySQL retention cleanup"
     hour: "5"
     minute: "0"
+    # retain FULL 7: logical dumps are standalone (no delta chain), so this is
+    # exactly 7 independent daily dumps = a true 7-day window.
     job: >
       set -a && source /etc/walg/walg-mysql.env && set +a &&
       wal-g-mysql delete retain FULL 7 --confirm
       >> /var/log/walg-mysql-cleanup.log 2>&1
 
-- name: Deploy MySQL binlog archiving cron job
+- name: Deploy MySQL binlog archiving cron job (DISABLED — binlog PITR not wired)
+  # Correct subcommand is `binlog-push` (not `wal-push`), but it reads binlogs by
+  # the server-reported path (/var/lib/mysql/binlog.*) which differs from the host
+  # path (/opt/mysql/data/binlog.*). Until that mismatch is resolved this cron
+  # would fail every 5 min, so it is deployed DISABLED. RPO stays at the daily
+  # base backup. Re-enable once the path mismatch is fixed (procedure doc §3).
   cron:
     name: "WAL-G MySQL binlog push"
     minute: "*/5"
+    disabled: true
     job: >
       set -a && source /etc/walg/walg-mysql.env && set +a &&
-      wal-g-mysql wal-push
+      wal-g-mysql binlog-push
       >> /var/log/walg-mysql-binlog.log 2>&1
+
+# -----------------------------------------------------------------------------
+# Log rotation — the WAL-G crons append (`>>`) to /var/log/walg-*.log forever
+# with no built-in bound. These logs are tiny (a few KB per run), but "append
+# forever" is exactly the class of unbounded growth that took this host down,
+# so cap it. Budget: size 5M x 3 rotations x 5 files => < ~30 MB total, well
+# inside baselines/tpe-dbx1-disk-growth-budget.md. (Container stdout is capped
+# separately by the docker daemon's json-file 50m x 5 log-opts.)
+# -----------------------------------------------------------------------------
+- name: Cap WAL-G cron log growth (logrotate)
+  copy:
+    dest: /etc/logrotate.d/walg
+    mode: '0644'
+    content: |
+      # Managed by Ansible (roles/walg). Bounds the WAL-G cron output logs.
+      /var/log/walg-backup.log
+      /var/log/walg-cleanup.log
+      /var/log/walg-mysql-backup.log
+      /var/log/walg-mysql-cleanup.log
+      /var/log/walg-mysql-binlog.log {
+          # /var/log is root:syslog 775 (group-writable) on Ubuntu, so logrotate
+          # refuses to rotate unless told which user/group to run as. These logs
+          # are written by root's crontab and owned root:root, so su root root.
+          # Without this directive logrotate SKIPS every file and the cap is a
+          # no-op — the exact silent-unbounded-growth failure this guards against.
+          su root root
+          size 5M
+          rotate 3
+          compress
+          delaycompress
+          missingok
+          notifempty
+          copytruncate
+      }
