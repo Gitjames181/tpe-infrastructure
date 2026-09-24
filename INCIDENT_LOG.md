@@ -98,6 +98,14 @@ Control server is `headscale.thrillingpursuit.org`.
 | A Docker named volume is mounted at a path the image never writes to (state on the writable layer) | [INC-2026-09-15-19](#inc-2026-09-15-19) |
 | A token in a `.git/config` — check **all** of `/opt/stacks/*/`, not one | [INC-2026-09-10-12](#inc-2026-09-10-12) |
 | `AllowTcpForwarding` reported changed on every single tpe-dbx1 run | [Not a fault](#not-a-fault--known-benign-churn) |
+| tpe-dbx1 enterprise apps go offline every ~9–10 days | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `postgres` container in `Restarting` loop; `df` shows the data volume 100% full | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `FATAL: could not write to file "pg_wal/xlogtemp.NN": No space left on device` | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `pg_wal` is hundreds of GB while every database is a few MB | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| Thousands of `.ready` files and ~1 `.done` in `pg_wal/archive_status/` | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `archive_command` / `wal-g wal-push` fails; WAL never recycles | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `wal-g: command not found` / `sh: /usr/local/bin/wal-g: not found` / exit 127 (file exists) | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `walg-runner` / `base-backup.sh` container `Exited (127)` | [INC-2026-09-24-20](#inc-2026-09-24-20) |
 
 ---
 
@@ -1763,6 +1771,244 @@ the image actually writes to — here, that it equals `CELLS_WORKING_DIR`.
 
 ---
 
+## INC-2026-09-24-20
+
+### tpe-dbx1 filled its 295 GB data volume every ~9–10 days — 279 GB of it was unrecyclable Postgres WAL, because `archive_command` runs a glibc `wal-g` inside a musl (Alpine) Postgres
+
+- **Status:** **RESOLVED — live host (2026-09-24) and repo (2026-09-25).** Space reclaimed, Postgres
+  back online, and a **working WAL-G archiver + verified initial base backup** are now live on tpe-dbx1
+  (see *Resolution* below). The real fix replaces the earlier `'/bin/true'` stopgap: WAL now ships to
+  Hetzner S3 continuously and `wal-g backup-list` shows `base_0000000100000045000000C6`. **The Ansible
+  templates were reconciled to this live config on 2026-09-25**, so the [INC-2026-09-10-07](#inc-2026-09-10-07)
+  revert-on-deploy trap is closed: `compose.yml.j2` (Debian `postgres:16`, CA bundle mount,
+  `archive_timeout=300`, `/opt/postgres/data` bind, IPv6 off, `walg-container.env` env_file) and the
+  `walg` role (container env_file/socket `PGHOST`, `retain FULL 2` / MySQL `retain FULL 7`, binlog cron
+  disabled) now match live; dead `walg.env.j2` removed; role order fixed (`walg`→`postgres`/`mysql`);
+  `ALTER ROLE` reconcile task added; syntax-check passes. One intentional divergence — the template
+  drops the live compose's hardcoded S3-IP `extra_hosts` pin, so the first deploy recreates Postgres
+  once. Also on 2026-09-25 the DB data was **migrated back off the 300 GB Hetzner Cloud Volume onto the
+  root disk** (`/opt/postgres/data` bind on `/dev/sda1`) now that WAL is bounded. Remaining OPEN:
+  (1) commit + deploy the reconciled Ansible; (2) delete the OS-detached Hetzner Cloud Volume
+  `scsi-0HC_Volume_106859612` in the console to stop billing; (3) MySQL binlog PITR path mismatch +
+  `my.cnf` not loaded; (4) rotate the S3 key **and** MySQL root password that leaked in cleartext during
+  diagnosis. (Retention was set to Tier-1 operational `retain FULL 2`/`FULL 7`, not the earlier
+  indefinite-retention idea; statutory retention is Tier 2 and deferred.)
+- **Severity:** **Critical** — recurrent full outage of every enterprise app backed by tpe-dbx1
+  Postgres (Metabase, FreePBX/telecom, Superset analytics, the taskboard, Airflow, Roundcube mail,
+  Pydio, Authentik-adjacent apps). No point-in-time recovery existed, and **no base backups existed
+  either**, so a disk-full corruption would have been unrecoverable.
+- **Discovered:** 2026-09-24, investigating why "enterprise applications go offline every ~9/10 days."
+- **Hosts:** tpe-dbx1 (`postgres` container in `/opt/postgres/compose.yml`; `tpe-dbx1-walg-runner`).
+
+#### What was observed
+
+`docker ps -a` showed `postgres` in a `Restarting (1)` loop and `tpe-dbx1-walg-runner` `Exited (127)`.
+`df -h` showed the dedicated data volume full:
+
+```
+/dev/sdb  295G  280G   11M 100% /mnt/tpe-dbx1-vol-01
+```
+
+Both MySQL and Postgres data live on this volume via the bind mounts in `/etc/fstab`. Postgres logs
+were a tight crash loop — recovery would complete, then die on the next write:
+
+```
+LOG:  redo done at 45/A800EEA0
+FATAL:  could not write to file "pg_wal/xlogtemp.29": No space left on device
+LOG:  startup process (PID 29) exited with exit code 1
+LOG:  database system is shut down
+```
+
+#### The premise was wrong: no application is consuming the storage
+
+The instinct was to find the application filling the database and throttle it. **Measured on disk, every
+database is trivially small; 279 GB of the 295 GB volume is Postgres WAL that will not recycle.**
+
+| Object | On-disk |
+|---|---|
+| `postgres-data/pgdata/pg_wal` (17,816 × 16 MB segments) | **279 GB** |
+| `postgres-data/pgdata/base` (all 12 databases combined) | 125 MB |
+| `mysql-data` (all schemas + InnoDB system files) | 722 MB |
+
+Live logical database sizes once Postgres was back up (largest first):
+
+| Engine | Database | Size (GB, 2 dp) |
+|---|---|---|
+| Postgres | `mb_metabase` | 0.02 |
+| Postgres | `fpbx_telecom` | 0.02 |
+| Postgres | `ss_analytics` | 0.01 |
+| Postgres | `vk_taskboard` | 0.01 |
+| Postgres | `af_workflow` | 0.01 |
+| Postgres | `rc_mailstore` | 0.01 |
+| Postgres | `tpe_primary` | 0.01 |
+| Postgres | `pydio` | 0.01 |
+| Postgres | `authentik` (local copy; the live IdP uses its own PG — see README) | 0.01 |
+| Postgres | `postgres` / `template0` / `template1` | 0.01 each |
+| MySQL | `cells` (Pydio Cells backing store) | 0.41 |
+| MySQL | `mkt_crm` | 0.02 |
+| MySQL | everything else (`sys`, `web_stats`, `p202_track`, …) | 0.00 |
+
+No single database exceeds **0.02 GB**. The application data footprint is under 1 GB across both
+engines. The storage growth is **100% WAL retention**, not application data.
+
+#### Root cause
+
+Postgres runs (from `postmaster.opts`) with:
+
+```
+archive_mode=on   archive_command='wal-g wal-push %p'   archive_timeout=60
+```
+
+`archive_command` is executed **inside the `postgres:16-alpine` container**. `compose.yml` bind-mounts
+the host binary in: `/usr/local/bin/wal-g:/usr/local/bin/wal-g:ro`. But that binary is
+**dynamically linked against glibc**:
+
+```
+libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6
+/lib64/ld-linux-x86-64.so.2            ← required interpreter
+```
+
+and the Alpine image is **musl** — it has no glibc and no such loader:
+
+```
+$ ls /lib64/ld-linux-x86-64.so.2   →  No such file or directory
+```
+
+So the kernel cannot load the interpreter and the exec fails **before wal-g runs a single line**. Linux
+reports the missing-interpreter case as *"not found"*, which is why it looks like a `$PATH` bug even
+though the file is present:
+
+```
+sh: /usr/local/bin/wal-g: not found   →  exit 127
+```
+
+Postgres, by design, **will not recycle or remove a WAL segment until `archive_command` returns 0**.
+Every call returned 127, so every segment was pinned. Result: **17,816 `.ready` files and exactly 1
+`.done`** in `pg_wal/archive_status/`, holding WAL continuously from **2026-08-13 → 2026-09-23**.
+
+Compounding it, `archive_timeout=60` forces a full 16 MB segment switch **every 60 s even on an idle
+cluster**, so WAL accrued at **~7 GB/day** (285 GB over 40.5 days). Each time an operator manually
+freed ~60–70 GB, the volume refilled in **≈9 days** — which *is* the reported outage cadence.
+
+The **same glibc-in-Alpine mismatch** breaks `tpe-dbx1-walg-runner` (`base-backup.sh: wal-g: command
+not found`, exit 127), so **no base backups exist either.** There was neither WAL archiving nor a base
+backup — no recovery path at all — while the failure state was silently filling the disk.
+
+This is the second, worse consequence of the WAL-G libc mismatch that had previously been noted only in
+operator memory and **never written down here**; that undocumented gap is part of why it recurred.
+
+#### Why it was not detected sooner
+
+- The symptom (`No space left on device`, apps down) points at "storage," not at "the backup tool never
+  runs." The exit code 127 reads as a `$PATH` typo, not a libc/loader mismatch.
+- Nothing alerts on WAL depth, on `archive_command` failure, on `.ready`/`.done` skew, or on the
+  `walg-runner` `Exited (127)` state. `docker ps` even reports `postgres` *healthy* between crashes.
+- The recurring fix was manual space-clearing, which resets the clock without touching the cause — so
+  the incident recurred every ~9–10 days instead of being diagnosed once.
+
+#### What was done to recover (2026-09-24, on the live host)
+
+Recovery used Postgres's own purpose-built tools — **no blind `rm` of WAL**:
+
+1. `docker stop postgres` to end the crash loop.
+2. `pg_controldata` (via a one-off `postgres:16-alpine` container on the volume) gave the minimum WAL
+   needed for recovery: **`Latest checkpoint's REDO WAL file: 0000000100000045000000A5`**. No
+   replication slots were pinning WAL (`pg_replslot` empty), so everything older than that file was
+   provably safe to remove.
+3. `pg_archivecleanup <pg_wal> 0000000100000045000000A5` — dry-run first (`-n`) showed 17,812 of 17,816
+   removable; then executed. Stale `*.ready` status files cleared.
+4. Volume went **100% → 1%** (280 GB → 913 MB used; `pg_wal` 279 GB → 66 MB).
+5. Stopgap so WAL recycles instead of pinning: in `/opt/postgres/compose.yml`, `archive_command`
+   `'wal-g wal-push %p'` → `'/bin/true'` and `archive_timeout` `60` → `300`. (`archive_mode` left `on`,
+   so restoring real archiving is a `SIGHUP` config reload, no restart.) Backup taken:
+   `compose.yml.bak.<ts>`.
+6. `docker compose up -d postgres` → recovery completed, end-of-recovery checkpoint clean,
+   `pg_isready` = *accepting connections*, `Up (healthy)`. WAL now stable at 6 segments / 80 MB.
+
+`archive_command='/bin/true'` **silently discards WAL** (no PITR) — acceptable only because there was
+no working archiving or base backup to lose. It is a bridge, not the fix.
+
+#### Resolution — real WAL-G archiver live (2026-09-24)
+
+The `'/bin/true'` stopgap was replaced with a working archiver. Getting there uncovered **four**
+stacked failures, each masking the next — worth recording because only the first was known going in:
+
+1. **glibc vs musl (known).** Swapped `image: postgres:16-alpine` → `postgres:16` (Debian/glibc) so the
+   mounted `wal-g` can execute. *Not a version change* — same PG 16, same data volume.
+2. **UID mismatch on recreate.** Alpine's `postgres` is UID 70; Debian's is UID 999. The data volume
+   root (`/var/lib/postgresql/data`) was owned by 70 → entrypoint `mkdir` failed, container unhealthy.
+   Fixed with `chown 999:999` on the volume root + `chown -R 999:999 …/pgdata` (contents were already
+   999). Any Alpine→Debian Postgres move needs this.
+3. **`PGHOST` clobbered the healthcheck.** Injecting the host `walg.env` put `PGHOST=100.64.0.3` (the
+   Tailscale IP) into the container, so `pg_isready` and `backup-push` tried to reach the VPN IP from
+   inside the container and hung. Fixed by giving the container its own env file
+   `/etc/walg/walg-container.env` with `PGHOST=/var/run/postgresql` (local socket) and
+   `PGDATABASE=tpe_primary` (else `backup-push` connects to a DB named after the user and fails
+   `3D000`).
+4. **No CA bundle — the real blocker.** The Debian `postgres:16` image ships **no**
+   `/etc/ssl/certs/ca-certificates.crt`, so wal-g's Go TLS client could not verify Hetzner's S3
+   certificate. Every upload completed the TCP+TLS handshake, then wal-g sent a TLS alert and closed,
+   retrying with exponential backoff — presenting as a silent ~60 s **hang**, not an error. A packet
+   capture (clean data flow, no retransmits, client-initiated FIN right after the server cert, backoff
+   gaps 0.7→4.9 s) is what isolated it. Fixed by mounting the host bundle read-only:
+   `/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. (IPv6 was investigated and
+   ruled out — the container has no IPv6 route, but wal-g fell back to IPv4 fine; the `sysctls` disabling
+   IPv6 and the `extra_hosts` IPv4 pin are harmless belt-and-braces and can stay or go.)
+
+After all four: `archive_command='wal-g wal-push %p'` restored, `archive_timeout=300`, container
+healthy, `pg_stat_archiver.failed_count=0`, `.ready` backlog 0, `pg_wal` ~98 MB, disk 1%. Initial base
+backup `base_0000000100000045000000C6` pushed and confirmed via `wal-g backup-list`. pgBouncer stayed
+healthy throughout (app path uninterrupted apart from the few-second container recreates).
+
+**Live compose config (now mirrored into Ansible as of 2026-09-25):** image `postgres:16`; `env_file`
+list adds `/etc/walg/walg-container.env`; volume mount of the CA bundle; `archive_command`/`archive_timeout`
+restored; `sysctls` IPv6-disable; `/opt/postgres/data` bind. The template deliberately omits the live
+`extra_hosts` S3-IP pin (redundant once the CA bundle is mounted + IPv6 is off), so the first deploy
+recreates Postgres once to drop it. The data-dir `chown 999:999` is a dedicated role task, not compose.
+
+#### What now prevents recurrence
+
+- **[RESOLVED 2026-09-25 — repo] The Ansible templates were reconciled to the live working config.**
+  `compose.yml.j2` now ships Debian `postgres:16`, the CA bundle mount, `archive_timeout=300`, the
+  `/opt/postgres/data` bind, IPv6 off, and the `walg-container.env` env_file; the `walg` role ships the
+  container env_file/socket `PGHOST`, `retain FULL 2` / MySQL `retain FULL 7`, and the disabled binlog
+  cron. Dead `walg.env.j2` removed, role order fixed (`walg`→`postgres`/`mysql`), `ALTER ROLE` reconcile
+  task added, syntax-check passes. The [INC-2026-09-10-07](#inc-2026-09-10-07) revert-on-deploy trap is
+  closed. (One intentional divergence: the template omits the live `extra_hosts` S3-IP pin, so the first
+  deploy recreates Postgres once.) Not yet committed/deployed.
+- **[OPEN — design] Give WAL-G a runtime it can execute in.** Pick one:
+  (a) a **musl-static** `wal-g` build baked into the image; (b) run archiving from a **glibc sidecar**
+  (the existing `ghcr.io/…/walg-postgres:16` image, which *does* run wal-g v3.0.3) invoked over a
+  shared socket/volume rather than from inside the Alpine container; or (c) move Postgres to the
+  **Debian `postgres:16`** image so the existing glibc binary just works. Then `archive_command` returns
+  0, WAL drains automatically, and `base-backup.sh` succeeds — restoring both archiving and base
+  backups. See the standing procedure below.
+- **Standing procedure added:** *"tpe-dbx1 Postgres WAL / archiving health"* runbook (below), to be
+  wired as a monitored check so this is caught by an alert, not by an outage.
+
+#### Standing procedure — tpe-dbx1 Postgres WAL & archiving (long-term)
+
+Run this the moment tpe-dbx1 apps go dark, or on a schedule as a health check:
+
+1. **Is the volume filling?** `df -h /` (data moved to the root disk `/dev/sda1` on 2026-09-25; the old
+   300 GB `/mnt/tpe-dbx1-vol-01` cloud volume is retired). Over ~70% investigate; at 100% expect the
+   crash loop and `No space left on device`.
+2. **Is it WAL?** `du -sh /opt/postgres/data/pgdata/pg_wal` vs `/opt/postgres/data/pgdata/base`. WAL ≫
+   base ⇒ this incident class.
+3. **Is archiving failing?** Count `…/pg_wal/archive_status/*.ready` vs `*.done`. A large `.ready`
+   backlog with a near-zero `.done` count ⇒ `archive_command` is failing; confirm with
+   `SELECT * FROM pg_stat_archiver;` (look at `failed_count` ≫ `archived_count`) once PG is up.
+4. **Recover safely (never `rm` WAL blind):** stop PG → `pg_controldata` for the REDO WAL file → check
+   `pg_replication_slots` for any slot pinning WAL → `pg_archivecleanup -n` (preview) then real run with
+   the REDO file as the cutoff. Only then restart.
+5. **Stop it refilling:** ensure `archive_command` actually exits 0. If the real archiver is broken and
+   apps are down, `'/bin/true'` + a wider `archive_timeout` is the emergency bridge; treat restoring a
+   working archiver + a verified base backup as a **P1 follow-up**, not optional.
+6. **Guardrails to add:** alert on WAL directory size and on `pg_stat_archiver.failed_count`; alert on
+   any container in `Exited`/`Restarting`; set `archive_library`/command health into the deploy's
+   post-checks; and once a real archiver exists, cap risk with a monitored `max_slot_wal_keep_size` and
+   a routine `base-backup` verification.
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -1829,6 +2075,9 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-09-10 | **uncommitted** | INC-2026-09-10-09: `qemu-user-static` + `systemd-binfmt` in the `docker` role. |
 | 2026-09-10 | **uncommitted** | INC-2026-09-10-04c/d, -06, -07: four `check_mode` fixes, nginx WebSocket restoration, `my.cnf` templating, widened ingress checks, this log. |
 | 2026-09-15 | live host + `tpe-storage`@`main` | INC-2026-09-15-19: Cells datasource buckets repaired (`pydio/fix-datasources.jq`), shared cert reissued with SAN + nginx reloaded on rmt1, state volume migrated and compose mount corrected to `/var/cells`. Applied to the live host; compose + docs pushed to `tpe-storage`. |
+| 2026-09-24 | live host only (`/opt/postgres/compose.yml`) | INC-2026-09-24-20: reclaimed 279 GB of pinned Postgres WAL via `pg_archivecleanup` (kept the REDO segment onward); volume 100%→1%; `archive_command 'wal-g wal-push %p'`→`'/bin/true'`, `archive_timeout 60`→`300` as a stopgap; Postgres back online healthy. **Superseded same day by the real fix (next row).** |
+| 2026-09-24 | live host only (`/opt/postgres/compose.yml`, `/etc/walg/walg-container.env`) | INC-2026-09-24-20 *Resolution*: replaced the stopgap with a working WAL-G archiver — image `postgres:16` (Debian), `archive_command='wal-g wal-push %p'`, CA bundle mounted, `walg-container.env` (socket `PGHOST` + `PGDATABASE`), data volume `chown 999`. Continuous WAL shipping verified (`failed_count=0`); initial base backup `base_0000000100000045000000C6` confirmed in S3. Reconciled into Ansible the next day (next row). |
+| 2026-09-25 | **uncommitted** (`ansible/roles/postgres/`, `ansible/roles/walg/`, `ansible/playbooks/tpe-dbx1.yml`) | INC-2026-09-24-20 follow-up: reconciled the Ansible templates to the live working config (Debian `postgres:16`, CA bundle mount, `archive_timeout=300`, `/opt/postgres/data` bind, IPv6 off, container env_file/socket `PGHOST`); set retention `retain FULL 2` (PG) / `FULL 7` (MySQL); removed dead `walg.env.j2`; fixed role order (`walg`→`postgres`/`mysql`); added `ALTER ROLE` password-reconcile task; disabled the MySQL binlog cron. Syntax-check passes. Also migrated DB data back off the 300 GB Hetzner Cloud Volume onto the root disk (`/opt/postgres/data` on `/dev/sda1`); cloud volume `scsi-0HC_Volume_106859612` OS-detached, pending console deletion. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.
