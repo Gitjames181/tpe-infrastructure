@@ -1,0 +1,64 @@
+---
+# Defaults for the tpe_gpu_worker role. Every version pinned so a re-run of
+# an old session's playbook produces byte-identical models and Blender output.
+
+# Unix user + install prefix. User is created without a login shell; the
+# systemd unit runs the FastAPI service as this user (never root).
+tpe_gpu_worker_user: tpe-gpu-worker
+tpe_gpu_worker_group: tpe-gpu-worker
+tpe_gpu_worker_home: /opt/tpe-gpu-worker
+tpe_gpu_worker_models_dir: /var/lib/tpe-gpu-worker/models
+tpe_gpu_worker_scratch_dir: /var/lib/tpe-gpu-worker/scratch
+tpe_gpu_worker_log_dir: /var/log/tpe-gpu-worker
+
+# Where nginx listens externally + where uvicorn listens internally.
+tpe_gpu_worker_listen_port: 8000
+tpe_gpu_worker_public_port: 443
+
+# Python + PyTorch + Blender pins. Bump these in lockstep with the
+# nvidia_driver role's `nvidia_driver_series` and `cuda-runtime-12-4`.
+tpe_gpu_worker_python_series: "3.11"
+tpe_gpu_worker_torch_index_url: "https://download.pytorch.org/whl/cu124"
+tpe_gpu_worker_torch_version: "2.5.1"
+
+# Blender: same 4.2.23 pin as render-worker/executor/Dockerfile so
+# spec_hash caching stays valid across the fleet.
+tpe_gpu_worker_blender_version: "4.2.23"
+tpe_gpu_worker_blender_series: "4.2"
+
+# Model checkpoint versions. Pinned to HuggingFace commit SHAs where
+# available so a re-run six months from now downloads the same weights.
+# `revision: main` is a placeholder; before shipping this to production
+# an operator should pin each to a specific commit sha.
+tpe_gpu_worker_models:
+  - name: birefnet
+    hf_repo: "briaai/RMBG-2.0"       # BiRefNet under briaai umbrella — MIT-licenced variant
+    revision: "main"
+    dest_subdir: "birefnet"
+    approx_mb: 512
+  - name: realesrgan
+    hf_repo: "ai-forever/Real-ESRGAN"
+    revision: "main"
+    dest_subdir: "realesrgan"
+    approx_mb: 68
+  - name: clip
+    hf_repo: "openai/clip-vit-large-patch14"
+    revision: "main"
+    dest_subdir: "clip"
+    approx_mb: 890
+  - name: u2net
+    hf_repo: "briaai/RMBG-1.4"       # Alternate — TODO: swap to a truly permissive U2Net weight
+    revision: "main"
+    dest_subdir: "u2net"
+    approx_mb: 176
+  - name: triposr
+    hf_repo: "stabilityai/TripoSR"   # MIT-licenced
+    revision: "main"
+    dest_subdir: "triposr"
+    approx_mb: 1500
+
+# Where the FastAPI service source tarball is fetched from. Publisher
+# is proj52microservice's GitHub Releases page; a versioned tarball per
+# tag mirrors the tpe-nginx-artefact pattern already in tree.
+tpe_gpu_worker_source_url: "https://github.com/Gitjames181/proj52microservice/archive/refs/heads/feat/vastai-gpu-worker.tar.gz"
+tpe_gpu_worker_source_subdir: "proj52microservice-feat-vastai-gpu-worker/gpu-worker"

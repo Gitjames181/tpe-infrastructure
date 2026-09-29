@@ -1,0 +1,15 @@
+---
+# Handlers for the nvidia_driver role.
+
+- name: reboot host
+  # Fired when the NVIDIA driver installs fresh. The kernel module can't
+  # load against a running kernel that predates the driver.
+  # 600s timeout covers Vast.ai's typical VM reboot cadence (~30-60s).
+  reboot:
+    reboot_timeout: 600
+    msg: "Rebooting to load fresh NVIDIA driver"
+
+- name: reload sysctl
+  # Applies /etc/sysctl.d/99-tpe-gpu.conf without waiting for reboot.
+  command: sysctl --system
+  changed_when: false

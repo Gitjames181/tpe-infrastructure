@@ -1,0 +1,11 @@
+---
+# Defaults for the nvidia_driver role. Overridable via inventory / --extra-vars.
+
+# LTS-server driver series. 535 matches CUDA 12.4 runtime. Bumping this
+# requires bumping cuda-runtime-* + the PyTorch wheel index used in
+# tpe_gpu_worker role in lockstep.
+nvidia_driver_series: 535
+
+# The Unix user the worker service runs as. Elevated fd limits apply to
+# this user. tpe_gpu_worker role creates it.
+tpe_gpu_worker_user: tpe-gpu-worker

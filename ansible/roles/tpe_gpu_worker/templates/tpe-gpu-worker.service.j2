@@ -1,0 +1,54 @@
+[Unit]
+Description=TPE Product-Enrichment GPU Worker (FastAPI)
+Documentation=https://github.com/Gitjames181/proj52microservice/tree/feat/vastai-gpu-worker/gpu-worker
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target nvidia-persistenced.service
+
+[Service]
+Type=simple
+User={{ tpe_gpu_worker_user }}
+Group={{ tpe_gpu_worker_group }}
+WorkingDirectory={{ tpe_gpu_worker_home }}
+EnvironmentFile={{ tpe_gpu_worker_home }}/worker.env
+
+# NUMA-aware pinning — the RTX 3090 hosts sit on PCIe Gen4 x16 attached
+# to CPU node 0 on Vast.ai's typical AM4/AM5 hardware; pin the uvicorn
+# process to cores 0-8 to keep memory traffic on the same NUMA node.
+# `taskset -c 0-8` is a no-op on single-node hosts, so this is safe
+# everywhere.
+ExecStart=/usr/bin/taskset -c 0-8 {{ tpe_gpu_worker_home }}/venv/bin/uvicorn \
+    app.main:app \
+    --host 127.0.0.1 \
+    --port {{ tpe_gpu_worker_listen_port }} \
+    --workers 1 \
+    --log-level info \
+    --no-access-log
+
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+
+# Security hardening — matches TPE common role's baseline posture.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths={{ tpe_gpu_worker_home }} {{ tpe_gpu_worker_models_dir }} {{ tpe_gpu_worker_scratch_dir }} {{ tpe_gpu_worker_log_dir }} /tmp
+CapabilityBoundingSet=
+LockPersonality=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+MemoryDenyWriteExecute=false  # PyTorch JIT needs W+X
+
+# GPU access — the systemd unit runs as tpe-gpu-worker, but nvidia-uvm
+# and /dev/nvidia* need to be readable. Nvidia driver defaults grant
+# world-read on those device nodes, so no explicit DeviceAllow needed.
+
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

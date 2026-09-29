@@ -48,3 +48,32 @@ vault_airflow_fernet_key: "your-airflow-fernet-key-base64"
 # Superset
 vault_superset_db_password: "your-superset-db-password"
 vault_superset_secret_key: "your-superset-secret-key"
+
+# ── GPU worker (roles/tpe_gpu_worker, roles/nvidia_driver) ─────────────────────
+# Session-scoped Vast.ai RTX 3090 worker for CV enrichment. woointegration
+# triggers provisioning; proj52 dispatches to the ready worker.
+
+# Bearer token from https://console.vast.ai/account/. woointegration uses it
+# to create/destroy the instance; proj52's Vast client uses it for reconcile.
+vault_vast_api_key: "vast-api-key-here"
+
+# HMAC-SHA256 secret the worker signs its ready-callback payload with.
+# Verified by woointegration's GpuWorkerReadyController.
+# Generate with: openssl rand -hex 32
+vault_worker_callback_hmac_secret: "openssl-rand-hex-32-output-here"
+
+# Optional. HuggingFace token used by the parallel model-download step in
+# roles/tpe_gpu_worker/tasks/main.yml to avoid rate limits during
+# provisioning. Blank is fine — public repos work without a token, just
+# slower on retries.
+vault_huggingface_token: ""
+
+# S3 credentials the worker uses to upload finished assets. Deliberately
+# separate from the fleet-wide vault_s3_* pair above so a compromised
+# worker instance's blast radius is one bucket + one namespace, not the
+# whole TPE S3 estate. Generate a scoped IAM user with s3:PutObject on
+# a `render-jobs/*` prefix only.
+vault_s3_worker_access_key_id: "AKIA..."
+vault_s3_worker_secret_access_key: "..."
+vault_s3_worker_region: "us-east-1"
+vault_s3_worker_bucket: "tpe-media-assets"

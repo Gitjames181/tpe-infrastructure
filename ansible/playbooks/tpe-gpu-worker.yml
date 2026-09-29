@@ -1,0 +1,113 @@
+---
+# =============================================================================
+# PLAYBOOK: tpe-gpu-worker.yml
+# Provisions a fresh Ubuntu 22.04 VM (typically a Vast.ai RTX 3090 rental)
+# into a working TPE product-enrichment GPU worker. Operator-triggered from
+# woointegration; the box lives for a single enrichment session then gets
+# destroyed.
+#
+# What this playbook is:
+#   - The same security-baseline stack every other TPE server gets
+#     (common + ufw + fail2ban + crowdsec + custom_nginx + docker).
+#   - Plus nvidia_driver (CUDA 12.4 + toolkit + kernel tuning).
+#   - Plus tpe_gpu_worker (FastAPI service + pinned model checkpoints
+#     + Blender 4.2.3 + systemd unit).
+#   - Ends by curling the woointegration ready-callback with an HMAC-
+#     signed payload — that's the signal that flips the enrichment gate
+#     open across the tenant staging Kanban.
+#
+# What this playbook is NOT:
+#   - A place to store per-session state. Every operator session is a
+#     fresh VM; nothing on the box survives the session.
+#   - A per-product provisioner. One session, many products.
+#
+# Usage:
+#   ansible-playbook \
+#     -i "<vast_public_ip>," \
+#     --user root \
+#     --private-key ~/.ssh/id_ed25519_tpe \
+#     --ssh-common-args '-o StrictHostKeyChecking=no' \
+#     --extra-vars "session_id=<uuid> \
+#                   worker_callback_url=https://woointegration.mugfulmuse.com \
+#                   vast_instance_id=<vast_id>" \
+#     playbooks/tpe-gpu-worker.yml
+#
+# The operator has already added their SSH pubkey to /root/.ssh/authorized_keys
+# on the Vast console (out-of-band; not automated in this iteration).
+# =============================================================================
+
+- name: Provision GPU worker for enrichment session
+  hosts: all
+  become: true
+  gather_facts: true
+
+  # The three --extra-vars values above are required. Every invocation via
+  # woointegration's RunGpuWorkerProvisionJob supplies them, so failing here
+  # catches a hand-run that forgot them.
+  vars:
+    session_id: "{{ session_id | mandatory }}"
+    worker_callback_url: "{{ worker_callback_url | mandatory }}"
+    vast_instance_id: "{{ vast_instance_id | mandatory }}"
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+      tags: always
+
+    - name: Assert we have the callback HMAC secret
+      # A missing secret means the ready-ping we make at the end will fail
+      # HMAC verification on the woointegration side, and the session gate
+      # never opens. Better to fail here than to complete a 10-min
+      # provisioning run only to leave the operator staring at a stuck UI.
+      assert:
+        that:
+          - vault_worker_callback_hmac_secret is defined
+          - vault_worker_callback_hmac_secret | length > 16
+        fail_msg: >-
+          vault_worker_callback_hmac_secret is missing or too short. The
+          ready callback signs its payload with this key, and woointegration
+          verifies with the same secret. Regenerate with
+          `openssl rand -hex 32` and add to ansible/vars/vault.yml under
+          SOPS edit.
+
+  roles:
+    # ── Security baseline first — inherited exactly from bootstrap.yml. ──
+    # Order matters: common installs the SSH hardening + swap + sysctl base;
+    # ufw resets and re-applies the firewall (deliberately destructive on
+    # every run); fail2ban and crowdsec install their SSH jails on top of
+    # the hardened SSH. custom_nginx installs the tpe-nginx-artefact .deb
+    # (nginx-modsecurity-quic with zlib-ng) that fronts uvicorn on :443.
+    # docker + nvidia-container-toolkit lets us drop ad-hoc LLM containers
+    # onto the worker later without re-provisioning.
+    - common
+    - ufw
+    - fail2ban
+    - crowdsec
+    - custom_nginx
+    - docker
+
+    # ── GPU stack. nvidia_driver reboots once when the driver installs
+    # fresh, so it runs before tpe_gpu_worker (which needs a working CUDA
+    # runtime to boot the FastAPI service). ──
+    - role: nvidia_driver
+      tags: [gpu, nvidia]
+
+    # ── The worker service itself. Pulls model checkpoints from HuggingFace
+    # (~10 min), writes the FastAPI code + systemd unit, starts it, and
+    # posts the ready callback to woointegration. This role owns the
+    # "gate opens" signal. ──
+    - role: tpe_gpu_worker
+      tags: [gpu, worker]
+
+  post_tasks:
+    - name: Emit final session state to the run log
+      # Prints one machine-parseable line so the woointegration job runner
+      # can grep the streamed output for provisioning completion without
+      # relying on the callback path landing first.
+      debug:
+        msg: >-
+          [SESSION-READY] session_id={{ session_id }}
+          vast_instance_id={{ vast_instance_id }}
+          worker_endpoint=https://{{ ansible_default_ipv4.address }}:443
+          hmac_algo=sha256

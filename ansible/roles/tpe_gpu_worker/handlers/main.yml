@@ -1,0 +1,11 @@
+---
+# Handlers for tpe_gpu_worker role.
+
+- name: reload systemd
+  systemd:
+    daemon_reload: true
+
+- name: restart tpe-gpu-worker
+  systemd:
+    name: tpe-gpu-worker
+    state: restarted

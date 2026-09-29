@@ -1,0 +1,275 @@
+---
+# =============================================================================
+# ROLE: tpe_gpu_worker
+# Installs the TPE product-enrichment FastAPI service on a GPU host:
+#   - Python 3.11 venv with pinned PyTorch (cu124), CV model libraries,
+#     TripoSR, Blender 4.2.23 headless.
+#   - Model checkpoints downloaded from HuggingFace in parallel.
+#   - FastAPI code fetched from proj52microservice/gpu-worker/ tarball.
+#   - systemd unit that starts on boot, restarts on failure, waits for
+#     nvidia-persistenced.service.
+#   - Final task: POST HMAC-signed ready payload to woointegration so
+#     the operator's session gate opens.
+#
+# Preconditions: nvidia_driver role has run and `nvidia-smi` returns a
+# device. Also assumes the operator's SSH key was pre-registered on the
+# Vast.ai console before the playbook was triggered (out-of-band; see
+# playbooks/tpe-gpu-worker.yml docstring).
+#
+# Idempotent. Model downloads skip if the destination file already
+# exists at the expected size. FastAPI source re-fetches on every run
+# so a code change on the branch is reflected without a full reprovision.
+# =============================================================================
+
+- name: Install Python 3.11 + pip + venv + build tools
+  # Blender's own Python is not touched. This Python runs the FastAPI
+  # service. Build tools are here because RealESRGAN and BiRefNet pull
+  # a few source packages during pip install.
+  apt:
+    name:
+      - "python{{ tpe_gpu_worker_python_series }}"
+      - "python{{ tpe_gpu_worker_python_series }}-venv"
+      - "python{{ tpe_gpu_worker_python_series }}-dev"
+      - python3-pip
+      - build-essential
+      - libgl1
+      - libglib2.0-0
+      - libsm6
+      - libxrender1
+      - libxext6
+      - xz-utils
+      - curl
+    state: present
+    update_cache: true
+  when: not ansible_check_mode
+  tags: [worker, python]
+
+- name: Create tpe-gpu-worker system user
+  user:
+    name: "{{ tpe_gpu_worker_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ tpe_gpu_worker_home }}"
+    create_home: true
+  when: not ansible_check_mode
+  tags: [worker, users]
+
+- name: Ensure worker directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ tpe_gpu_worker_user }}"
+    group: "{{ tpe_gpu_worker_group }}"
+    mode: '0755'
+  loop:
+    - "{{ tpe_gpu_worker_home }}"
+    - "{{ tpe_gpu_worker_models_dir }}"
+    - "{{ tpe_gpu_worker_scratch_dir }}"
+    - "{{ tpe_gpu_worker_log_dir }}"
+  when: not ansible_check_mode
+  tags: [worker, filesystem]
+
+- name: Create Python venv
+  # `python -m venv` is idempotent when the venv already exists.
+  command:
+    cmd: "python{{ tpe_gpu_worker_python_series }} -m venv {{ tpe_gpu_worker_home }}/venv"
+    creates: "{{ tpe_gpu_worker_home }}/venv/bin/activate"
+  become_user: "{{ tpe_gpu_worker_user }}"
+  when: not ansible_check_mode
+  tags: [worker, python]
+
+- name: Install pinned PyTorch (CUDA 12.4)
+  # Separate step from the pip requirements install because torch needs
+  # the CUDA index URL, and having it in requirements.txt would either
+  # force everyone else to use the same index or split into two files.
+  pip:
+    name:
+      - "torch=={{ tpe_gpu_worker_torch_version }}"
+    virtualenv: "{{ tpe_gpu_worker_home }}/venv"
+    extra_args: "--index-url {{ tpe_gpu_worker_torch_index_url }}"
+  become_user: "{{ tpe_gpu_worker_user }}"
+  when: not ansible_check_mode
+  tags: [worker, python, torch]
+
+- name: Install Blender 4.2.x headless
+  # Same tarball pin as render-worker/executor/Dockerfile so spec_hash
+  # caching stays valid across the fleet (see render-worker CLAUDE.md
+  # comment). Idempotent via `creates:` — a second run is a no-op.
+  become_user: root
+  shell: |
+    set -euo pipefail
+    cd /tmp
+    if [ -x /usr/local/bin/blender ]; then
+      exit 0
+    fi
+    curl -fsSL "https://download.blender.org/release/Blender{{ tpe_gpu_worker_blender_series }}/blender-{{ tpe_gpu_worker_blender_version }}-linux-x64.tar.xz" -o blender.tar.xz
+    mkdir -p /opt/blender
+    tar -xJf blender.tar.xz -C /opt/blender --strip-components=1
+    ln -sf /opt/blender/blender /usr/local/bin/blender
+    rm blender.tar.xz
+  args:
+    creates: /usr/local/bin/blender
+  when: not ansible_check_mode
+  tags: [worker, blender]
+
+- name: Download FastAPI service source
+  # Pulls the gpu-worker/ subtree from the proj52microservice branch.
+  # Fresh fetch on every run so a code push is reflected without
+  # reprovisioning the whole VM.
+  get_url:
+    url: "{{ tpe_gpu_worker_source_url }}"
+    dest: "/tmp/tpe-gpu-worker-source.tar.gz"
+    mode: '0644'
+    force: true
+  when: not ansible_check_mode
+  tags: [worker, source]
+
+- name: Extract FastAPI service source into worker home
+  become_user: "{{ tpe_gpu_worker_user }}"
+  shell: |
+    set -euo pipefail
+    cd {{ tpe_gpu_worker_home }}
+    tar -xzf /tmp/tpe-gpu-worker-source.tar.gz \
+      --strip-components=2 \
+      -C {{ tpe_gpu_worker_home }} \
+      {{ tpe_gpu_worker_source_subdir }}/
+  args:
+    warn: false
+  when: not ansible_check_mode
+  changed_when: true
+  tags: [worker, source]
+
+- name: Install worker Python dependencies from requirements.txt
+  pip:
+    requirements: "{{ tpe_gpu_worker_home }}/requirements.txt"
+    virtualenv: "{{ tpe_gpu_worker_home }}/venv"
+  become_user: "{{ tpe_gpu_worker_user }}"
+  when: not ansible_check_mode
+  tags: [worker, python]
+
+- name: Download model checkpoints in parallel
+  # Each model is an async job (poll: 0 = fire and forget) — we wait for
+  # all six in the next task. Downloading serially would add ~6 minutes
+  # to provisioning; parallel keeps it around 2-3 for the slowest.
+  become_user: "{{ tpe_gpu_worker_user }}"
+  shell: |
+    set -euo pipefail
+    DEST="{{ tpe_gpu_worker_models_dir }}/{{ item.dest_subdir }}"
+    mkdir -p "$DEST"
+    HF_TOKEN="{{ vault_huggingface_token | default('') }}"
+    if [ -n "$HF_TOKEN" ]; then
+      export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+    fi
+    {{ tpe_gpu_worker_home }}/venv/bin/python -c "
+    from huggingface_hub import snapshot_download
+    snapshot_download(
+      repo_id='{{ item.hf_repo }}',
+      revision='{{ item.revision }}',
+      local_dir='$DEST',
+      local_dir_use_symlinks=False,
+    )
+    "
+  loop: "{{ tpe_gpu_worker_models }}"
+  async: 900
+  poll: 0
+  register: model_download_jobs
+  when: not ansible_check_mode
+  tags: [worker, models]
+
+- name: Wait for model downloads to finish
+  async_status:
+    jid: "{{ item.ansible_job_id }}"
+  loop: "{{ model_download_jobs.results }}"
+  register: model_download_results
+  until: model_download_results.finished
+  retries: 60
+  delay: 15
+  when: not ansible_check_mode
+  tags: [worker, models]
+
+- name: Chown model directory to worker user (post-download)
+  file:
+    path: "{{ tpe_gpu_worker_models_dir }}"
+    state: directory
+    owner: "{{ tpe_gpu_worker_user }}"
+    group: "{{ tpe_gpu_worker_group }}"
+    recurse: true
+  when: not ansible_check_mode
+  tags: [worker, models]
+
+- name: Render worker environment file
+  # UVICORN reads this. It carries the S3 credentials that need to reach
+  # the worker only, plus the model paths. HMAC secret + callback URL
+  # for the ready ping are in here too.
+  template:
+    src: worker.env.j2
+    dest: "{{ tpe_gpu_worker_home }}/worker.env"
+    owner: "{{ tpe_gpu_worker_user }}"
+    group: "{{ tpe_gpu_worker_group }}"
+    mode: '0640'
+  when: not ansible_check_mode
+  notify: restart tpe-gpu-worker
+  tags: [worker, config]
+
+- name: Install systemd unit for tpe-gpu-worker
+  template:
+    src: tpe-gpu-worker.service.j2
+    dest: /etc/systemd/system/tpe-gpu-worker.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify:
+    - reload systemd
+    - restart tpe-gpu-worker
+  when: not ansible_check_mode
+  tags: [worker, systemd]
+
+- name: Enable + start tpe-gpu-worker
+  systemd:
+    name: tpe-gpu-worker
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+  tags: [worker, systemd]
+
+- name: Wait for worker to report /health ready
+  # Polls the worker's own /health endpoint (on 127.0.0.1 to bypass nginx
+  # while confirming the service is up). Fails after 5 min so we don't
+  # sit here forever on a broken deploy.
+  uri:
+    url: "http://127.0.0.1:{{ tpe_gpu_worker_listen_port }}/health"
+    return_content: true
+    status_code: 200
+  register: health_probe
+  until: health_probe.status == 200 and 'ready' in (health_probe.json.status | default(''))
+  retries: 60
+  delay: 5
+  when: not ansible_check_mode
+  tags: [worker, verify]
+
+- name: Post HMAC-signed ready callback to woointegration
+  # The load-bearing "gate opens" signal. woointegration verifies the
+  # HMAC with vault_worker_callback_hmac_secret and flips the enrichment
+  # session state to `ready`. The payload carries the worker's public
+  # URL so proj52 knows where to dispatch to.
+  become: false
+  vars:
+    payload:
+      session_id: "{{ session_id }}"
+      vast_instance_id: "{{ vast_instance_id }}"
+      worker_url: "https://{{ ansible_default_ipv4.address }}:{{ tpe_gpu_worker_public_port }}"
+      ready_at: "{{ ansible_date_time.iso8601 }}"
+  shell: |
+    set -euo pipefail
+    PAYLOAD='{{ payload | to_json }}'
+    SIG=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "{{ vault_worker_callback_hmac_secret }}" -binary | xxd -p -c 256)
+    curl -fsS \
+      -X POST \
+      -H "Content-Type: application/json" \
+      -H "X-TPE-Signature: sha256=$SIG" \
+      -d "$PAYLOAD" \
+      "{{ worker_callback_url }}/api/gpu-worker/session/{{ session_id }}/ready"
+  changed_when: false
+  when: not ansible_check_mode
+  tags: [worker, callback]

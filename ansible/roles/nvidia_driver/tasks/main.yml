@@ -1,0 +1,209 @@
+---
+# =============================================================================
+# ROLE: nvidia_driver
+# Installs the NVIDIA GPU stack on an Ubuntu 22.04 host:
+#   - `nvidia-driver-535-server` (matches CUDA 12.4 runtime)
+#   - CUDA 12.4 runtime libraries (cudart, cublas — NOT the full toolkit)
+#   - nvidia-container-toolkit (so docker with --gpus works)
+#   - nvidia-persistenced service (removes ~1s Cuda-context startup)
+#   - CPU governor pinned to `performance`
+#   - GPU-specific sysctl drop-in
+#   - Transparent hugepages set to `madvise`
+#   - Elevated file-descriptor limits for PyTorch
+#
+# Idempotent — safe to re-run at any time. A driver-fresh install triggers
+# one reboot via handler; subsequent runs are no-ops on the driver side.
+#
+# Scope note: this role deliberately does NOT install the full CUDA toolkit
+# (`nvcc`, headers, static libs). The worker's PyTorch wheels bundle the
+# runtime they need; a toolkit install is 5+ GB and buys nothing for
+# inference-only workloads.
+# =============================================================================
+
+- name: Assert this host has an NVIDIA GPU
+  # A GPU worker without a GPU is a config error; fail early with a
+  # message that names the real fault rather than letting the driver
+  # install produce a cryptic modprobe error.
+  shell: lspci | grep -i nvidia
+  register: nvidia_lspci
+  changed_when: false
+  failed_when: nvidia_lspci.rc != 0
+  tags: [gpu, nvidia]
+
+- name: Add NVIDIA CUDA apt repository (ubuntu2204 x86_64)
+  apt_key:
+    url: https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/3bf863cc.pub
+    state: present
+  when: not ansible_check_mode
+  tags: [gpu, nvidia]
+
+- name: Register NVIDIA repo apt source
+  apt_repository:
+    repo: "deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64 /"
+    filename: cuda-nvidia
+    state: present
+    update_cache: true
+  when: not ansible_check_mode
+  tags: [gpu, nvidia]
+
+- name: Install NVIDIA driver + CUDA runtime + container toolkit
+  # `nvidia-driver-{{ nvidia_driver_series }}-server` is the LTS-server
+  # variant that matches CUDA 12.4. `cuda-runtime-12-4` pulls just the
+  # runtime libs (cudart/cublas) — not the ~5 GB full toolkit.
+  # `nvidia-container-toolkit` is what makes `docker run --gpus all` work,
+  # so an ad-hoc LLM container can be dropped onto the worker later
+  # without re-provisioning.
+  apt:
+    name:
+      - "nvidia-driver-{{ nvidia_driver_series }}-server"
+      - cuda-runtime-12-4
+      - nvidia-container-toolkit
+    state: present
+    install_recommends: false
+    update_cache: true
+  notify:
+    - reboot host
+  when: not ansible_check_mode
+  tags: [gpu, nvidia]
+
+- name: Autoload nvidia_uvm module
+  copy:
+    dest: /etc/modules-load.d/nvidia-uvm.conf
+    content: |
+      # Loaded by tpe-infrastructure/roles/nvidia_driver.
+      # nvidia_uvm is required for CUDA managed memory (PyTorch/TripoSR).
+      nvidia_uvm
+    owner: root
+    group: root
+    mode: '0644'
+  when: not ansible_check_mode
+  tags: [gpu, nvidia]
+
+- name: Enable and start nvidia-persistenced service
+  # Persistent mode holds the GPU device open across the OS's power-
+  # management transitions. Removes ~1s Cuda-context startup on every
+  # `blender --background --python` invocation — noticeable when a
+  # product renders 4 CYCLES frames.
+  systemd:
+    name: nvidia-persistenced
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+  tags: [gpu, nvidia, performance]
+
+- name: Install CPU-governor performance systemd unit
+  # `cpupower frequency-set -g performance` on every core, applied at
+  # boot. Provider VMs (Vast.ai) tend to leave the governor at
+  # `ondemand`, which adds 5-20ms of context latency on burst workloads.
+  copy:
+    dest: /etc/systemd/system/cpu-performance.service
+    content: |
+      [Unit]
+      Description=Pin CPU governor to performance (tpe-infrastructure/nvidia_driver)
+      After=multi-user.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/env bash -c 'for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do echo performance > $c; done'
+      RemainAfterExit=true
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: '0644'
+  register: cpu_performance_unit
+  when: not ansible_check_mode
+  tags: [gpu, performance]
+
+- name: Enable + start CPU governor performance unit
+  systemd:
+    name: cpu-performance
+    enabled: true
+    state: started
+    daemon_reload: "{{ cpu_performance_unit.changed }}"
+  when: not ansible_check_mode
+  tags: [gpu, performance]
+
+- name: Apply GPU-specific sysctl drop-in
+  # Extends the base sysctl set from roles/common. These knobs matter for
+  # the S3 upload path (multipart PUT of 20-100 MB PNGs) and for PyTorch's
+  # mmap-heavy tensor allocator.
+  copy:
+    dest: /etc/sysctl.d/99-tpe-gpu.conf
+    content: |
+      # Managed by tpe-infrastructure/roles/nvidia_driver.
+      # High-throughput S3 upload buffers
+      net.core.rmem_max = 134217728
+      net.core.wmem_max = 134217728
+      net.ipv4.tcp_rmem = 4096 87380 134217728
+      net.ipv4.tcp_wmem = 4096 65536 134217728
+      # PyTorch mmap-heavy tensor allocation — the default 65530 caps out
+      # under a large TripoSR context switch.
+      vm.max_map_count = 1048576
+    owner: root
+    group: root
+    mode: '0644'
+  notify:
+    - reload sysctl
+  when: not ansible_check_mode
+  tags: [gpu, performance]
+
+- name: Set transparent hugepages to madvise
+  # PyTorch's default allocator uses MADV_HUGEPAGE where it helps. `never`
+  # forces the kernel to reject the hint and 4KB pages get used everywhere.
+  # `madvise` is the middle ground: default 4KB, huge pages when
+  # explicitly requested.
+  lineinfile:
+    path: /etc/rc.local
+    create: true
+    line: 'echo madvise > /sys/kernel/mm/transparent_hugepage/enabled'
+    owner: root
+    group: root
+    mode: '0755'
+  when: not ansible_check_mode
+  tags: [gpu, performance]
+
+- name: Apply transparent hugepages now (don't wait for reboot)
+  shell: echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+  changed_when: false
+  when: not ansible_check_mode
+  tags: [gpu, performance]
+
+- name: Elevated file descriptor limits for the worker user
+  copy:
+    dest: /etc/security/limits.d/tpe-gpu.conf
+    content: |
+      # Managed by tpe-infrastructure/roles/nvidia_driver.
+      # PyTorch + boto3 multipart uploads open many fds concurrently.
+      {{ tpe_gpu_worker_user }} soft nofile 1048576
+      {{ tpe_gpu_worker_user }} hard nofile 1048576
+    owner: root
+    group: root
+    mode: '0644'
+  when: not ansible_check_mode
+  tags: [gpu, performance]
+
+- name: Flush handlers before nvidia-smi sanity check
+  # If the driver just installed, the reboot handler needs to fire before
+  # nvidia-smi can talk to the kernel module. Explicit flush rather than
+  # meta: flush_handlers because reboot is on a handler and the sanity
+  # check needs to be gated on it landing.
+  meta: flush_handlers
+  tags: [gpu, nvidia]
+
+- name: Sanity check — nvidia-smi returns a healthy device
+  # Fails the playbook if the driver didn't take. Better to catch it here
+  # than to have the worker service crash-loop on `torch.cuda.is_available()`.
+  shell: nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+  register: nvidia_smi
+  changed_when: false
+  failed_when: nvidia_smi.rc != 0 or 'NVIDIA' not in nvidia_smi.stdout
+  when: not ansible_check_mode
+  tags: [gpu, nvidia, verify]
+
+- name: Report GPU sanity
+  debug:
+    msg: "GPU ready: {{ nvidia_smi.stdout }}"
+  when: not ansible_check_mode
+  tags: [gpu, verify]
