@@ -1,0 +1,70 @@
+---
+# Defaults for the tpe_render_worker role. Every version pinned so a re-run
+# of an old session's playbook produces byte-identical renders (that pin
+# matters: EEVEE/CYCLES output changes between Blender minor versions, and
+# render-worker's `spec_hash` cache keys off the Blender version — unpinning
+# silently invalidates every cached render across the fleet).
+
+# ── Unix user + install prefix ───────────────────────────────────────────────
+# User is created without a login shell; the systemd unit runs uvicorn as
+# this user (never root). Mirrors the gpu-worker role's layout exactly.
+tpe_render_worker_user: tpe-render-worker
+tpe_render_worker_group: tpe-render-worker
+tpe_render_worker_home: /opt/tpe-render-worker
+tpe_render_worker_scratch_dir: /var/lib/tpe-render-worker/scratch
+tpe_render_worker_cache_dir: /var/cache/tpe-render-worker
+tpe_render_worker_log_dir: /var/log/tpe-render-worker
+
+# ── Listen ports ─────────────────────────────────────────────────────────────
+# 8085 is the fixed port proj52's RENDER_WORKER_URL points at — do not change
+# it without matching the proj52 side. uvicorn binds loopback-only; nginx
+# terminates TLS on 443 (via the custom_nginx role) and proxies through.
+tpe_render_worker_listen_port: 8085
+tpe_render_worker_public_port: 443
+
+# ── Python ────────────────────────────────────────────────────────────────────
+# render-worker's own Dockerfile is python:3.12-slim-bookworm. Match it so
+# wheel compatibility is identical to what proj52 is used to seeing.
+tpe_render_worker_python_series: "3.12"
+
+# ── Blender pin ──────────────────────────────────────────────────────────────
+# Same 4.2.23 pin as render-worker/Dockerfile and render-worker/executor/
+# Dockerfile. The SHA256 is Blender's published checksum for the x86_64 tarball
+# — unverified downloads of a 400 MB binary are the one supply-chain surface
+# on this host. There is no linux-arm64 tarball; see tpe_render_worker_arch_mode
+# below for how arm64 is handled.
+tpe_render_worker_blender_version: "4.2.23"
+tpe_render_worker_blender_series: "4.2"
+tpe_render_worker_blender_sha256: "bea0eb3146be13eae6225409a117b215184f41b7f79e799f97cb3abb8f6dc404"
+
+# ── Source tarball ───────────────────────────────────────────────────────────
+# The applications submodule in the tpe-omega superproject owns render-worker.
+# A versioned tarball per tag mirrors the gpu-worker / tpe-nginx-artefact
+# pattern. Operator-overridable via -e for feature-branch deploys.
+tpe_render_worker_source_url: "https://github.com/Gitjames181/tpe-renderworker/archive/refs/heads/main.tar.gz"
+tpe_render_worker_source_subdir: "tpe-renderworker-main"
+
+# ── Runtime knobs ────────────────────────────────────────────────────────────
+# One concurrent render by default. On a CPU CYCLES build raising this just
+# makes every render slower at once; on a single-GPU host it serialises
+# kernels the same way. Mirrors MAX_CONCURRENT_RENDERS in the compose stanza.
+tpe_render_worker_max_concurrent: 1
+# Hard wall-clock cap per render job. 15 minutes absorbs a 120-frame
+# turntable on CPU CYCLES with headroom; drop it on a GPU host.
+tpe_render_worker_timeout_sec: 900
+tpe_render_worker_log_level: "info"
+
+# ── Architecture mode ────────────────────────────────────────────────────────
+# Set by role at runtime. amd64 → native install, full workload supported.
+# arm64 → Blender runs under qemu-user-static via binfmt (same path the
+# compose stanza uses with `platform: linux/amd64`). EEVEE output stays
+# byte-identical under QEMU so spec_hash cache validity holds; CYCLES is
+# not usable at acceptable speed and the service's /healthz reports
+# `degraded` with mode=qemu so proj52 can dispatch accordingly. The role
+# writes this into the env file so the FastAPI app can self-report.
+tpe_render_worker_arch_mode: "{{ 'native' if ansible_architecture in ('x86_64', 'amd64') else 'qemu' }}"
+
+# ── Readiness callback — gpu-worker's path pattern ───────────────────────────
+# woointegration owns this surface; keep in sync with its route table.
+tpe_render_worker_ready_callback_path: "/api/render-worker/session/{{ session_id }}/ready"
+tpe_render_worker_ended_callback_path: "/api/render-worker/session/{{ session_id }}/ended"

@@ -1,0 +1,96 @@
+---
+# =============================================================================
+# PLAYBOOK: tpe-render-worker-destroy.yml
+# Tears down a render-worker install. Operator-triggered from
+# woointegration's provisioning section when the session is finished (or
+# aborted) and the host should stop serving renders.
+#
+# What this playbook does:
+#   - Stops the tpe-render-worker systemd unit and disables it.
+#   - Removes the service's install dir, scratch, cache and log paths.
+#   - Removes the systemd unit file.
+#   - Removes the tpe-render-worker system user.
+#   - Posts a session-ended callback to woointegration so the UI can
+#     clear the session row without waiting on a sweep.
+#
+# What this playbook does NOT do:
+#   - Destroy a Vast.ai instance. Vast billing stops when the VM is
+#     destroyed via the Vast API, not when the service is stopped — the
+#     render-worker container returning to a prompt still bills by the
+#     minute. woointegration calls `DELETE /instances/<id>` on the Vast
+#     API directly in the same step that triggers this playbook, and
+#     an Ansible playbook destroying the host it's running against is
+#     a sequencing problem not worth solving (the destroy call races
+#     against the SSH connection teardown and leaves the playbook
+#     reporting UNREACHABLE on its last task half the time).
+#   - Roll back the OS-level security baseline (ufw, fail2ban, crowdsec).
+#     Those are kept — if the operator reuses the host for anything else
+#     this session, the baseline is still correct. On Vast.ai the whole
+#     VM is about to be destroyed anyway.
+#
+# Usage — Vast.ai (before the subsequent Vast API destroy call):
+#   ansible-playbook \
+#     -i "<vast_public_ip>," \
+#     --user root \
+#     --private-key ~/.ssh/id_ed25519_tpe \
+#     --ssh-common-args '-o StrictHostKeyChecking=no' \
+#     --extra-vars "session_id=<uuid> \
+#                   worker_callback_url=https://woointegration.mugfulmuse.com \
+#                   vast_instance_id=<vast_id>" \
+#     playbooks/tpe-render-worker-destroy.yml
+#
+# Usage — local:
+#   ansible-playbook \
+#     -i inventory/hosts.yml \
+#     --limit <hostname> \
+#     --extra-vars "session_id=<uuid> \
+#                   worker_callback_url=https://woointegration.mugfulmuse.com \
+#                   vast_instance_id=local" \
+#     playbooks/tpe-render-worker-destroy.yml
+# =============================================================================
+
+- name: Tear down render-worker
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    session_id: "{{ session_id | mandatory }}"
+    worker_callback_url: "{{ worker_callback_url | mandatory }}"
+    vast_instance_id: "{{ vast_instance_id | mandatory }}"
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+      tags: always
+
+    - name: Assert we have the callback HMAC secret
+      # Session-ended ping is signed with the same key as the ready ping;
+      # same reasoning as the provisioning playbook — a missing secret
+      # means the UI stays stuck even though the host is gone.
+      assert:
+        that:
+          - vault_worker_callback_hmac_secret is defined
+          - vault_worker_callback_hmac_secret | length > 16
+        fail_msg: >-
+          vault_worker_callback_hmac_secret is missing or too short. The
+          session-ended callback signs with this key.
+
+  tasks:
+    - name: Invoke the render-worker role teardown entrypoint
+      # The role itself owns the ordering (stop → unit removal → files →
+      # user → callback). Keeping the teardown steps inside the role keeps
+      # the user/path/port names in one source of truth with the install
+      # path — defaults/main.yml.
+      include_role:
+        name: tpe_render_worker
+        tasks_from: destroy.yml
+      tags: [render, destroy]
+
+  post_tasks:
+    - name: Emit final session state to the run log
+      debug:
+        msg: >-
+          [SESSION-ENDED] service=render-worker session_id={{ session_id }}
+          vast_instance_id={{ vast_instance_id }}

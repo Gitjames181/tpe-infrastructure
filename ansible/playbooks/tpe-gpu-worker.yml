@@ -9,12 +9,24 @@
 # What this playbook is:
 #   - The same security-baseline stack every other TPE server gets
 #     (common + ufw + fail2ban + crowdsec + custom_nginx + docker).
-#   - Plus nvidia_driver (CUDA 12.4 + toolkit + kernel tuning).
+#   - Plus nvidia_driver (CUDA 12.4 + toolkit + kernel tuning) — amd64 only.
+#     The CUDA apt repo path is literal `x86_64` and no NVIDIA consumer GPU
+#     exists on arm64, so the role self-skips on non-amd64.
 #   - Plus tpe_gpu_worker (FastAPI service + pinned model checkpoints
-#     + Blender 4.2.3 + systemd unit).
+#     + Blender 4.2.23 + systemd unit).
 #   - Ends by curling the woointegration ready-callback with an HMAC-
 #     signed payload — that's the signal that flips the enrichment gate
 #     open across the tenant staging Kanban.
+#
+# ARCHITECTURE NOTE — amd64 is the production target.
+# On amd64 (Vast.ai RTX 3090 or any operator-nominated GPU host) the role
+# does a full install: PyTorch CUDA 12.4 wheels, Blender linux-x64, every
+# model checkpoint. On arm64 (e.g. tpe-px1-rmt1, a netcup ARM64 VPS used
+# as a local provider) the role degrades: nvidia_driver is skipped,
+# PyTorch installs from the CPU wheel index, Blender runs under
+# qemu-user-static. Models still download — they're arch-independent on
+# disk. The ready callback reports arch_mode so woointegration can hide
+# GPU-heavy enrichment stages from an arm64 target.
 #
 # What this playbook is NOT:
 #   - A place to store per-session state. Every operator session is a
@@ -71,6 +83,36 @@
           `openssl rand -hex 32` and add to ansible/vars/vault.yml under
           SOPS edit.
 
+    - name: Assert host architecture is supported
+      # amd64 → native install, full workload. arm64 → degraded install
+      # (no CUDA, CPU-only PyTorch, Blender under QEMU). Any other arch is
+      # unsupported — tooling has no story for it.
+      assert:
+        that:
+          - ansible_architecture in ('x86_64', 'amd64', 'aarch64', 'arm64')
+        fail_msg: >-
+          Host architecture {{ ansible_architecture }} is not supported.
+          gpu-worker supports amd64 (full, GPU) and arm64 (CPU-only, no
+          CUDA, Blender under qemu-user-static).
+
+    - name: Warn when running on arm64
+      # Loud, visible warning so an operator targeting a non-GPU host sees
+      # the implication before the install finishes. The role still runs
+      # end-to-end but all GPU-dependent enrichment stages will fall back
+      # to CPU — orders of magnitude slower, and TripoSR in particular is
+      # effectively unusable without CUDA. The ready callback carries
+      # arch_mode=qemu for the woointegration UI to render.
+      debug:
+        msg: >-
+          ARM64 host detected ({{ ansible_architecture }}). Installing
+          CPU-only PyTorch and running Blender under qemu-user-static.
+          nvidia_driver will self-skip. Expect GPU-dependent enrichment
+          stages (TripoSR, ESRGAN, BiRefNet GPU paths) to be unusably slow
+          — this install is for API integration testing, not production
+          enrichment. The ready callback reports arch_mode=qemu so
+          woointegration can gate dispatch accordingly.
+      when: ansible_architecture in ('aarch64', 'arm64')
+
   roles:
     # ── Security baseline first — inherited exactly from bootstrap.yml. ──
     # Order matters: common installs the SSH hardening + swap + sysctl base;
@@ -87,11 +129,16 @@
     - custom_nginx
     - docker
 
-    # ── GPU stack. nvidia_driver reboots once when the driver installs
-    # fresh, so it runs before tpe_gpu_worker (which needs a working CUDA
-    # runtime to boot the FastAPI service). ──
+    # ── GPU stack. amd64-only — the role's apt source URL is literal
+    # `x86_64` and no NVIDIA consumer GPU exists on arm64, so attempting
+    # it would fail at the `lspci | grep -i nvidia` assert anyway. On
+    # arm64 the role self-skips via this `when:` guard and tpe_gpu_worker
+    # installs its CPU-only PyTorch path. nvidia_driver reboots once when
+    # the driver installs fresh, so it runs before tpe_gpu_worker (which
+    # needs a working CUDA runtime to boot the FastAPI service on amd64). ──
     - role: nvidia_driver
       tags: [gpu, nvidia]
+      when: ansible_architecture in ('x86_64', 'amd64')
 
     # ── The worker service itself. Pulls model checkpoints from HuggingFace
     # (~10 min), writes the FastAPI code + systemd unit, starts it, and
@@ -104,10 +151,12 @@
     - name: Emit final session state to the run log
       # Prints one machine-parseable line so the woointegration job runner
       # can grep the streamed output for provisioning completion without
-      # relying on the callback path landing first.
+      # relying on the callback path landing first. arch_mode mirrors the
+      # ready-callback payload — belt and braces for the UI.
       debug:
         msg: >-
-          [SESSION-READY] session_id={{ session_id }}
+          [SESSION-READY] service=gpu-worker session_id={{ session_id }}
           vast_instance_id={{ vast_instance_id }}
           worker_endpoint=https://{{ ansible_default_ipv4.address }}:443
+          arch_mode={{ 'native' if ansible_architecture in ('x86_64', 'amd64') else 'qemu' }}
           hmac_algo=sha256

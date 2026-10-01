@@ -1,0 +1,204 @@
+---
+# =============================================================================
+# PLAYBOOK: tpe-render-worker.yml
+# Provisions an Ubuntu 22.04 host — either an ephemeral Vast.ai RTX 3090
+# rental OR an operator-nominated local host (typically tpe-px1-rmt1, when
+# tpe-px1-rmt1 is actually an amd64 host; see the ARCHITECTURE NOTE below)
+# — into a working TPE render-worker service.
+#
+# render-worker is the FastAPI service proj52 calls at `POST /api/tpe/render`
+# on port 8085. It runs Blender 4.2.23 headless + ffmpeg 7 and uploads
+# artefacts (stills, MP4/WebM/GIF, GLB/USDZ) to the CDN-fronted S3 bucket.
+# See applications/render-worker/README.md in the omega superproject for the
+# API surface this playbook stands up.
+#
+# What this playbook is:
+#   - The same security-baseline stack every other TPE server gets
+#     (common + ufw + fail2ban + crowdsec + custom_nginx + docker).
+#   - Plus nvidia_driver (CUDA 12.4 + toolkit + kernel tuning) — tagged
+#     `gpu`, so a CPU-only install can skip it with `--skip-tags gpu`.
+#   - Plus tpe_render_worker (Blender 4.2.23 + ffmpeg + Python venv + the
+#     FastAPI service fetched from the applications submodule tarball +
+#     a systemd unit that listens on 127.0.0.1:8085).
+#   - Ends by curling the woointegration ready-callback with an HMAC-
+#     signed payload — same contract as tpe-gpu-worker.yml so a single
+#     woointegration verifier handles both. The payload carries the
+#     worker's public URL so proj52 knows where to dispatch to.
+#
+# What this playbook is NOT:
+#   - A place to store per-session state. These workers are stateless; the
+#     canonical job state lives in proj52's Redis and the artefacts live
+#     in S3. `/cache` is a warm cache that can be deleted at any moment.
+#   - A permanent-install playbook. These hosts are session-scoped. Pair
+#     with tpe-render-worker-destroy.yml for the teardown path.
+#
+# ARCHITECTURE NOTE — amd64 is the production target.
+# Blender 4.2.23 publishes only as linux-x64. On amd64 hosts the role
+# installs the tarball natively. On arm64 hosts the role installs
+# `qemu-user-static` + `binfmt-support` and runs the same amd64 tarball
+# under QEMU user-mode emulation — this is the same mechanism the compose
+# stanza uses (`platform: linux/amd64` triggers binfmt dispatch under
+# Docker). EEVEE output stays byte-identical under QEMU, so render-worker's
+# spec_hash cache validity holds. CYCLES is not usable on arm64 (impractical
+# emulated speed, no NVIDIA consumer GPU exists on that arch), so the
+# service's ready callback reports arch_mode=qemu and woointegration is
+# expected to hide CYCLES-heavy jobs from an arm64 target or route them
+# elsewhere. The nvidia_driver role self-skips on non-amd64.
+#
+# Short version of the matrix:
+#   amd64 (Vast.ai, operator's own amd64 box): full workload supported.
+#   arm64 (tpe-px1-rmt1 is one): EEVEE-only, API-level sanity-check target.
+#
+# Usage — Vast.ai:
+#   ansible-playbook \
+#     -i "<vast_public_ip>," \
+#     --user root \
+#     --private-key ~/.ssh/id_ed25519_tpe \
+#     --ssh-common-args '-o StrictHostKeyChecking=no' \
+#     --extra-vars "session_id=<uuid> \
+#                   worker_callback_url=https://woointegration.mugfulmuse.com \
+#                   vast_instance_id=<vast_id>" \
+#     playbooks/tpe-render-worker.yml
+#
+# Usage — local (any amd64 Ubuntu 22.04 host already in inventory):
+#   ansible-playbook \
+#     -i inventory/hosts.yml \
+#     --limit <hostname> \
+#     --extra-vars "session_id=<uuid> \
+#                   worker_callback_url=https://woointegration.mugfulmuse.com \
+#                   vast_instance_id=local" \
+#     playbooks/tpe-render-worker.yml
+#
+# For Vast.ai the operator has already added their SSH pubkey to
+# /root/.ssh/authorized_keys on the Vast console (out-of-band; not
+# automated in this iteration, same as the gpu-worker flow).
+# =============================================================================
+
+- name: Provision render-worker host
+  hosts: all
+  become: true
+  gather_facts: true
+
+  # Three --extra-vars values. session_id and worker_callback_url are always
+  # required; vast_instance_id must be set to the literal string "local" when
+  # the target is a non-Vast host, so the ready-callback payload is still
+  # well-formed and woointegration can distinguish provider in one place.
+  vars:
+    session_id: "{{ session_id | mandatory }}"
+    worker_callback_url: "{{ worker_callback_url | mandatory }}"
+    vast_instance_id: "{{ vast_instance_id | mandatory }}"
+
+  pre_tasks:
+    - name: Load encrypted vault variables
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+      tags: always
+
+    - name: Assert we have the callback HMAC secret
+      # Shared with the gpu-worker ready callback — woointegration verifies
+      # both with the same secret. A missing or short secret here means the
+      # ready ping fails HMAC verification and the session gate never opens
+      # on the woointegration side. Fail here rather than at the end of a
+      # 10-minute provisioning run.
+      assert:
+        that:
+          - vault_worker_callback_hmac_secret is defined
+          - vault_worker_callback_hmac_secret | length > 16
+        fail_msg: >-
+          vault_worker_callback_hmac_secret is missing or too short. The
+          ready callback signs its payload with this key, and woointegration
+          verifies with the same secret. Regenerate with
+          `openssl rand -hex 32` and add to ansible/vars/vault.yml under
+          SOPS edit.
+
+    - name: Assert we have the render-worker API key
+      # Shared secret between proj52 (the one upstream caller) and the
+      # render-worker service. Fail-closed on the worker side if blank —
+      # all requests refused — so there's no point provisioning without it.
+      assert:
+        that:
+          - vault_render_worker_api_key is defined
+          - vault_render_worker_api_key | length > 16
+        fail_msg: >-
+          vault_render_worker_api_key is missing or too short. render-worker
+          compares this with hmac.compare_digest against the Authorization
+          bearer on every request; a blank key means every call is refused.
+          Keep it in sync with proj52's RENDER_WORKER_API_KEY env var.
+
+    - name: Assert host architecture is supported
+      # amd64 → native install, full workload. arm64 → qemu-user-static
+      # install, EEVEE-only (see ARCHITECTURE NOTE in this playbook's header).
+      # Any other arch (riscv, mips…) has no Blender build and no QEMU-under-
+      # Ubuntu-22.04 story worth maintaining; fail cleanly.
+      assert:
+        that:
+          - ansible_architecture in ('x86_64', 'amd64', 'aarch64', 'arm64')
+        fail_msg: >-
+          Host architecture {{ ansible_architecture }} is not supported.
+          render-worker supports amd64 (full) and arm64 (EEVEE-only via
+          qemu-user-static). Any other target needs a different image.
+
+    - name: Warn when running on arm64
+      # Loud, visible warning so an operator targeting tpe-px1-rmt1 by
+      # accident sees the implication before the install finishes. The
+      # ready callback also carries arch_mode=qemu for the woointegration
+      # UI to render — this is the operator-side belt to that braces.
+      debug:
+        msg: >-
+          ARM64 host detected ({{ ansible_architecture }}). Installing
+          qemu-user-static + binfmt-support so the amd64 Blender tarball
+          runs under emulation. EEVEE renders are byte-identical to native
+          amd64; CYCLES renders are not usable at this speed and no NVIDIA
+          GPU path exists on arm64. Expect the ready callback to report
+          arch_mode=qemu.
+      when: ansible_architecture in ('aarch64', 'arm64')
+
+  roles:
+    # ── Security baseline — inherited exactly from bootstrap.yml and the
+    # tpe-gpu-worker playbook. Order matters: common installs the SSH
+    # hardening + swap + sysctl base; ufw resets and re-applies the
+    # firewall (deliberately destructive on every run); fail2ban and
+    # crowdsec install their SSH jails on top of the hardened SSH.
+    # custom_nginx installs the tpe-nginx-artefact .deb that fronts
+    # uvicorn on :443. docker + nvidia-container-toolkit lets us drop
+    # ad-hoc containers onto the worker later without re-provisioning. ──
+    - common
+    - ufw
+    - fail2ban
+    - crowdsec
+    - custom_nginx
+    - docker
+
+    # ── GPU stack. amd64-only (no NVIDIA consumer GPU exists on arm64,
+    # and the CUDA 12.4 apt repo path is literal `x86_64`). Tagged `gpu`
+    # so a CPU-only amd64 install (e.g. for API integration testing on a
+    # cheap non-GPU box) can skip it with `--skip-tags gpu`. nvidia_driver
+    # reboots once when the driver installs fresh, so it runs before
+    # tpe_render_worker — the Blender install itself does not need CUDA,
+    # but CYCLES won't find a device without it. ──
+    - role: nvidia_driver
+      tags: [gpu, nvidia]
+      when: ansible_architecture in ('x86_64', 'amd64')
+
+    # ── The render-worker service itself. Installs Blender 4.2.23 +
+    # ffmpeg, creates a Python 3.12 venv, fetches the FastAPI source
+    # from the applications submodule tarball, writes the env file + the
+    # systemd unit, starts it, and posts the ready callback. This role
+    # owns the "gate opens" signal. ──
+    - role: tpe_render_worker
+      tags: [render, worker]
+
+  post_tasks:
+    - name: Emit final session state to the run log
+      # One machine-parseable line so the woointegration job runner can
+      # grep the streamed output for provisioning completion without
+      # relying on the callback path landing first. Same shape as
+      # tpe-gpu-worker.yml deliberately — the woointegration side matches
+      # on `[SESSION-READY]` and reads the kv pairs after it.
+      debug:
+        msg: >-
+          [SESSION-READY] service=render-worker session_id={{ session_id }}
+          vast_instance_id={{ vast_instance_id }}
+          worker_endpoint=https://{{ ansible_default_ipv4.address }}:443
+          api_port=8085
+          hmac_algo=sha256

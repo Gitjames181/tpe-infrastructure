@@ -1,0 +1,65 @@
+[Unit]
+Description=TPE Render Worker (Blender 4.2 + ffmpeg + FastAPI)
+Documentation=https://github.com/Gitjames181/tpe-renderworker
+After=network-online.target
+Wants=network-online.target
+# nvidia-persistenced is only present when the host actually has an NVIDIA GPU
+# (nvidia_driver role ran). The unit does NOT hard-require it — a CPU-only
+# install still needs the service to come up and answer /healthz; render jobs
+# will be slow but functional. Keep as a soft After=, not a Requires=.
+After=nvidia-persistenced.service
+
+[Service]
+Type=simple
+User={{ tpe_render_worker_user }}
+Group={{ tpe_render_worker_group }}
+WorkingDirectory={{ tpe_render_worker_home }}
+EnvironmentFile={{ tpe_render_worker_home }}/render-worker.env
+
+# One uvicorn worker. Concurrency is bounded inside the app by
+# MAX_CONCURRENT_RENDERS, because the limit that matters is GPU/CPU-bound
+# renders in flight, not HTTP connections — multiple uvicorn workers would
+# multiply the effective concurrency. Same shape as the Dockerfile's CMD.
+ExecStart={{ tpe_render_worker_home }}/venv/bin/uvicorn \
+    app.main:app \
+    --host 127.0.0.1 \
+    --port {{ tpe_render_worker_listen_port }} \
+    --workers 1 \
+    --log-level {{ tpe_render_worker_log_level }} \
+    --no-access-log
+
+Restart=on-failure
+RestartSec=10
+# Blender's first-run import can be slow (OpenGL stack init); match the Docker
+# healthcheck's start-period headroom + a margin for the service to boot before
+# systemd gives up and restarts in a loop.
+TimeoutStartSec=300
+
+# Security hardening — matches the common-role baseline and the gpu-worker unit.
+# ReadWritePaths deliberately excludes everything else; render-worker writes
+# nothing durable locally by design (all artefacts go to S3).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths={{ tpe_render_worker_home }} {{ tpe_render_worker_scratch_dir }} {{ tpe_render_worker_cache_dir }} {{ tpe_render_worker_log_dir }} /tmp
+CapabilityBoundingSet=
+LockPersonality=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+# Blender's embedded Python JIT needs W+X mappings; leaving MemoryDenyWriteExecute
+# on would crash the first time Cycles compiles OSL.
+MemoryDenyWriteExecute=false
+
+# GPU device access — nvidia driver defaults grant world-read on /dev/nvidia*,
+# so no explicit DeviceAllow needed when a GPU is present. On a CPU-only or
+# arm64 host the ExecStart simply never touches those nodes.
+
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,261 @@
+---
+# =============================================================================
+# ROLE: tpe_render_worker
+# Installs the TPE render-worker FastAPI service on an Ubuntu 22.04 host.
+#
+# Target hosts come in two shapes and the role branches on ansible_architecture:
+#
+#   amd64 (x86_64):
+#     - Blender 4.2.23 installed natively from the linux-x64 tarball
+#       (checksum-verified against the Blender project's published SHA256).
+#     - CYCLES/EEVEE run native; if nvidia_driver ran first, GPU paths work.
+#
+#   arm64 (aarch64):
+#     - qemu-user-static + binfmt-support installed. The amd64 Blender tarball
+#       is unpacked unchanged and run through QEMU user-mode emulation. EEVEE
+#       output stays byte-identical to native amd64, so render-worker's
+#       spec_hash cache stays valid across the fleet (that pin is load-bearing;
+#       see applications/docker-compose.yml and applications/render-worker/
+#       Dockerfile for the full rationale).
+#     - CYCLES is NOT usable on arm64 — the kernel compiles under QEMU but
+#       render speed is impractical and GPU paths are impossible (no NVIDIA
+#       consumer GPU exists on ARM64). The service self-reports mode=qemu
+#       and proj52 is expected to dispatch EEVEE-only jobs here, or treat
+#       the host as an API-only sanity-check target.
+#
+# Preconditions: `common` + `custom_nginx` + `docker` roles have run.
+# For amd64 production use, `nvidia_driver` should also have run; the service
+# tolerates its absence (CPU fallback) but reports lower throughput.
+#
+# Idempotent. Blender install skips if /usr/local/bin/blender already exists.
+# FastAPI source re-fetches on every run so a code push is reflected without
+# reprovisioning the host.
+# =============================================================================
+
+- name: Install OS package deps (common to both archs)
+  # The runtime libs are the ones whose absence produces a bare
+  # "cannot open shared object file" from Blender --background.
+  # ffmpeg here matches the Dockerfile's apt install exactly: debian's
+  # package ships libx264/libvpx/libaom which the spec's mp4/webm/av1
+  # outputs all need.
+  apt:
+    name:
+      - "python{{ tpe_render_worker_python_series }}"
+      - "python{{ tpe_render_worker_python_series }}-venv"
+      - "python{{ tpe_render_worker_python_series }}-dev"
+      - python3-pip
+      - build-essential
+      - ca-certificates
+      - curl
+      - xz-utils
+      - ffmpeg
+      - libx11-6
+      - libxi6
+      - libxxf86vm1
+      - libxfixes3
+      - libxrender1
+      - libxkbcommon0
+      - libgl1
+      - libglx-mesa0
+      - libegl1
+      - libgomp1
+      - libsm6
+      - libfreetype6
+      - libfontconfig1
+    state: present
+    update_cache: true
+  when: not ansible_check_mode
+  tags: [worker, apt]
+
+- name: Install qemu-user-static + binfmt-support (arm64 only)
+  # Required to run the amd64 Blender tarball on an aarch64 host. binfmt-support
+  # registers an entry so the kernel transparently invokes `qemu-x86_64` on
+  # exec of an amd64 ELF — no wrapper script needed. This is the same mechanism
+  # the compose stanza's `platform: linux/amd64` relies on under Docker.
+  apt:
+    name:
+      - qemu-user-static
+      - binfmt-support
+    state: present
+  when:
+    - tpe_render_worker_arch_mode == "qemu"
+    - not ansible_check_mode
+  tags: [worker, qemu]
+
+- name: Create tpe-render-worker system user
+  user:
+    name: "{{ tpe_render_worker_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ tpe_render_worker_home }}"
+    create_home: true
+  when: not ansible_check_mode
+  tags: [worker, users]
+
+- name: Ensure worker directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ tpe_render_worker_user }}"
+    group: "{{ tpe_render_worker_group }}"
+    mode: '0755'
+  loop:
+    - "{{ tpe_render_worker_home }}"
+    - "{{ tpe_render_worker_scratch_dir }}"
+    - "{{ tpe_render_worker_cache_dir }}"
+    - "{{ tpe_render_worker_log_dir }}"
+  when: not ansible_check_mode
+  tags: [worker, filesystem]
+
+- name: Install Blender 4.2.23 (amd64 tarball)
+  # Same pin as applications/render-worker/Dockerfile and
+  # applications/render-worker/executor/Dockerfile — do NOT unpin to a distro
+  # package because EEVEE output changes between Blender minor versions and
+  # render-worker's spec_hash cache keys off it. Checksum verification is the
+  # one supply-chain guard on this image.
+  #
+  # On arm64 this installs the same amd64 tarball; the previous qemu-user-static
+  # task makes the kernel treat the resulting binary as runnable. We symlink into
+  # /usr/local/bin regardless so the service unit's PATH-less exec works.
+  become_user: root
+  shell: |
+    set -euo pipefail
+    if [ -x /usr/local/bin/blender ]; then
+      exit 0
+    fi
+    cd /tmp
+    curl -fsSL "https://download.blender.org/release/Blender{{ tpe_render_worker_blender_series }}/blender-{{ tpe_render_worker_blender_version }}-linux-x64.tar.xz" -o blender.tar.xz
+    echo "{{ tpe_render_worker_blender_sha256 }}  blender.tar.xz" | sha256sum -c -
+    mkdir -p /opt/blender
+    tar -xJf blender.tar.xz -C /opt/blender --strip-components=1
+    ln -sf /opt/blender/blender /usr/local/bin/blender
+    rm blender.tar.xz
+  args:
+    creates: /usr/local/bin/blender
+  when: not ansible_check_mode
+  tags: [worker, blender]
+
+- name: Create Python venv
+  # `python -m venv` is idempotent when the venv already exists.
+  command:
+    cmd: "python{{ tpe_render_worker_python_series }} -m venv {{ tpe_render_worker_home }}/venv"
+    creates: "{{ tpe_render_worker_home }}/venv/bin/activate"
+  become_user: "{{ tpe_render_worker_user }}"
+  when: not ansible_check_mode
+  tags: [worker, python]
+
+- name: Download render-worker source tarball
+  # Fresh fetch on every run so a code push is reflected without reprovisioning
+  # the whole VM. Operator can override tpe_render_worker_source_url with -e
+  # when deploying a feature branch.
+  get_url:
+    url: "{{ tpe_render_worker_source_url }}"
+    dest: "/tmp/tpe-render-worker-source.tar.gz"
+    mode: '0644'
+    force: true
+  when: not ansible_check_mode
+  tags: [worker, source]
+
+- name: Extract render-worker source into worker home
+  become_user: "{{ tpe_render_worker_user }}"
+  shell: |
+    set -euo pipefail
+    tar -xzf /tmp/tpe-render-worker-source.tar.gz \
+      --strip-components=1 \
+      -C {{ tpe_render_worker_home }} \
+      "{{ tpe_render_worker_source_subdir }}/"
+  when: not ansible_check_mode
+  changed_when: true
+  tags: [worker, source]
+
+- name: Install Python requirements into venv
+  pip:
+    requirements: "{{ tpe_render_worker_home }}/requirements.txt"
+    virtualenv: "{{ tpe_render_worker_home }}/venv"
+  become_user: "{{ tpe_render_worker_user }}"
+  when: not ansible_check_mode
+  tags: [worker, python]
+
+- name: Render worker environment file
+  # Carries S3 credentials, the proj52 shared bearer, HMAC secret + callback URL.
+  # chmod 0640 so only the service user and root can read.
+  template:
+    src: render-worker.env.j2
+    dest: "{{ tpe_render_worker_home }}/render-worker.env"
+    owner: "{{ tpe_render_worker_user }}"
+    group: "{{ tpe_render_worker_group }}"
+    mode: '0640'
+  when: not ansible_check_mode
+  notify: restart tpe-render-worker
+  tags: [worker, config]
+
+- name: Install systemd unit for tpe-render-worker
+  template:
+    src: tpe-render-worker.service.j2
+    dest: /etc/systemd/system/tpe-render-worker.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify:
+    - reload systemd
+    - restart tpe-render-worker
+  when: not ansible_check_mode
+  tags: [worker, systemd]
+
+- name: Enable + start tpe-render-worker
+  systemd:
+    name: tpe-render-worker
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+  tags: [worker, systemd]
+
+- name: Wait for worker to report /healthz 200
+  # render-worker's /healthz is unauthenticated by design (same pattern as the
+  # proj52 side; see render-worker/README.md's API table). It returns `degraded`
+  # with HTTP 200 when configuration is missing — that's still a pass for
+  # provisioning-complete, because the config can be fixed by rerunning the
+  # role with corrected vault values. Non-200 means the service didn't come up
+  # at all, which is a hard fail.
+  uri:
+    url: "http://127.0.0.1:{{ tpe_render_worker_listen_port }}/healthz"
+    return_content: true
+    status_code: 200
+  register: health_probe
+  until: health_probe.status == 200
+  retries: 60
+  delay: 5
+  when: not ansible_check_mode
+  tags: [worker, verify]
+
+- name: Post HMAC-signed ready callback to woointegration
+  # The load-bearing "gate opens" signal, same contract as gpu-worker. The
+  # payload carries the worker's public URL so proj52 knows where to dispatch
+  # to, the arch mode so woointegration can hide render buttons that aren't
+  # usable (e.g. CYCLES-heavy renders on a qemu arm64 host), and the healthz
+  # body so the operator sees why the install is degraded if it is.
+  become: false
+  vars:
+    payload:
+      service: "render-worker"
+      session_id: "{{ session_id }}"
+      vast_instance_id: "{{ vast_instance_id }}"
+      worker_url: "https://{{ ansible_default_ipv4.address }}:{{ tpe_render_worker_public_port }}"
+      api_port: "{{ tpe_render_worker_listen_port }}"
+      arch_mode: "{{ tpe_render_worker_arch_mode }}"
+      ready_at: "{{ ansible_date_time.iso8601 }}"
+      healthz: "{{ health_probe.json | default({}) }}"
+  shell: |
+    set -euo pipefail
+    PAYLOAD='{{ payload | to_json }}'
+    SIG=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "{{ vault_worker_callback_hmac_secret }}" -binary | xxd -p -c 256)
+    curl -fsS \
+      -X POST \
+      -H "Content-Type: application/json" \
+      -H "X-TPE-Signature: sha256=$SIG" \
+      -d "$PAYLOAD" \
+      "{{ worker_callback_url }}{{ tpe_render_worker_ready_callback_path }}"
+  changed_when: false
+  when: not ansible_check_mode
+  tags: [worker, callback]

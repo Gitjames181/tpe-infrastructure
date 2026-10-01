@@ -1,0 +1,87 @@
+---
+# =============================================================================
+# ROLE: tpe_render_worker — destroy.yml
+# Teardown path invoked by playbooks/tpe-render-worker-destroy.yml.
+#
+# Scope: stop the service, remove its install/unit/user, ping woointegration.
+# Does not touch the host's security baseline, docker, nvidia_driver or
+# custom_nginx — those are kept so the host is still useful for another
+# role, or (on Vast.ai) because the whole VM is about to be destroyed anyway.
+#
+# Idempotent — safe to re-run against a host where the service was never
+# installed, or where it's already been torn down.
+# =============================================================================
+
+- name: Check whether tpe-render-worker systemd unit exists
+  # systemd `enabled: false, state: stopped` on a non-existent unit raises a
+  # "Unit not loaded" error on older Ansible/systemd combinations. Guard by
+  # presence of the unit file so re-runs stay clean.
+  stat:
+    path: /etc/systemd/system/tpe-render-worker.service
+  register: tpe_render_worker_unit_file
+  tags: [destroy]
+
+- name: Stop + disable tpe-render-worker systemd unit
+  systemd:
+    name: tpe-render-worker
+    state: stopped
+    enabled: false
+  when:
+    - tpe_render_worker_unit_file.stat.exists
+    - not ansible_check_mode
+  tags: [destroy, systemd]
+
+- name: Remove tpe-render-worker systemd unit file
+  file:
+    path: /etc/systemd/system/tpe-render-worker.service
+    state: absent
+  notify: reload systemd
+  tags: [destroy, systemd]
+
+- name: Remove tpe-render-worker install, scratch, cache and log directories
+  # Scratch and cache are deletable at any time by design — nothing durable
+  # ever lands there. The install dir carries the venv and the fetched source;
+  # also safe to blow away because the role will refetch on next provision.
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ tpe_render_worker_home }}"
+    - "{{ tpe_render_worker_scratch_dir }}"
+    - "{{ tpe_render_worker_cache_dir }}"
+    - "{{ tpe_render_worker_log_dir }}"
+  tags: [destroy, filesystem]
+
+- name: Remove tpe-render-worker system user
+  user:
+    name: "{{ tpe_render_worker_user }}"
+    state: absent
+    remove: true
+  tags: [destroy, users]
+
+- name: Post HMAC-signed session-ended callback to woointegration
+  # Clear the UI's session row without waiting on a sweep. The signature uses
+  # the same secret as the ready ping so woointegration verifies with one key.
+  become: false
+  vars:
+    payload:
+      service: "render-worker"
+      session_id: "{{ session_id }}"
+      vast_instance_id: "{{ vast_instance_id }}"
+      ended_at: "{{ ansible_date_time.iso8601 }}"
+  shell: |
+    set -euo pipefail
+    PAYLOAD='{{ payload | to_json }}'
+    SIG=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "{{ vault_worker_callback_hmac_secret }}" -binary | xxd -p -c 256)
+    # Best-effort: a failing callback on teardown must not block the Vast.ai
+    # destroy call that follows. Log but do not error.
+    curl -fsS \
+      -X POST \
+      -H "Content-Type: application/json" \
+      -H "X-TPE-Signature: sha256=$SIG" \
+      -d "$PAYLOAD" \
+      "{{ worker_callback_url }}{{ tpe_render_worker_ended_callback_path }}" \
+      || echo "WARN: session-ended callback failed; woointegration sweep will reconcile."
+  changed_when: false
+  when: not ansible_check_mode
+  tags: [destroy, callback]

@@ -1,0 +1,11 @@
+---
+# Handlers for tpe_render_worker role.
+
+- name: reload systemd
+  systemd:
+    daemon_reload: true
+
+- name: restart tpe-render-worker
+  systemd:
+    name: tpe-render-worker
+    state: restarted

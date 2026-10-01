@@ -44,6 +44,23 @@
   when: not ansible_check_mode
   tags: [worker, python]
 
+- name: Install qemu-user-static + binfmt-support (arm64 only)
+  # The Blender install below fetches the amd64 tarball unconditionally
+  # (there is no linux-arm64 Blender 4.2.23). binfmt-support registers an
+  # entry so the kernel transparently invokes qemu-x86_64 on exec of an
+  # amd64 ELF — no wrapper script needed. Same mechanism the applications
+  # compose stanza uses via `platform: linux/amd64`. CYCLES under QEMU is
+  # not usable at acceptable speed; EEVEE output is byte-identical.
+  apt:
+    name:
+      - qemu-user-static
+      - binfmt-support
+    state: present
+  when:
+    - tpe_gpu_worker_arch_mode == "qemu"
+    - not ansible_check_mode
+  tags: [worker, qemu]
+
 - name: Create tpe-gpu-worker system user
   user:
     name: "{{ tpe_gpu_worker_user }}"
@@ -78,10 +95,13 @@
   when: not ansible_check_mode
   tags: [worker, python]
 
-- name: Install pinned PyTorch (CUDA 12.4)
+- name: Install pinned PyTorch
   # Separate step from the pip requirements install because torch needs
-  # the CUDA index URL, and having it in requirements.txt would either
-  # force everyone else to use the same index or split into two files.
+  # a non-PyPI index URL (CUDA 12.4 on amd64; CPU-only wheels on arm64 —
+  # PyTorch publishes no CUDA arm64 wheels for consumer builds). Having
+  # the index in requirements.txt would either force everyone else to use
+  # the same one or split into two files. The resolved URL is set in
+  # defaults/main.yml from ansible_architecture.
   pip:
     name:
       - "torch=={{ tpe_gpu_worker_torch_version }}"
@@ -94,7 +114,12 @@
 - name: Install Blender 4.2.x headless
   # Same tarball pin as render-worker/executor/Dockerfile so spec_hash
   # caching stays valid across the fleet (see render-worker CLAUDE.md
-  # comment). Idempotent via `creates:` — a second run is a no-op.
+  # comment). The tarball is linux-x64 ONLY — Blender publishes no
+  # linux-arm64 build. On arm64 the previous qemu-user-static task has
+  # registered a binfmt entry, so the kernel transparently invokes
+  # qemu-x86_64 on exec of this binary. EEVEE output is byte-identical to
+  # native amd64 under QEMU; CYCLES is not usable at acceptable speed.
+  # Idempotent via `creates:` — a second run is a no-op.
   become_user: root
   shell: |
     set -euo pipefail
@@ -256,9 +281,11 @@
   become: false
   vars:
     payload:
+      service: "gpu-worker"
       session_id: "{{ session_id }}"
       vast_instance_id: "{{ vast_instance_id }}"
       worker_url: "https://{{ ansible_default_ipv4.address }}:{{ tpe_gpu_worker_public_port }}"
+      arch_mode: "{{ tpe_gpu_worker_arch_mode }}"
       ready_at: "{{ ansible_date_time.iso8601 }}"
   shell: |
     set -euo pipefail

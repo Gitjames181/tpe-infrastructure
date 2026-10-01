@@ -18,8 +18,22 @@ tpe_gpu_worker_public_port: 443
 # Python + PyTorch + Blender pins. Bump these in lockstep with the
 # nvidia_driver role's `nvidia_driver_series` and `cuda-runtime-12-4`.
 tpe_gpu_worker_python_series: "3.11"
-tpe_gpu_worker_torch_index_url: "https://download.pytorch.org/whl/cu124"
 tpe_gpu_worker_torch_version: "2.5.1"
+# PyTorch wheel index: CUDA 12.4 on amd64, CPU-only on arm64 (no arm64
+# CUDA wheels on PyTorch's own index for consumer builds). The role
+# resolves at runtime from ansible_architecture — override with -e for
+# explicit testing. See the ARCHITECTURE NOTE in tpe-gpu-worker.yml.
+tpe_gpu_worker_torch_index_url_amd64: "https://download.pytorch.org/whl/cu124"
+tpe_gpu_worker_torch_index_url_arm64: "https://download.pytorch.org/whl/cpu"
+tpe_gpu_worker_torch_index_url: >-
+  {{ tpe_gpu_worker_torch_index_url_amd64
+     if ansible_architecture in ('x86_64', 'amd64')
+     else tpe_gpu_worker_torch_index_url_arm64 }}
+
+# Architecture mode — mirrors the render-worker role's field so
+# woointegration's UI can gate dispatch on a single key. Rendered into
+# the env file so the FastAPI app can self-report in /health.
+tpe_gpu_worker_arch_mode: "{{ 'native' if ansible_architecture in ('x86_64', 'amd64') else 'qemu' }}"
 
 # Blender: same 4.2.23 pin as render-worker/executor/Dockerfile so
 # spec_hash caching stays valid across the fleet.
