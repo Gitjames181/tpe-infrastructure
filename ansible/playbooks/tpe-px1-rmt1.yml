@@ -42,6 +42,11 @@
     - netdata
     - docker
     - custom_nginx
+    # Public LE certs via Cloudflare DNS-01. No-op on hosts without
+    # certbot_cloudflare_certs (installs certbot only). Must come after
+    # custom_nginx so the renewal deploy hook can reload nginx.
+    - role: certbot_cloudflare
+      tags: [certbot, certbot_cloudflare, tls]
     # Tagged so credentials can be re-rendered on their own. The agent's .env carries the
     # Komodo API keypair, which is empty until Komodo Core has been through first login, so
     # a targeted re-run is a normal part of bring-up rather than an exception.

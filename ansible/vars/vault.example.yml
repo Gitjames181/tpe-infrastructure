@@ -39,6 +39,14 @@ vault_s3_secret_key: "your-s3-secret-key"
 # Technitium DNS
 vault_technitium_admin_password: "your-technitium-admin-password"
 
+# ── Public TLS (roles/certbot_cloudflare) ──────────────────────────────────────
+# Cloudflare API token for DNS-01 challenges. Needs Zone:Zone:Read and
+# Zone:DNS:Edit for every zone the host issues certs for. Scope narrowly —
+# one token per host is the usual trade-off, since a leak then only
+# compromises one zone's DNS, not every zone the operator can edit.
+# Mint at: Cloudflare → My Profile → API Tokens → Create Token → "Edit zone DNS".
+vault_certbot_cloudflare_api_token: "your-cloudflare-dns-edit-token"
+
 # Airflow
 vault_airflow_db_password: "your-airflow-db-password"
 vault_airflow_admin_password: "your-airflow-admin-password"

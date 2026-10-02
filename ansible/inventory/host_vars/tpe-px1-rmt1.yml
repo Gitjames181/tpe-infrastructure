@@ -14,3 +14,14 @@ vpn_ip: "100.64.0.2"
 # resolved.conf and proves each answers over UDP/53 before writing it. Verified
 # 2026-09-09 — detection reproduces exactly the values that used to be pinned
 # here. Set dns_fallback_resolvers only if detection ever comes up empty.
+
+# ── Public Let's Encrypt certs (DNS-01 via Cloudflare) ───────────────────
+# This host is the public ingress for mugfulmuse.com. The storefront compose
+# publishes :3100 on loopback and nginx terminates TLS here. See
+# roles/certbot_cloudflare/README.md.
+certbot_cloudflare_api_token: "{{ vault_certbot_cloudflare_api_token }}"
+certbot_cloudflare_certs:
+  - name: mugfulmuse.com
+    domains:
+      - mugfulmuse.com
+      - www.mugfulmuse.com

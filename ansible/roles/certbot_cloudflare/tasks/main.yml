@@ -1,0 +1,93 @@
+---
+- name: Install certbot and the Cloudflare DNS plugin
+  apt:
+    name:
+      - certbot
+      - python3-certbot-dns-cloudflare
+    state: present
+    update_cache: true
+
+# When no certs are declared, skip the rest. The role is still safe to list
+# in a baseline playbook: a host without `certbot_cloudflare_certs` gets
+# certbot installed and nothing else.
+- name: Short-circuit when no certs are declared
+  meta: end_play
+  when: certbot_cloudflare_certs | length == 0
+
+- name: Require an API token
+  assert:
+    that:
+      - certbot_cloudflare_api_token | length > 0
+    fail_msg: >-
+      certbot_cloudflare_certs is non-empty but
+      certbot_cloudflare_api_token is unset. Set
+      vault_certbot_cloudflare_api_token in vars/vault.yml and reference
+      it from host_vars.
+
+- name: Validate cert entries
+  assert:
+    that:
+      - item.name is defined
+      - item.domains is defined
+      - item.domains | length > 0
+      - item.name in item.domains
+    fail_msg: >-
+      cert entry {{ item | to_json }} is malformed. Each entry needs
+      `name` and a non-empty `domains` list containing `name`.
+  loop: "{{ certbot_cloudflare_certs }}"
+  loop_control:
+    label: "{{ item.name | default('<unnamed>') }}"
+
+- name: Deploy Cloudflare credentials file
+  copy:
+    content: "dns_cloudflare_api_token = {{ certbot_cloudflare_api_token }}\n"
+    dest: "{{ certbot_cloudflare_credentials_path }}"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+
+- name: Ensure renewal deploy-hook dir exists
+  file:
+    path: /etc/letsencrypt/renewal-hooks/deploy
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+# Deployed before issuance so the first issue triggers nginx reload too.
+- name: Deploy post-renew nginx reload hook
+  copy:
+    content: |
+      #!/bin/sh
+      # Managed by Ansible — certbot_cloudflare role.
+      set -eu
+      {{ certbot_cloudflare_reload_cmd }}
+    dest: /etc/letsencrypt/renewal-hooks/deploy/00-reload-nginx
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Issue certificates via DNS-01
+  command:
+    cmd: >-
+      certbot certonly
+      --dns-cloudflare
+      --dns-cloudflare-credentials {{ certbot_cloudflare_credentials_path }}
+      --dns-cloudflare-propagation-seconds {{ certbot_cloudflare_propagation_seconds }}
+      -m {{ certbot_cloudflare_email }}
+      --agree-tos --no-eff-email --non-interactive
+      --cert-name {{ item.name }}
+      {{ item.domains | map('regex_replace', '^(.*)$', '-d \1') | join(' ') }}
+    creates: "/etc/letsencrypt/live/{{ item.name }}/fullchain.pem"
+  loop: "{{ certbot_cloudflare_certs }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode
+
+- name: Enable the stock certbot renewal timer
+  systemd:
+    name: certbot.timer
+    enabled: true
+    state: started
+  when: not ansible_check_mode

@@ -1,0 +1,50 @@
+---
+# certbot_cloudflare — issue + auto-renew Let's Encrypt certs through the
+# Cloudflare DNS-01 challenge. Works through Cloudflare proxy (orange cloud),
+# so you don't have to toggle DNS-only to issue.
+#
+# Enable per-host by setting `certbot_cloudflare_certs` in host_vars. Leaving
+# it empty is a no-op (the role still installs certbot but issues nothing),
+# so adding this role to a baseline playbook does not force every host to
+# have public certs.
+
+# Email passed to `certbot --email`. Also receives LE expiry warnings.
+certbot_cloudflare_email: "{{ letsencrypt_email | default('ssl-admin@' + base_domain) }}"
+
+# Cloudflare API token. Must have Zone:Zone:Read + Zone:DNS:Edit for every
+# zone named below. Scope it as narrowly as the certs demand — a token with
+# access to a single zone cannot issue certs for other zones.
+#
+# Keep the real token in vars/vault.yml as
+# `vault_certbot_cloudflare_api_token`, and reference it from host_vars:
+#   certbot_cloudflare_api_token: "{{ vault_certbot_cloudflare_api_token }}"
+certbot_cloudflare_api_token: ""
+
+# Cert definitions. One entry per LE certificate; each becomes a
+# /etc/letsencrypt/live/<name>/ directory and a single certbot run.
+#
+#   name:    primary FQDN. Must also appear in `domains`. Used as --cert-name
+#            so renewals stay stable even if the SAN set grows.
+#   domains: list of SANs for this cert (name + any extras).
+#
+# Example:
+#   certbot_cloudflare_certs:
+#     - name: mugfulmuse.com
+#       domains:
+#         - mugfulmuse.com
+#         - www.mugfulmuse.com
+certbot_cloudflare_certs: []
+
+# Where the CF credentials file is written. Root-only (0600) so the token
+# does not leak via a world-readable mount.
+certbot_cloudflare_credentials_path: /etc/letsencrypt/cloudflare.ini
+
+# DNS propagation wait, in seconds, between placing the TXT record and asking
+# LE to verify it. Cloudflare normally propagates well inside 10s, but 30s
+# gives dnssec-signed zones a safety margin without being painful.
+certbot_cloudflare_propagation_seconds: 30
+
+# Command run from certbot's deploy hook after a successful renewal. The
+# default assumes nginx is on this host; override to something like
+# `/usr/bin/systemctl reload haproxy` if the cert is consumed elsewhere.
+certbot_cloudflare_reload_cmd: "/bin/systemctl reload nginx"
