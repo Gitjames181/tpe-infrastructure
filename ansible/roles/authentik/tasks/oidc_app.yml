@@ -89,10 +89,9 @@
   ansible.builtin.uri:
     url: >-
       {{ authentik_api_base }}/api/v3/providers/oauth2/{{
-         (_provider_lookup.json.results | length > 0)
-         | ternary(_provider_lookup.json.results[0].pk ~ '/', '')
+         ((_provider_lookup.json.results | first).pk ~ '/') if _provider_lookup.json.results else ''
       }}
-    method: "{{ (_provider_lookup.json.results | length > 0) | ternary('PATCH', 'POST') }}"
+    method: "{{ 'PATCH' if _provider_lookup.json.results else 'POST' }}"
     headers:
       Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
     body_format: json
@@ -132,10 +131,9 @@
   ansible.builtin.uri:
     url: >-
       {{ authentik_api_base }}/api/v3/core/applications/{{
-         (_application_lookup.json.results | length > 0)
-         | ternary(_app.slug ~ '/', '')
+         (_app.slug ~ '/') if _application_lookup.json.results else ''
       }}
-    method: "{{ (_application_lookup.json.results | length > 0) | ternary('PATCH', 'POST') }}"
+    method: "{{ 'PATCH' if _application_lookup.json.results else 'POST' }}"
     headers:
       Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
     body_format: json
