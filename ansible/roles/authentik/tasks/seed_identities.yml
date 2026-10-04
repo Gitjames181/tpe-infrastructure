@@ -1,0 +1,138 @@
+---
+# Create the three groups (two operator, one customer) and the three
+# bootstrap users (admin, personal, demo customer). Idempotent via GET-first.
+# Group policies that bind these to Applications are enforced from oidc_app.yml.
+
+- name: Resolve existing Authentik groups
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/groups/?name={{ item | urlencode }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  loop:
+    - "{{ authentik_group_operator_admin }}"
+    - "{{ authentik_group_operator_user }}"
+    - "{{ authentik_group_customer }}"
+  register: _authentik_group_lookups
+  when: not ansible_check_mode
+
+- name: Create missing Authentik groups
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/groups/"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      name: "{{ item.item }}"
+      is_superuser: false
+    status_code: [201, 400]
+  loop: "{{ _authentik_group_lookups.results | default([]) }}"
+  when:
+    - not ansible_check_mode
+    - item.json is defined
+    - (item.json.results | length) == 0
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Re-resolve Authentik groups (PKs needed for user bindings)
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/groups/?name={{ item | urlencode }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  loop:
+    - "{{ authentik_group_operator_admin }}"
+    - "{{ authentik_group_operator_user }}"
+    - "{{ authentik_group_customer }}"
+  register: _authentik_groups_final
+  when: not ansible_check_mode
+
+- name: Build group-name → PK map
+  ansible.builtin.set_fact:
+    _authentik_group_pks: >-
+      {{
+        dict(
+          _authentik_groups_final.results
+          | map(attribute='item') | zip(
+            _authentik_groups_final.results
+            | map(attribute='json.results')
+            | map('first')
+            | map(attribute='pk')
+          )
+        )
+      }}
+  when:
+    - not ansible_check_mode
+    - _authentik_groups_final is defined
+
+- name: Resolve existing bootstrap users
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/users/?username={{ item.username | urlencode }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  loop: "{{ authentik_bootstrap_users }}"
+  loop_control:
+    label: "{{ item.username }}"
+  register: _authentik_user_lookups
+  when: not ansible_check_mode
+
+- name: Create missing bootstrap users
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/users/"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      username: "{{ item.item.username }}"
+      email: "{{ item.item.email }}"
+      name: "{{ item.item.name }}"
+      path: "{{ item.item.path }}"
+      is_active: true
+      groups:
+        - "{{ _authentik_group_pks[item.item.group] }}"
+    status_code: [201, 400]
+  loop: "{{ _authentik_user_lookups.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.username }}"
+  when:
+    - not ansible_check_mode
+    - item.json is defined
+    - (item.json.results | length) == 0
+
+- name: Re-resolve bootstrap users (PKs needed for password set)
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/users/?username={{ item.username | urlencode }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  loop: "{{ authentik_bootstrap_users }}"
+  loop_control:
+    label: "{{ item.username }}"
+  register: _authentik_users_final
+  when: not ansible_check_mode
+
+- name: Set bootstrap passwords (idempotent — Authentik accepts repeated set_password)
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/users/{{ item.json.results[0].pk }}/set_password/"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      password: "{{ lookup('vars', item.item.password_var) }}"
+    status_code: 204
+  loop: "{{ _authentik_users_final.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.username }}"
+  no_log: true
+  when:
+    - not ansible_check_mode
+    - item.json is defined
+    - (item.json.results | length) > 0

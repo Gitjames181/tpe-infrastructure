@@ -1,0 +1,190 @@
+---
+# Create one OIDC Application + OAuth2 Provider in Authentik, bound by group
+# policy to the Application's allowed_groups. Idempotent: provider is upserted
+# by name, application by slug, group binding by (target, group) PK pair.
+#
+# Expects `_app` in scope — one entry from authentik_oidc_apps.
+# Expects `_authentik_group_pks` from seed_identities.yml.
+
+- name: "{{ _app.slug }} — resolve default authorization flow"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/flows/instances/?slug=default-provider-authorization-implicit-consent"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _authz_flow
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — resolve default authentication flow"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/flows/instances/?slug={{ (_app.audience == 'customer') | ternary('default-source-authentication', 'default-authentication-flow') }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _authn_flow
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — resolve default invalidation flow"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/flows/instances/?slug=default-provider-invalidation-flow"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _inval_flow
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — resolve OIDC scope property mappings (openid, email, profile, groups)"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/propertymappings/provider/scope/?scope_name={{ item }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  loop:
+    - openid
+    - email
+    - profile
+    - groups
+  register: _scope_lookups
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — resolve Authentik self-signed signing key"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/crypto/certificatekeypairs/?name=authentik%20Self-signed%20Certificate"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _signing_key
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — collect scope PKs into a list"
+  ansible.builtin.set_fact:
+    _scope_pks: >-
+      {{
+        _scope_lookups.results
+        | map(attribute='json.results')
+        | map('first')
+        | map(attribute='pk')
+        | list
+      }}
+  when:
+    - not ansible_check_mode
+    - _scope_lookups is defined
+
+- name: "{{ _app.slug }} — check existing OAuth2 provider"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/providers/oauth2/?name={{ (_app.slug + '-oidc') | urlencode }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _provider_lookup
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — create or update OAuth2 provider"
+  ansible.builtin.uri:
+    url: >-
+      {{ authentik_api_base }}/api/v3/providers/oauth2/{{
+         (_provider_lookup.json.results | length > 0)
+         | ternary(_provider_lookup.json.results[0].pk ~ '/', '')
+      }}
+    method: "{{ (_provider_lookup.json.results | length > 0) | ternary('PATCH', 'POST') }}"
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      name: "{{ _app.slug }}-oidc"
+      authorization_flow: "{{ _authz_flow.json.results[0].pk }}"
+      authentication_flow: "{{ _authn_flow.json.results[0].pk }}"
+      invalidation_flow: "{{ _inval_flow.json.results[0].pk }}"
+      client_type: confidential
+      client_id: "{{ lookup('vars', _app.client_id_var) }}"
+      client_secret: "{{ lookup('vars', _app.client_secret_var) }}"
+      access_code_validity: "minutes=1"
+      access_token_validity: "minutes=15"
+      refresh_token_validity: "days=7"
+      include_claims_in_id_token: true
+      issuer_mode: per_provider
+      sub_mode: hashed_user_id
+      redirect_uris: "{{ _app.redirect_uris }}"
+      property_mappings: "{{ _scope_pks }}"
+      signing_key: "{{ _signing_key.json.results[0].pk }}"
+    status_code: [200, 201]
+  register: _provider
+  no_log: true
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — check existing Application"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/core/applications/?slug={{ _app.slug | urlencode }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _application_lookup
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — create or update Application"
+  ansible.builtin.uri:
+    url: >-
+      {{ authentik_api_base }}/api/v3/core/applications/{{
+         (_application_lookup.json.results | length > 0)
+         | ternary(_app.slug ~ '/', '')
+      }}
+    method: "{{ (_application_lookup.json.results | length > 0) | ternary('PATCH', 'POST') }}"
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      name: "{{ _app.name }}"
+      slug: "{{ _app.slug }}"
+      provider: "{{ _provider.json.pk }}"
+      meta_launch_url: "{{ _app.launch_url }}"
+      policy_engine_mode: all
+      open_in_new_tab: false
+    status_code: [200, 201]
+  register: _application
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — resolve group PKs for allowed_groups"
+  ansible.builtin.set_fact:
+    _allowed_group_pks: "{{ _app.allowed_groups | map('extract', _authentik_group_pks) | list }}"
+  when:
+    - not ansible_check_mode
+    - _authentik_group_pks is defined
+
+- name: "{{ _app.slug }} — list existing policy bindings on Application"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/policies/bindings/?target={{ _application.json.pk }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _existing_bindings
+  when: not ansible_check_mode
+
+- name: "{{ _app.slug }} — bind allowed groups to Application"
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/policies/bindings/"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      target: "{{ _application.json.pk }}"
+      group: "{{ item }}"
+      enabled: true
+      order: 0
+      negate: false
+    status_code: [201, 400]
+  loop: "{{ _allowed_group_pks | default([]) }}"
+  loop_control:
+    label: "{{ item }}"
+  when:
+    - not ansible_check_mode
+    - _existing_bindings is defined
+    - item not in (_existing_bindings.json.results | map(attribute='group') | select('string') | list)

@@ -17,6 +17,29 @@ vault_authentik_db_password: "your-authentik-db-password"
 vault_authentik_bootstrap_token: "your-40-char-hex-bootstrap-token"
 vault_authentik_bootstrap_password: "your-authentik-admin-password"
 
+# Authentik OIDC clients — one id/secret pair per Application in
+# roles/authentik/defaults/main.yml:authentik_oidc_apps. Generate with:
+#   openssl rand -hex 16   (client_id)
+#   openssl rand -hex 32   (client_secret)
+# These are operator-authored, not Authentik-generated — Ansible writes them
+# into Authentik on each run, so losing them means rotating all apps.
+vault_woointegration_oidc_client_id: "openssl-rand-hex-16-output-here"
+vault_woointegration_oidc_client_secret: "openssl-rand-hex-32-output-here"
+vault_mediabank_oidc_client_id: "openssl-rand-hex-16-output-here"
+vault_mediabank_oidc_client_secret: "openssl-rand-hex-32-output-here"
+vault_helios_oidc_client_id: "openssl-rand-hex-16-output-here"
+vault_helios_oidc_client_secret: "openssl-rand-hex-32-output-here"
+vault_tpe_design_oidc_client_id: "openssl-rand-hex-16-output-here"
+vault_tpe_design_oidc_client_secret: "openssl-rand-hex-32-output-here"
+vault_mugfulmuse_oidc_client_id: "openssl-rand-hex-16-output-here"
+vault_mugfulmuse_oidc_client_secret: "openssl-rand-hex-32-output-here"
+
+# Authentik bootstrap identities — seeded on first run, operators rotate the
+# passwords in the Authentik UI after first sign-in.
+vault_tpe_admin_bootstrap_password: "your-operator-admin-password"
+vault_tpe_user_bootstrap_password: "your-operator-personal-password"
+vault_mugfulmuse_customer_bootstrap_password: "your-demo-customer-password"
+
 # Komodo
 vault_komodo_passkey: "your-komodo-passkey"
 vault_komodo_secret_key: "your-komodo-secret-key"

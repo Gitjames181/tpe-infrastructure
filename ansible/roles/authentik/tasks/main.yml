@@ -65,3 +65,13 @@
   delay: 10
   when: not ansible_check_mode
 
+- name: Seed Authentik groups and bootstrap users
+  ansible.builtin.include_tasks: seed_identities.yml
+
+- name: Provision OIDC Applications and Providers
+  ansible.builtin.include_tasks: oidc_app.yml
+  loop: "{{ authentik_oidc_apps }}"
+  loop_control:
+    loop_var: _app
+    label: "{{ _app.slug }}"
+

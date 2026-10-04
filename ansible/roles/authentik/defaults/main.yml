@@ -5,3 +5,111 @@ authentik_db_name: authentik
 authentik_db_user: authentik
 authentik_pg_port: 5433
 authentik_redis_port: 6380
+
+# API base used from the control host (Authentik is bound to loopback on tpe-px1).
+authentik_api_base: "http://127.0.0.1:19000"
+
+# Issuer URLs apps advertise. Operator apps federate against the mesh vhost,
+# the storefront federates against the public vhost — see ADR-001.
+authentik_issuer_mesh: "https://authentik.tpe"
+authentik_issuer_public: "https://authentik-aux.{{ base_domain }}"
+
+# Group names bound by Application policies. These names are user-facing in
+# the ID token's `groups` claim; apps map them to local roles.
+authentik_group_operator_admin: tpe-admins
+authentik_group_operator_user: tpe-users
+authentik_group_customer: mugfulmuse-customers
+
+# OIDC Applications to provision. One entry per login-UI surface.
+# client_id / client_secret are passed through from SOPS vault as named below.
+authentik_oidc_apps:
+  - slug: woointegration
+    name: WooIntegration
+    audience: operator
+    issuer: "{{ authentik_issuer_mesh }}"
+    launch_url: "https://woo.tpe/"
+    redirect_uris:
+      - matching_mode: strict
+        url: "https://woo.tpe/auth/callback"
+    allowed_groups:
+      - "{{ authentik_group_operator_admin }}"
+      - "{{ authentik_group_operator_user }}"
+    client_id_var: vault_woointegration_oidc_client_id
+    client_secret_var: vault_woointegration_oidc_client_secret
+
+  - slug: mediabank
+    name: Mediabank
+    audience: operator
+    issuer: "{{ authentik_issuer_mesh }}"
+    launch_url: "https://mediabank.tpe/"
+    redirect_uris:
+      - matching_mode: strict
+        url: "https://mediabank.tpe/auth/callback"
+    allowed_groups:
+      - "{{ authentik_group_operator_admin }}"
+      - "{{ authentik_group_operator_user }}"
+    client_id_var: vault_mediabank_oidc_client_id
+    client_secret_var: vault_mediabank_oidc_client_secret
+
+  - slug: helios
+    name: Helios
+    audience: operator
+    issuer: "{{ authentik_issuer_mesh }}"
+    launch_url: "https://helios.tpe/admin"
+    redirect_uris:
+      - matching_mode: strict
+        url: "https://helios.tpe/auth/callback"
+    allowed_groups:
+      - "{{ authentik_group_operator_admin }}"
+      - "{{ authentik_group_operator_user }}"
+    client_id_var: vault_helios_oidc_client_id
+    client_secret_var: vault_helios_oidc_client_secret
+
+  - slug: tpe-design
+    name: TPE Design
+    audience: operator
+    issuer: "{{ authentik_issuer_mesh }}"
+    launch_url: "https://design.tpe/"
+    redirect_uris:
+      - matching_mode: strict
+        url: "https://design.tpe/api/auth/callback"
+    allowed_groups:
+      - "{{ authentik_group_operator_admin }}"
+      - "{{ authentik_group_operator_user }}"
+    client_id_var: vault_tpe_design_oidc_client_id
+    client_secret_var: vault_tpe_design_oidc_client_secret
+
+  - slug: mugfulmuse
+    name: "MugfulMuse Store"
+    audience: customer
+    issuer: "{{ authentik_issuer_public }}"
+    launch_url: "https://mugfulmuse.com/"
+    redirect_uris:
+      - matching_mode: strict
+        url: "https://mugfulmuse.com/api/auth/callback"
+    allowed_groups:
+      - "{{ authentik_group_customer }}"
+    client_id_var: vault_mugfulmuse_oidc_client_id
+    client_secret_var: vault_mugfulmuse_oidc_client_secret
+
+# Bootstrap users seeded in Authentik on first run. Operators rotate the
+# passwords in the Authentik UI after first login; vault values are seeds.
+authentik_bootstrap_users:
+  - username: tpe-admin
+    email: tpe-admin@thrillingpursuit.org
+    name: "TPE Admin"
+    group: "{{ authentik_group_operator_admin }}"
+    path: users/tpe
+    password_var: vault_tpe_admin_bootstrap_password
+  - username: tpe-user
+    email: tpe-user@thrillingpursuit.org
+    name: "TPE User"
+    group: "{{ authentik_group_operator_user }}"
+    path: users/tpe
+    password_var: vault_tpe_user_bootstrap_password
+  - username: mm-customer
+    email: demo@mugfulmuse.com
+    name: "MugfulMuse Demo Customer"
+    group: "{{ authentik_group_customer }}"
+    path: users/mugfulmuse
+    password_var: vault_mugfulmuse_customer_bootstrap_password
