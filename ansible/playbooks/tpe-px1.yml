@@ -18,6 +18,7 @@
     - name: Load encrypted vault variables
       community.sops.load_vars:
         file: ../vars/vault.yml
+      tags: always
 
   roles:
     - common

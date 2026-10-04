@@ -68,6 +68,34 @@
 - name: Seed Authentik groups and bootstrap users
   ansible.builtin.include_tasks: seed_identities.yml
 
+- name: Check for existing OIDC 'groups' scope mapping
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/propertymappings/provider/scope/?scope_name=groups"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    status_code: 200
+  register: _groups_scope_lookup
+  when: not ansible_check_mode
+
+- name: Create OIDC 'groups' scope mapping if missing
+  ansible.builtin.uri:
+    url: "{{ authentik_api_base }}/api/v3/propertymappings/provider/scope/"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
+    body_format: json
+    body:
+      name: "tpe OIDC Mapping: groups"
+      scope_name: groups
+      description: "User's authentik group names, emitted as the 'groups' claim"
+      expression: "return [group.name for group in request.user.ak_groups.all()]"
+    status_code: 201
+  when:
+    - not ansible_check_mode
+    - _groups_scope_lookup is defined
+    - (_groups_scope_lookup.json.results | length) == 0
+
 - name: Provision OIDC Applications and Providers
   ansible.builtin.include_tasks: oidc_app.yml
   loop: "{{ authentik_oidc_apps }}"
