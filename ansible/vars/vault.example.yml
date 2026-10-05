@@ -33,6 +33,8 @@ vault_tpe_design_oidc_client_id: "openssl-rand-hex-16-output-here"
 vault_tpe_design_oidc_client_secret: "openssl-rand-hex-32-output-here"
 vault_mugfulmuse_oidc_client_id: "openssl-rand-hex-16-output-here"
 vault_mugfulmuse_oidc_client_secret: "openssl-rand-hex-32-output-here"
+vault_woocommerce_oidc_client_id: "openssl-rand-hex-16-output-here"
+vault_woocommerce_oidc_client_secret: "openssl-rand-hex-32-output-here"
 
 # Authentik bootstrap identities — seeded on first run, operators rotate the
 # passwords in the Authentik UI after first sign-in.

@@ -92,6 +92,25 @@ authentik_oidc_apps:
     client_id_var: vault_mugfulmuse_oidc_client_id
     client_secret_var: vault_mugfulmuse_oidc_client_secret
 
+  # WooCommerce wp-admin for the MugfulMuse WordPress backend. The customer
+  # OIDC bridge above handles the storefront's logged-in customer flow via a
+  # REST token exchange; this entry is the operator-admin flow into wp-admin
+  # itself, served on the wp.tpe mesh vhost (applications/nginx/conf.d/
+  # wordpress-mugfulmuse.conf) because WordPress has no public identity.
+  - slug: woocommerce
+    name: "MugfulMuse WooCommerce Admin"
+    audience: operator
+    issuer: "{{ authentik_issuer_mesh }}"
+    launch_url: "https://wp.tpe/wp-admin/"
+    redirect_uris:
+      - matching_mode: strict
+        url: "https://wp.tpe/wp-login.php?action=tpe_authentik_callback"
+    allowed_groups:
+      - "{{ authentik_group_operator_admin }}"
+      - "{{ authentik_group_operator_user }}"
+    client_id_var: vault_woocommerce_oidc_client_id
+    client_secret_var: vault_woocommerce_oidc_client_secret
+
 # Bootstrap users seeded in Authentik on first run. Operators rotate the
 # passwords in the Authentik UI after first login; vault values are seeds.
 authentik_bootstrap_users:

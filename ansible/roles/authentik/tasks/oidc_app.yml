@@ -118,8 +118,15 @@
   when: not ansible_check_mode
 
 - name: "{{ _app.slug }} — check existing Application"
+  # Authentik's Application list is user-scoped by default — even for a
+  # superuser the group-policy bindings on an Application hide it from the
+  # response, which left this lookup empty and sent the next task into POST,
+  # 400ing with "Application with this slug already exists". `superuser_full_list=true`
+  # is Authentik's documented opt-in that returns every Application regardless
+  # of policy; without it a second run of the role could never find what the
+  # first run created.
   ansible.builtin.uri:
-    url: "{{ authentik_api_base }}/api/v3/core/applications/?slug={{ _app.slug | urlencode }}"
+    url: "{{ authentik_api_base }}/api/v3/core/applications/?superuser_full_list=true&slug={{ _app.slug | urlencode }}"
     method: GET
     headers:
       Authorization: "Bearer {{ vault_authentik_bootstrap_token }}"
