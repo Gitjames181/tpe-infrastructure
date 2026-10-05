@@ -29,7 +29,7 @@
     - docker
     - headscale
     - { role: authentik, tags: [authentik] }
-    - custom_nginx
+    - { role: custom_nginx, tags: [custom_nginx] }
     - technitium_dns
     - komodo_core
     # Last: by now Technitium exists, so pointing resolv.conf at it is safe and

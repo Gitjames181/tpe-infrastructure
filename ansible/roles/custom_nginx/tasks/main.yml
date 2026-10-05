@@ -126,6 +126,39 @@
     state: directory
     mode: '0750'
 
+- name: Detect current internal cert SAN (empty means CN-only, pre-SAN)
+  ansible.builtin.command:
+    cmd: >-
+      openssl x509
+      -in {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt
+      -noout -ext subjectAltName
+  register: _internal_cert_san
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Remove internal cert when it lacks authentik.tpe in its SAN
+  # Modern cURL (and therefore every Laravel app on this mesh) rejects
+  # https://authentik.tpe/application/o/token/ unless the server cert names
+  # authentik.tpe in a SAN. `*.tpe` as a wildcard SAN does NOT work: OpenSSL
+  # rejects wildcards whose non-wildcard part has fewer than two labels
+  # (RFC 6125 §7.2), so `authentik.tpe` matches no SAN entry. The cert must
+  # list each .tpe hostname explicitly. Removing the file forces the next
+  # task to regenerate with the full enumeration below. nginx picks up the
+  # new file on the Reload handler.
+  ansible.builtin.file:
+    path: "{{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.{{ item }}"
+    state: absent
+  loop:
+    - crt
+    - key
+  notify: Reload custom nginx
+  when:
+    - not ansible_check_mode
+    - _internal_cert_san.rc is defined
+    - _internal_cert_san.rc != 0
+      or 'DNS:authentik.tpe' not in (_internal_cert_san.stdout | default(''))
+
 - name: Generate internal self-signed certificate for .tpe ingress
   command: >-
     openssl req -x509 -nodes -newkey rsa:4096
@@ -133,8 +166,10 @@
     -out {{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt
     -days 365
     -subj /CN=tpe.internal
+    -addext subjectAltName={{ custom_nginx_internal_cert_san | join(',') }}
   args:
     creates: "{{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt"
+  notify: Reload custom nginx
   when: not ansible_check_mode
 
 - name: Deploy internal ingress vhost config (control/compute/database)

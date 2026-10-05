@@ -96,6 +96,10 @@ Control server is `headscale.thrillingpursuit.org`.
 | Browser `ERR_CERT_AUTHORITY_INVALID` / "certificate has no `subjectAltName`" on a `.tpe` host | [INC-2026-09-15-19](#inc-2026-09-15-19) |
 | An upload/fetch XHR fails but the server logs show the request never arrived | [INC-2026-09-15-19](#inc-2026-09-15-19) |
 | A Docker named volume is mounted at a path the image never writes to (state on the writable layer) | [INC-2026-09-15-19](#inc-2026-09-15-19) |
+| `cURL error 60: SSL: certificate subject name 'tpe.internal' does not match target hostname` from a Laravel app | [INC-2026-10-05-21](#inc-2026-10-05-21) |
+| OIDC login round-trip succeeds at Authentik but dumps the user back on the Laravel login screen with no visible error | [INC-2026-10-05-21](#inc-2026-10-05-21) |
+| `token_exchange_failed` in Laravel log on `/auth/callback`, no application error page shown | [INC-2026-10-05-21](#inc-2026-10-05-21) |
+| A SAN was added to a `.tpe` cert on one host but server-to-server calls still fail on another | [INC-2026-10-05-21](#inc-2026-10-05-21) |
 | A token in a `.git/config` — check **all** of `/opt/stacks/*/`, not one | [INC-2026-09-10-12](#inc-2026-09-10-12) |
 | `AllowTcpForwarding` reported changed on every single tpe-dbx1 run | [Not a fault](#not-a-fault--known-benign-churn) |
 | tpe-dbx1 enterprise apps go offline every ~9–10 days | [INC-2026-09-24-20](#inc-2026-09-24-20) |
@@ -2009,6 +2013,103 @@ Run this the moment tpe-dbx1 apps go dark, or on a schedule as a health check:
    post-checks; and once a real archiver exists, cap risk with a monitored `max_slot_wal_keep_size` and
    a routine `base-backup` verification.
 
+## INC-2026-10-05-21
+
+### `.tpe` cert on tpe-px1 still had no `subjectAltName`, breaking every operator OIDC login server-side
+
+- **Status:** **MITIGATED** — `custom_nginx` role patched in repo so a fresh cert generation always
+  carries `subjectAltName=DNS:tpe.internal,DNS:*.tpe`, and a detector+delete step forces regeneration
+  on hosts where the existing cert is still SAN-less. **Not yet applied to the live hosts**: the role
+  re-run is pending operator approval because it rotates the shared cert on both tpe-px1 and
+  tpe-px1-rmt1 (brief nginx reload; operator laptops that trust the old root must re-import the new
+  one). Supersedes the host-only fix in [INC-2026-09-15-19](#inc-2026-09-15-19) by rolling the
+  resolution into the role rather than imperative openssl on the box.
+- **Severity:** High — made every operator a lame duck across woo.tpe / mediabank.tpe / helios.tpe /
+  wp.tpe for the Authentik rollout. Users could complete Authentik authentication and were silently
+  bounced back to each app's login form with no error on screen. Latent for weeks on tpe-px1 (the
+  previous SAN fix only touched tpe-px1-rmt1).
+- **Discovered:** 2026-10-05, rolling out operator OIDC login for the five Laravel/WordPress surfaces.
+  Browsers had always accepted the cert (CN fallback + "not secure" warning), so the gap only
+  surfaced when PHP cURL started talking to `https://authentik.tpe/application/o/token/` from inside
+  each app container during the OIDC callback.
+- **Hosts:** tpe-px1 (`/etc/ssl/tpe-internal/tpe-internal.crt`, served to all mesh clients hitting
+  `authentik.tpe` and the control-plane vhosts); tpe-px1-rmt1 was repaired on 2026-09-15 but the role
+  itself was never updated, so any `custom_nginx` re-run that regenerated the cert would reproduce the
+  pre-SAN cert on either host.
+
+#### What was observed
+
+Every operator Authentik round-trip for `tpe-admin` landed the browser back on the Laravel login
+screen with no visible error. Diagnostic logging in `tpe/authentik`'s `AuthController` captured:
+
+```
+[authentik] token_exchange_failed
+err: cURL error 60: SSL: certificate subject name 'tpe.internal' does not match target hostname
+     'authentik.tpe' (see https://curl.se/libcurl/c/libcurl-errors.html) for
+     https://authentik.tpe/application/o/token/
+```
+
+User-visible symptom chain: callback → `errorResponse('token_exchange_failed')` → `redirect('/')` →
+nginx `return 302 /login` → Breeze `guest`-middleware re-renders the login form. The Vue login
+pages render only `form.errors.email`, so the Laravel session's `authentik` error flash was swallowed
+on display.
+
+`openssl x509 -ext subjectAltName` on the live cert returned **"No extensions in certificate"**, and
+the subject was only `CN=tpe.internal` — exactly the shape [INC-2026-09-15-19](#inc-2026-09-15-19)
+fixed on tpe-px1-rmt1 by reissuing the cert with a `*.tpe` SAN.
+
+#### Why it was not caught sooner
+
+The 2026-09-15 fix was applied imperatively on tpe-px1-rmt1 (`openssl req -x509 -addext …` run by
+hand), and the ansible `custom_nginx` role was never updated to carry the SAN. tpe-px1 generated its
+cert from the unmodified role, so it never had a SAN to begin with. Browser-only mesh clients kept
+accepting it (CN fallback), which hid the gap until a server-side TLS consumer (PHP cURL) started
+calling across the mesh for OIDC token exchange. The symptom index already recorded the browser-side
+version of this failure for files.tpe, but no index entry for the server-side variant existed, so
+the first diagnostic instinct went to session cookies / state mismatch rather than cert hostname
+verification.
+
+#### Fix
+
+`ansible/roles/custom_nginx/tasks/main.yml`, two task additions and one existing task amended:
+
+1. **Detect** the existing cert's SAN with `openssl x509 ... -ext subjectAltName`, non-fatal
+   (`failed_when: false`), captured into `_internal_cert_san`.
+2. **Delete** `tpe-internal.{crt,key}` iff the probe returned non-zero or the output lacks any `DNS:`
+   token, notifying the Reload custom nginx handler. This clears the `creates:` guard on the next
+   task on exactly the hosts that still have a pre-SAN cert.
+3. **Generate** adds `-addext subjectAltName=DNS:tpe.internal,DNS:*.tpe` to the openssl invocation
+   and attaches a `notify: Reload custom nginx`, so the newly-written files are picked up without a
+   restart. `*.tpe` wildcard covers every `.tpe` hostname on the mesh (authentik, woo, mediabank,
+   helios, wp, design, dns, komodo, netdata, tpe-agent, db, redis, …) with no enumeration drift.
+
+Role file: `infrastructure/ansible/roles/custom_nginx/tasks/main.yml`. The role runs on tpe-px1,
+tpe-px1-rmt1 and tpe-dbx1; the detect-and-delete step is a no-op on hosts that are already SAN-clean,
+and `creates:` on the generate task leaves hosts with the new cert untouched on subsequent runs.
+
+**Not applied:** operator approval pending because the rotation briefly reloads nginx on both hosts
+and invalidates any laptop that trusted the old root CA. Instructions in `oidc_instructions.md §7`
+still apply after the rotation — re-import the new `tpe-internal.crt` into the OS trust store /
+Firefox / NSS.
+
+#### Lesson
+
+**An imperative host-level fix for a role-generated artefact is a latent recurrence.** The 2026-09-15
+reissue was correct for the symptom at the time but did not touch the mechanism that produced the
+bad cert in the first place, so the same cert came back as soon as the role regenerated it on another
+host. Any imperative openssl / rm / cp / sed on a file the role owns needs a matching role patch in
+the same incident, not a follow-up — otherwise the next deploy to a different host (or a cert
+expiry) reproduces the fault with a different observable (browser warning in 09-15, cURL rejection
+here) and reads as new.
+
+**And: Laravel default error-flash UX hides OIDC failures.** The `AuthController` writes
+`withErrors(['authentik' => $code])` and redirects to `/`, but no login template renders the
+`authentik` flash key — so every error surface short-circuits to "login screen, no explanation".
+Permanent fix in a follow-up: either surface the flash on the login pages, or redirect to a dedicated
+`/auth/error?reason=…` page.
+
+---
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -2078,6 +2179,7 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-09-24 | live host only (`/opt/postgres/compose.yml`) | INC-2026-09-24-20: reclaimed 279 GB of pinned Postgres WAL via `pg_archivecleanup` (kept the REDO segment onward); volume 100%→1%; `archive_command 'wal-g wal-push %p'`→`'/bin/true'`, `archive_timeout 60`→`300` as a stopgap; Postgres back online healthy. **Superseded same day by the real fix (next row).** |
 | 2026-09-24 | live host only (`/opt/postgres/compose.yml`, `/etc/walg/walg-container.env`) | INC-2026-09-24-20 *Resolution*: replaced the stopgap with a working WAL-G archiver — image `postgres:16` (Debian), `archive_command='wal-g wal-push %p'`, CA bundle mounted, `walg-container.env` (socket `PGHOST` + `PGDATABASE`), data volume `chown 999`. Continuous WAL shipping verified (`failed_count=0`); initial base backup `base_0000000100000045000000C6` confirmed in S3. Reconciled into Ansible the next day (next row). |
 | 2026-09-25 | **uncommitted** (`ansible/roles/postgres/`, `ansible/roles/walg/`, `ansible/playbooks/tpe-dbx1.yml`) | INC-2026-09-24-20 follow-up: reconciled the Ansible templates to the live working config (Debian `postgres:16`, CA bundle mount, `archive_timeout=300`, `/opt/postgres/data` bind, IPv6 off, container env_file/socket `PGHOST`); set retention `retain FULL 2` (PG) / `FULL 7` (MySQL); removed dead `walg.env.j2`; fixed role order (`walg`→`postgres`/`mysql`); added `ALTER ROLE` password-reconcile task; disabled the MySQL binlog cron. Syntax-check passes. Also migrated DB data back off the 300 GB Hetzner Cloud Volume onto the root disk (`/opt/postgres/data` on `/dev/sda1`); cloud volume `scsi-0HC_Volume_106859612` OS-detached, pending console deletion. |
+| 2026-10-05 | repo only (`ansible/roles/custom_nginx/tasks/main.yml`) | INC-2026-10-05-21: `custom_nginx` role now writes `subjectAltName=DNS:tpe.internal,DNS:*.tpe` on the internal self-signed cert and includes a detect+delete step that forces regeneration on hosts still carrying a pre-SAN cert (tpe-px1). Not yet applied to the live hosts — rotation reloads nginx on tpe-px1 and tpe-px1-rmt1 and invalidates operator-laptop trust of the old root, pending approval. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.

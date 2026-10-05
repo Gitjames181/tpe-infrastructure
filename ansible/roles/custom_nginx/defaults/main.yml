@@ -20,6 +20,37 @@ custom_nginx_nginx_binary: "/usr/share/nginx/sbin/nginx"
 custom_nginx_internal_cert_dir: "/etc/ssl/tpe-internal"
 custom_nginx_internal_cert_name: "tpe-internal"
 
+# Subject Alternative Name entries baked into the internal self-signed cert.
+# One shared cert fronts every .tpe vhost on the mesh, so every hostname
+# that any client (browser, PHP cURL, Go, Node) might connect to over TLS
+# needs to be listed. `*.tpe` is NOT sufficient on its own — OpenSSL (and
+# therefore libcurl) rejects wildcard SANs whose non-wildcard part has
+# fewer than two labels (RFC 6125 §7.2), so `authentik.tpe` matches
+# `*.tpe` only on lax clients. Enumerate every reachable `.tpe` server_name
+# across both the custom_nginx templates (control-plane vhosts) and the
+# applications nginx on tpe-px1-rmt1. Keep sorted; wildcard entry is kept
+# as belt-and-suspenders for clients that do honour it. See
+# INCIDENT_LOG.md INC-2026-10-05-21.
+custom_nginx_internal_cert_san:
+  - DNS:tpe.internal
+  - DNS:*.tpe
+  - DNS:authentik.tpe
+  - DNS:db.tpe
+  - DNS:design-api.tpe
+  - DNS:design.tpe
+  - DNS:dns.tpe
+  - DNS:helios.tpe
+  - DNS:komodo.tpe
+  - DNS:mediabank.tpe
+  - DNS:mm-storefront.tpe
+  - DNS:netdata.tpe
+  - DNS:proj52.tpe
+  - DNS:redis.tpe
+  - DNS:render.tpe
+  - DNS:tpe-agent.tpe
+  - DNS:woo.tpe
+  - DNS:wp.tpe
+
 # Where Komodo Periphery clones the tpe-control repo. Derived from PERIPHERY_REPO_DIR
 # (/opt/stacks, set in the komodo_periphery role) plus the repo name. The control stack's
 # .tpe vhosts are included from here — see templates/00-tpe-control.conf.j2.

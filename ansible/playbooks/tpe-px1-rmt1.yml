@@ -41,7 +41,7 @@
     - crowdsec
     - netdata
     - docker
-    - custom_nginx
+    - { role: custom_nginx, tags: [custom_nginx] }
     # Public LE certs via Cloudflare DNS-01. No-op on hosts without
     # certbot_cloudflare_certs (installs certbot only). Must come after
     # custom_nginx so the renewal deploy hook can reload nginx.
