@@ -30,7 +30,7 @@
     - headscale
     - { role: authentik, tags: [authentik] }
     - { role: custom_nginx, tags: [custom_nginx] }
-    - technitium_dns
+    - { role: technitium_dns, tags: [technitium_dns, dns] }
     - komodo_core
     # Last: by now Technitium exists, so pointing resolv.conf at it is safe and
     # the role's internal .tpe health check is meaningful rather than noisy.

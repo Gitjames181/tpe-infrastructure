@@ -29,6 +29,23 @@ technitium_dns_records:
   - { name: netdata,         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # handbook is the governance stack (tpe-governance repo, Material for MkDocs).
   - { name: handbook,        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # Operator-admin apps and their tenant wildcards. The wildcard records are
+  # how stancl/tenancy's domain-identified tenants reach the Laravel apps on
+  # the mesh — e.g. mugfulmuse.woo.tpe routes to the woointegration tenant for
+  # the MugfulMuse store. The matching TLS SAN (`*.woo.tpe` etc.) lives in
+  # custom_nginx_internal_cert_san, and the applications/nginx vhost's
+  # server_name accepts the wildcard too. INC-2026-10-05-21 follow-up.
+  - { name: "woo",           ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "*.woo",         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "mediabank",     ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "*.mediabank",   ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "helios",        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "design",        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "design-api",    ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "mm-storefront", ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "wp",            ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "proj52",        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: "render",        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # Database (tpe-dbx1)
   - { name: db,        ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }
   - { name: redis,     ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }

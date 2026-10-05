@@ -50,6 +50,16 @@ custom_nginx_internal_cert_san:
   - DNS:tpe-agent.tpe
   - DNS:woo.tpe
   - DNS:wp.tpe
+  # Second-level wildcards for Laravel apps that host domain-identified
+  # tenants (stancl/tenancy). `*.tpe` doesn't match `mugfulmuse.woo.tpe`
+  # under RFC 6125 strict verification, and modern OpenSSL rejects wildcards
+  # whose non-wildcard part has fewer than two labels — so each parent host
+  # needs its own `*.X.tpe` entry. See INCIDENT_LOG.md INC-2026-10-05-21.
+  - DNS:*.woo.tpe
+  - DNS:*.mediabank.tpe
+  - DNS:*.helios.tpe
+  - DNS:*.design.tpe
+  - DNS:*.wp.tpe
 
 # Where Komodo Periphery clones the tpe-control repo. Derived from PERIPHERY_REPO_DIR
 # (/opt/stacks, set in the komodo_periphery role) plus the repo name. The control stack's
