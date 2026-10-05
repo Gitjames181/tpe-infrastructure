@@ -149,7 +149,13 @@
       slug: "{{ _app.slug }}"
       provider: "{{ _provider.json.pk }}"
       meta_launch_url: "{{ _app.launch_url }}"
-      policy_engine_mode: all
+      # OR semantics across the group bindings below — the role binds each
+      # of `allowed_groups` as a separate policy binding, so with the Authentik
+      # default `all` mode a user has to be in every bound group to pass.
+      # That rejected tpe-admin (member of tpe-admins only) with "Request has
+      # been denied" on every operator Application. `any` is what "member of
+      # tpe-admins OR tpe-users" actually means here.
+      policy_engine_mode: any
       open_in_new_tab: false
     status_code: [200, 201]
   register: _application
