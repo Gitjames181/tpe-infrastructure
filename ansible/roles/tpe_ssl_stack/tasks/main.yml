@@ -37,6 +37,95 @@
   loop_control:
     label: "{{ item.name | default('<unnamed>') }}"
 
+# ── Deploy-key provisioning (host-scoped SSH access to the stack repo) ──────
+# Keeps the credential on-host rather than inheriting from an operator
+# agent, so scheduled renewals do not depend on an interactive session.
+# Idempotent via ssh-keygen's `creates:` behaviour; the public half is
+# emitted via `debug:` on first generation only so the operator reads it
+# once from Ansible stdout and registers it on GitHub.
+
+- name: Ensure /root/.ssh exists with correct mode
+  file:
+    path: /root/.ssh
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Generate tpe-ssl-stack deploy key on the host (idempotent)
+  command:
+    cmd: >-
+      ssh-keygen -t ed25519
+      -f {{ tpe_ssl_deploy_key_path }}
+      -N ''
+      -C "tpe-ssl-stack@{{ inventory_hostname }}"
+    creates: "{{ tpe_ssl_deploy_key_path }}"
+  register: _tpe_ssl_keygen
+
+- name: Enforce 0600 on deploy key private half
+  file:
+    path: "{{ tpe_ssl_deploy_key_path }}"
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Enforce 0644 on deploy key public half
+  file:
+    path: "{{ tpe_ssl_deploy_key_path }}.pub"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Read deploy key public half
+  slurp:
+    src: "{{ tpe_ssl_deploy_key_path }}.pub"
+  register: _tpe_ssl_deploy_pub
+  # The public key is not a secret, but keep it out of structured logs
+  # that could be shipped elsewhere; the debug task below prints it to
+  # the operator stdout for one-off reading only.
+  no_log: false
+
+- name: Show deploy key public half for GitHub registration
+  debug:
+    msg: |
+
+      =============================================================
+      tpe-ssl-stack deploy key — public half
+      =============================================================
+      Register this key as a READ-ONLY deploy key at
+          https://github.com/Gitjames181/tpe-ssl-stack/settings/keys/new
+      Title: tpe-ssl-stack-{{ inventory_hostname }}
+      Allow write access: OFF
+      Public key:
+
+      {{ _tpe_ssl_deploy_pub.content | b64decode | trim }}
+
+      Re-run this playbook after the key is registered on GitHub.
+      =============================================================
+
+- name: Pin GitHub ED25519 host key in {{ tpe_ssl_github_known_hosts_file }}
+  known_hosts:
+    name: github.com
+    key: "{{ tpe_ssl_github_known_host_pubkey }}"
+    path: "{{ tpe_ssl_github_known_hosts_file }}"
+    state: present
+
+- name: Verify repository access with the deploy key (fails cleanly if unregistered)
+  command:
+    cmd: >-
+      git -c core.sshCommand='ssh
+        -i {{ tpe_ssl_deploy_key_path }}
+        -o IdentitiesOnly=yes
+        -o StrictHostKeyChecking=yes
+        -o UserKnownHostsFile={{ tpe_ssl_github_known_hosts_file }}'
+      ls-remote {{ tpe_ssl_stack_repo }} refs/tags/{{ tpe_ssl_stack_ref }}
+  register: _tpe_ssl_access
+  changed_when: false
+  failed_when: _tpe_ssl_access.rc != 0 or (tpe_ssl_stack_ref not in _tpe_ssl_access.stdout)
+  # If this fails with "Permission denied (publickey)", the deploy key is
+  # generated on the host but has not been registered on GitHub yet. The
+  # previous `debug:` task printed the key — register it and re-run.
+
 # ── Clone / update the stack repo at the pinned ref ──────────────────────────
 
 - name: Ensure parent of stack dir exists
@@ -58,10 +147,13 @@
     # Shallow clones break on tag checkouts in older git versions; take the
     # full history. The repo is small.
     depth: 0
-    accept_hostkey: true
-  # IMPORTANT: SSH key is the operator's own, since this role runs over the
-  # Ansible connection; keep ansible_user=root but SSH-forward the operator's
-  # agent (ansible.cfg already sets `forward_agent = True`).
+    # Explicit key_file keeps SSH scoped to THIS task; no changes to the
+    # global /root/.ssh/config or /etc/ssh/ssh_config required.
+    key_file: "{{ tpe_ssl_deploy_key_path }}"
+    # Host key is already pinned via the known_hosts task above; strict
+    # checking is on. accept_hostkey: true would TOFU-trust whatever came
+    # back on first connect, which is the behaviour we are moving away from.
+    accept_hostkey: false
 
 # ── Deploy the plaintext Cloudflare credentials to a short-lived temp file ──
 # install.sh picks the file up, moves it to /etc/tpe-ssl/cloudflare.ini with
@@ -161,3 +253,18 @@
     removes: "{{ tpe_ssl_cloudflare_ini_tmp }}"
   no_log: true
   when: not ansible_check_mode
+
+# ── Second-pass public vhost reconciliation ─────────────────────────────────
+# install.sh ran bootstrap.sh which issued LE certs via DNS-01. The cert
+# file now exists on disk, so we can safely render the public tenant
+# vhosts (first pass in custom_nginx removed any stale copies and
+# skipped renders where the cert did not yet exist). The include_role
+# re-uses the same reconciliation logic — second-pass renders the vhost
+# now that cert.stat.exists is true.
+- name: Render public tenant vhosts now that LE certs exist
+  include_role:
+    name: custom_nginx
+    tasks_from: public-tenant-vhosts
+  when:
+    - inventory_hostname in groups['control']
+    - tpe_public_tenants is defined

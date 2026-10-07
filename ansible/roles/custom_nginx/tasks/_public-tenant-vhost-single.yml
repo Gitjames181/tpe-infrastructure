@@ -1,0 +1,40 @@
+---
+# Reconcile a single tenant's public vhost against the presence of its
+# Let's Encrypt cert. Included once per entry in `tpe_public_tenants` by
+# public-tenant-vhosts.yml. The including loop renames the loop var to
+# `tenant` (via loop_control.loop_var) so there is no collision with
+# other role tasks that iterate over their own `item`.
+#
+# Two outcomes per tenant:
+#   cert present → render /etc/nginx/conf.d/<name>-public.conf and notify
+#                  Reload custom nginx
+#   cert absent  → ensure that file is NOT on disk and notify Reload
+#                  custom nginx (if it was present on prior run, this is
+#                  the first-pass cleanup — nginx -t stays valid)
+
+- name: "stat {{ tenant.apex }} fullchain"
+  stat:
+    path: "/etc/letsencrypt/live/{{ tenant.apex }}/fullchain.pem"
+  register: _tpe_tenant_cert
+
+- name: "{{ tenant.name }} — deploy public vhost (cert present)"
+  template:
+    src: tpe-tenant-public.conf.j2
+    dest: "/etc/nginx/conf.d/{{ tenant.name }}-public.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  vars:
+    # The template references `item.*` for compatibility with the pattern
+    # the custom_nginx role uses elsewhere. Rebind the loop var here so
+    # the template receives the tenant dict under its expected name.
+    item: "{{ tenant }}"
+  when: _tpe_tenant_cert.stat.exists
+  notify: Reload custom nginx
+
+- name: "{{ tenant.name }} — remove stale public vhost (cert absent)"
+  file:
+    path: "/etc/nginx/conf.d/{{ tenant.name }}-public.conf"
+    state: absent
+  when: not _tpe_tenant_cert.stat.exists
+  notify: Reload custom nginx

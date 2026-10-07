@@ -1,0 +1,30 @@
+---
+# =============================================================================
+# custom_nginx / public-tenant-vhosts.yml
+#
+# Deploys one public-tenant vhost per entry in `tpe_public_tenants`, scoped
+# to control-plane hosts. Pulled out of main.yml so it can be invoked AFTER
+# the cert for each apex exists on disk — invoking it before that would
+# leave an nginx vhost file referencing a non-existent LE cert, and
+# `nginx -t` would then fail on any manual or incidental reload.
+#
+# Called from:
+#   - roles/tpe_ssl_stack/tasks/main.yml AFTER install.sh (which runs
+#     bootstrap.sh and leaves /etc/letsencrypt/live/<apex>/* on disk) via
+#     `include_role: name=custom_nginx tasks_from=public-tenant-vhosts`.
+#   - Also safe to invoke on its own from this role; on a host where
+#     the cert does not yet exist, the tenant vhost is REMOVED rather
+#     than installed, keeping nginx config valid.
+#
+# The invariant maintained: on-disk vhost presence iff cert exists.
+# =============================================================================
+
+- name: Reconcile each tenant vhost against its LE cert
+  include_tasks: _public-tenant-vhost-single.yml
+  loop: "{{ tpe_public_tenants | default([]) }}"
+  loop_control:
+    loop_var: tenant
+    label: "{{ tenant.name | default('<unnamed>') }}"
+  when:
+    - inventory_hostname in groups['control']
+    - tpe_public_tenants is defined

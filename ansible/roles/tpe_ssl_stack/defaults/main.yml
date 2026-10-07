@@ -47,6 +47,26 @@ tpe_ssl_nginx_service: "nginx"
 # momentarily.
 tpe_ssl_cloudflare_ini_tmp: "/root/.tpe-ssl-cloudflare.ini.tmp"
 
+# ── Repo deploy key (host-scoped SSH access to the private stack repo) ────
+# Dedicated SSH key on the host, used ONLY by the git clone task via
+# explicit `key_file:`. We do NOT edit /root/.ssh/config — the global
+# config is left alone and git uses the key_file for THIS repo only.
+# Public half is printed on first generation and must be registered as a
+# READ-ONLY deploy key on github.com/Gitjames181/tpe-ssl-stack.
+tpe_ssl_deploy_key_path: "/root/.ssh/tpe_ssl_stack_deploy"
+
+# Pinned GitHub ED25519 host key — matches the fingerprint GitHub
+# publishes at
+# https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+# as of GitHub's 2023 key rotation. Using `known_hosts: key:` with a
+# pinned value avoids the TOFU behaviour of `accept_hostkey: true` on
+# the git module — a man-in-the-middle at the host-key handshake stage
+# would otherwise be silently trusted on first clone. If GitHub rotates
+# this key, this value needs updating; verify at the URL above before
+# bumping.
+tpe_ssl_github_known_host_pubkey: "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+tpe_ssl_github_known_hosts_file: "/root/.ssh/known_hosts"
+
 # Skip the first-time issuance (bootstrap). Useful if the apex A record is
 # not yet pointed at the host — DNS-01 does not care, but the stack's
 # preflight warns on nginx not being ready. Set in host_vars for a staged
