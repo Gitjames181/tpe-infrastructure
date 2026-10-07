@@ -111,14 +111,17 @@
     state: present
 
 - name: Verify repository access with the deploy key (fails cleanly if unregistered)
+  # core.sshCommand MUST be a single-line value — git passes it to a shell,
+  # and YAML folding to a multi-line string makes git see each line as a
+  # separate command. Keep this on one logical line.
   command:
-    cmd: >-
-      git -c core.sshCommand='ssh
-        -i {{ tpe_ssl_deploy_key_path }}
-        -o IdentitiesOnly=yes
-        -o StrictHostKeyChecking=yes
-        -o UserKnownHostsFile={{ tpe_ssl_github_known_hosts_file }}'
-      ls-remote {{ tpe_ssl_stack_repo }} refs/tags/{{ tpe_ssl_stack_ref }}
+    argv:
+      - git
+      - -c
+      - "core.sshCommand=ssh -i {{ tpe_ssl_deploy_key_path }} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={{ tpe_ssl_github_known_hosts_file }}"
+      - ls-remote
+      - "{{ tpe_ssl_stack_repo }}"
+      - "refs/tags/{{ tpe_ssl_stack_ref }}"
   register: _tpe_ssl_access
   changed_when: false
   failed_when: _tpe_ssl_access.rc != 0 or (tpe_ssl_stack_ref not in _tpe_ssl_access.stdout)
