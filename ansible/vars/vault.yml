@@ -64,6 +64,7 @@ vault_mugfulmuse_customer_bootstrap_password: ENC[AES256_GCM,data:SzWovigMtf/k/l
 #ENC[AES256_GCM,data:ckS9WFNYBlwJxkoP,iv:e1A2CZjR8mSNZnyMDmgmDLhlnxyXVskAlVJxL/vJC3g=,tag:6V0SXkbtd0nJXSUcvgiJYg==,type:comment]
 vault_woocommerce_oidc_client_id: ENC[AES256_GCM,data:gB40y4xa4Z4kmLBzP3ShQv9RoEb82xkENF1j+a3SGSg=,iv:YxnKC6hzMWCGphtwCl1xkWFQ9TFjdSjP6rvjDDYw7G4=,tag:cjpQu1P248Y5fim9zktzWg==,type:str]
 vault_woocommerce_oidc_client_secret: ENC[AES256_GCM,data:SeK/rqNtXvVh3oj1hTf+K71UDkI57Gia76Vq2TFelY+3M20gxWjMzhX8n4A0o6P9ZB0uVoyapXSkNLnQvVlexw==,iv:YKK4ggLDLS1dloWbo+nLAsVCmnEWaoy2klveqIgFuqs=,tag:jtBypb/X8hbKg9oWduv86Q==,type:str]
+vault_certbot_cloudflare_api_token: ENC[AES256_GCM,data:s68nGyLGj0Zqto7GgeyXCqpX5BKjjQHe0nLCinwbEnlG1ZK9TK5pwMCspwSUIyMw7mNqdUM=,iv:5p+Sjo5hYRinm1sl/KjRyh0nBoKmw69NBwnKV+2sh6I=,tag:GHk8cwKMN6BunAHBVos+VA==,type:str]
 sops:
     age:
         - enc: |
@@ -75,7 +76,7 @@ sops:
             1h9fXiKqlNl6hjlxAiBsIf3uWh3r/QwUG4mNY+he9bTqa/soskKMUw==
             -----END AGE ENCRYPTED FILE-----
           recipient: age1t5ccfp07h5puujsav36z38zh0urgx9r7kzt7e6qpg4vc50d72esqw6uu5d
-    lastmodified: "2026-10-05T16:51:18Z"
-    mac: ENC[AES256_GCM,data:e8UWGlpMpVInRcqpafFSOTpMaMAERe2JNzkYCwlvJr/ziQ0kOtgcU4Aobu7ZUCykbOwlBHzG9xiLuuxhSrxxs0y/Nt+bTicE7aIwOk+xCIm2JhuQ4QEJadQpA15Wv0ZvPeA1kDHQlDVPalQZUIaJ//RMuq3iv1ZqWTvZIQXVCnE=,iv:V3AyAMjREDsu6L38UabjNxb4cTiFKIV2sj/kUPoQaBw=,tag:oZipH1VpE0MzUmVSL5WKBw==,type:str]
+    lastmodified: "2026-10-07T23:10:44Z"
+    mac: ENC[AES256_GCM,data:xvm3D03NKghVn94Eb8tN7lOv+KPUCDjPf89lXhEhUDVLlTnEeTV6sC52K1BgnVU4LdqPkCDyTbyTpAroZXl1eTj65hYwM85ZNwKgkhNxoL9ZoFB/9Z6bu6NpK/RVAzWQDML9ihfbfMQb0vHvTQP/DDgjQ+ddYLvLBL17CxRNZ/E=,iv:J3YSGQYd/xfUbpk7pVpixOuff+Sm4TxtsHKDhofLx2Q=,tag:karpL8LWfneOM/nI7atC1Q==,type:str]
     unencrypted_suffix: _unencrypted
     version: 3.13.3
