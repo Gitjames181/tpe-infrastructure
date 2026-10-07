@@ -1,0 +1,93 @@
+{{ ansible_managed | comment }}
+# modsec/crs-setup.conf — OWASP Core Rule Set tuning.
+#
+# Rendered from the shipped CRS crs-setup.conf.example at
+# roles/custom_nginx/coreruleset/crs-setup.conf.example (upstream); kept
+# minimal so the diff between tpe tuning and upstream defaults is small.
+# Full option reference: https://coreruleset.org/docs/configuration/
+
+# ── Mode: anomaly scoring, not self-contained ────────────────────────────────
+# Anomaly scoring runs every rule, accumulates a score, and lets a single
+# late rule (REQUEST-949-BLOCKING-EVALUATION) decide whether to block
+# based on the total. Self-contained rules block on first match. Scoring
+# is the default for CRS v4 and is the right trade-off for a mixed
+# WordPress/Woo/Next.js origin — the paranoia level ratchets alongside.
+SecDefaultAction "phase:1,log,auditlog,pass"
+SecDefaultAction "phase:2,log,auditlog,pass"
+
+# ── Paranoia level ───────────────────────────────────────────────────────────
+# Level {{ custom_nginx_modsec_paranoia_level }} — set via
+# custom_nginx_modsec_paranoia_level in defaults/main.yml. Level 1 is the
+# vendor-recommended starting point: catches well-known attacks, few false
+# positives on real apps. Raise per-tenant once the baseline is quiet.
+SecAction \
+    "id:900000,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:tx.blocking_paranoia_level={{ custom_nginx_modsec_paranoia_level }}"
+
+# Executing paranoia level — same as blocking by default. Raise only to
+# evaluate rules at a higher level WITHOUT blocking on them (useful when
+# calibrating a bump from 1→2).
+SecAction \
+    "id:900001,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:tx.detection_paranoia_level={{ custom_nginx_modsec_paranoia_level }}"
+
+# ── Anomaly thresholds ───────────────────────────────────────────────────────
+# Inbound: a request's accumulated anomaly score must reach this before
+# REQUEST-949-BLOCKING-EVALUATION issues a 403. Vendor defaults are 5
+# (strict) and 4 (very strict); we start at 5. If false positives surface
+# on legitimate traffic, raise to 7 first, then tune individual rules
+# via exclusions.conf.
+SecAction \
+    "id:900110,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:tx.inbound_anomaly_score_threshold=5,\
+    setvar:tx.outbound_anomaly_score_threshold=4"
+
+# ── Allowed HTTP methods ─────────────────────────────────────────────────────
+# WooCommerce REST API uses the full set. PATCH is less common but WP
+# admin REST and some blocks of plugins issue it.
+SecAction \
+    "id:900200,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"
+
+# ── Allowed Content-Types ────────────────────────────────────────────────────
+# Woo + WPGraphQL use JSON; multipart/form-data on media uploads; URL-
+# encoded on form POSTs. text/plain is kept because some REST clients
+# default to it on 204 responses certbot renewals might observe.
+SecAction \
+    "id:900220,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:'tx.allowed_request_content_type=application/x-www-form-urlencoded|multipart/form-data|multipart/related|text/xml|application/xml|application/soap+xml|application/x-amf|application/json|application/octet-stream|application/csp-report|application/xss-auditor-report|text/plain'"
+
+# ── Request body no-files limit ──────────────────────────────────────────────
+# Matches the main.conf setting so CRS does not reject on its own.
+SecAction \
+    "id:900400,\
+    phase:1,\
+    nolog,\
+    pass,\
+    t:none,\
+    setvar:tx.restricted_extensions='.asa/ .asax/ .ascx/ .axd/ .backup/ .bak/ .bat/ .cdx/ .cer/ .cfg/ .cmd/ .com/ .config/ .conf/ .cs/ .csproj/ .csr/ .dat/ .db/ .dbf/ .dll/ .dos/ .htr/ .htw/ .ida/ .idc/ .idq/ .inc/ .ini/ .key/ .licx/ .lnk/ .log/ .mdb/ .old/ .pass/ .pdb/ .pol/ .printer/ .pwd/ .rdb/ .resources/ .resx/ .sql/ .swp/ .sys/ .vb/ .vbs/ .vbproj/ .vsdisco/ .webinfo/ .xsd/ .xsx/'"
+
+# ── Sampling ─────────────────────────────────────────────────────────────────
+# No sampling — a WAF that samples is not a WAF. Keep this comment so
+# nobody adds it under pressure to reduce log volume. If log volume is
+# ever a problem, lower paranoia level or tune exclusions, not sample.

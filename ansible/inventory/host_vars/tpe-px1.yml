@@ -16,13 +16,15 @@ letsencrypt_email: "james@thrillingpursuit.org"
 # templates in-tree. See
 # docs/procedures/mugfulmuse-com-go-live.md §4B for the first-tenant bring-up
 # and ansible/roles/tpe_ssl_stack/README.md for the role contract.
-tpe_ssl_stack_ref:  "v0.1.0"
+tpe_ssl_stack_ref:  "v0.1.1"
 tpe_ssl_stack_repo: "git@github.com:Gitjames181/tpe-ssl-stack.git"
-# Image pin — populate from `docker image inspect certbot/dns-cloudflare:v4.0.0
-# --format '{{index .RepoDigests 0}}'` on first install. tpe_ssl_stack asserts
-# this is not the placeholder.
+# Image pin — linux/amd64 digest of certbot/dns-cloudflare:v4.0.0. tpe-px1
+# is Hetzner Cloud, amd64. Per-architecture digest rather than the multi-
+# arch manifest list, so an arm64 deployment must consciously re-pin.
+# Refresh via scripts/preflight.sh after bumping tpe_ssl_image_tag; the
+# tpe_ssl_stack role asserts this is not the all-zeros placeholder.
 tpe_ssl_image_tag:    "v4.0.0"
-tpe_ssl_image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+tpe_ssl_image_digest: "sha256:6a86c7ec0de3ac1de8ab059c9b992db0415fa1e236e0f5d634f6aa7d343b8608"
 
 # One entry per LE cert. First tenant: MugfulMuse.
 tpe_ssl_cert_requests:

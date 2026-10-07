@@ -1,0 +1,64 @@
+{{ ansible_managed | comment }}
+# modsec/main.conf — the file nginx vhosts reference via
+#   modsecurity_rules_file /etc/nginx/modsec/main.conf;
+#
+# Rendered by tpe-infrastructure/ansible/roles/custom_nginx. Do not edit on
+# the host — any change is clobbered on the next `make deploy`.
+
+# ── Engine ───────────────────────────────────────────────────────────────────
+# {{ custom_nginx_modsec_engine }} — see custom_nginx_modsec_engine in
+# roles/custom_nginx/defaults/main.yml. Override to `On` in host_vars once
+# the audit log has been clean (no false positive 403s against legitimate
+# traffic) for one week. The runbook names the specific signals to look for.
+SecRuleEngine {{ custom_nginx_modsec_engine }}
+
+# Request body access must be ON for rules that inspect POST payloads to
+# fire. Woo checkout POSTs are JSON; the storefront proxies form POSTs for
+# the hosted-checkout fallback path.
+SecRequestBodyAccess On
+SecRequestBodyLimit 13107200
+SecRequestBodyNoFilesLimit 131072
+SecRequestBodyLimitAction Reject
+
+# Response body inspection — off. CRS detection rules work from the request
+# alone, and inspecting response bodies doubles memory per connection for
+# very little gain on a storefront where responses are large (product
+# listings, 3D model JSON).
+SecResponseBodyAccess Off
+
+# Temp paths. SecTmpDir must be writeable by the nginx worker user.
+SecTmpDir /tmp
+SecDataDir /tmp
+SecArgumentSeparator &
+SecCookieFormat 0
+
+# ── Audit log ────────────────────────────────────────────────────────────────
+# JSON format so we can grep by rule ID, by matched variable, by request
+# path. Serial engine writes one line per request to a single file; the
+# alternative (Concurrent) scatters files across a tree and is harder to
+# tail.
+SecAuditEngine RelevantOnly
+# RelevantOnly fires audit log entries for requests that matched at least
+# one rule — anomaly-scoring rules match constantly in DetectionOnly, so
+# this still produces plenty of signal without logging every request.
+SecAuditLogRelevantStatus "^(?:5|4(?!04))"
+SecAuditLogParts ABIJDEFHZ
+SecAuditLogType Serial
+SecAuditLog {{ custom_nginx_modsec_audit_log }}
+SecAuditLogFormat JSON
+
+# PCRE knobs. CRS v4+ assumes these are set generously.
+SecPcreMatchLimit 100000
+SecPcreMatchLimitRecursion 100000
+
+# ── OWASP Core Rule Set ──────────────────────────────────────────────────────
+Include {{ custom_nginx_modsec_dir }}/crs-setup.conf
+Include {{ custom_nginx_modsec_dir }}/coreruleset/rules/*.conf
+
+# ── Local exclusions ─────────────────────────────────────────────────────────
+# Loaded AFTER the CRS rules so SecRuleRemoveById / SecRuleUpdateTargetById
+# directives can disable or scope-down CRS rules by ID without editing the
+# upstream rule files. Keep every exclusion inside this file commented with
+# the specific log entry that justified it — "a rule that nobody can
+# explain why we disabled" is how a WAF stops being a WAF.
+Include {{ custom_nginx_modsec_dir }}/exclusions.conf

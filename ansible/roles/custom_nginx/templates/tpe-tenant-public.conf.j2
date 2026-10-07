@@ -70,6 +70,24 @@ server {
     access_log /var/log/nginx/{{ item.apex }}.access.log;
     error_log  /var/log/nginx/{{ item.apex }}.error.log;
 
+    # ── ModSecurity (OWASP CRS) ─────────────────────────────────────────
+    # Engine mode is set in /etc/nginx/modsec/main.conf
+    # (SecRuleEngine {{ custom_nginx_modsec_engine | default('DetectionOnly') }}).
+    # Starts in DetectionOnly so WordPress / Woo false positives surface
+    # in /var/log/nginx/modsec_audit.log before they block real traffic;
+    # flip to `On` in host_vars (custom_nginx_modsec_engine: "On") once
+    # the audit log has been clean for a week.
+    #
+    # Audit entries land in {{ custom_nginx_modsec_audit_log | default('/var/log/nginx/modsec_audit.log') }}
+    # as JSON — one line per flagged request. Rule tuning in
+    # /etc/nginx/modsec/exclusions.conf.
+{% if custom_nginx_modsec_enabled | default(false) | bool %}
+    modsecurity on;
+    modsecurity_rules_file /etc/nginx/modsec/main.conf;
+{% else %}
+    # modsecurity disabled on this host (custom_nginx_modsec_enabled=false).
+{% endif %}
+
     # HSTS — 2-year max-age, includeSubDomains. `preload` is deliberately
     # omitted; add only after submitting to hstspreload.org (post-go-live
     # follow-up).

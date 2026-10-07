@@ -487,119 +487,261 @@ In the Cloudflare dashboard for `mugfulmuse.com`:
 ### Step 2 — Deploy the stack and vhost via Ansible
 
 From the operator workstation that holds `~/.age/tpe.key` and the Ansible SSH
-key:
+key. Run the FULL command — do not abbreviate.
 
 ```sh
-cd infrastructure
-# Targeted run — brings up tpe_ssl_stack and reloads nginx with the new
-# tenant vhost. Full `make deploy` works too; this is faster.
-cd ansible && ansible-playbook playbooks/tpe-px1.yml \
-    --tags custom_nginx,tpe_ssl_stack \
-    --diff
+cd /Users/falcon9/Documents/repos-inprogress/tpe-omega/infrastructure/ansible
+ansible-playbook playbooks/tpe-px1.yml --tags custom_nginx,tpe_ssl_stack --diff
 ```
 
 What this does, in order (per the role tasks):
-1. `custom_nginx` renders `/etc/nginx/conf.d/mugfulmuse.com-public.conf` on
-   `tpe-px1` from `tpe-tenant-public.conf.j2`. nginx is NOT reloaded yet
-   because the LE cert does not exist and `nginx -t` would fail — the
-   handler is deferred until the end of the play.
+1. `custom_nginx` tasks:
+   a. Writes http-level config, SNI fallback guard, aux-domain vhosts.
+   b. Clones OWASP Core Rule Set at the pinned tag
+      (`custom_nginx_modsec_crs_version`, currently v4.19.0) to
+      `/etc/nginx/modsec/coreruleset/`.
+   c. Renders `/etc/nginx/modsec/{main,crs-setup,exclusions}.conf`.
+   d. Renders the public tenant vhost at
+      `/etc/nginx/conf.d/mugfulmuse.com-public.conf` with
+      `modsecurity on; modsecurity_rules_file /etc/nginx/modsec/main.conf;`
+      and `SecRuleEngine DetectionOnly`.
+   e. nginx is NOT reloaded yet because the LE cert does not exist and
+      `nginx -t` would fail — the `Reload custom nginx` handler is
+      deferred until the end of the play.
 2. `tpe_ssl_stack`:
-   a. Asserts the image digest is not a placeholder and the vault token is
-      populated.
+   a. Asserts the image digest is not the all-zeros placeholder and the
+      vault token is populated.
    b. Writes the plaintext CF token to `/root/.tpe-ssl-cloudflare.ini.tmp`
-      0600 (`no_log: true`).
-   c. `git clone --branch v0.1.0 git@github.com:Gitjames181/tpe-ssl-stack.git
-      /opt/stacks/tpe-ssl-stack`.
+      0600 (`no_log: true`, `diff: false`).
+   c. `git clone --branch v0.1.1 git@github.com:Gitjames181/tpe-ssl-stack.git /opt/stacks/tpe-ssl-stack`.
    d. Renders `/opt/stacks/tpe-ssl-stack/.env` (0600) and
       `/opt/stacks/tpe-ssl-stack/config/domains.yml` (0640).
-   e. Runs `install.sh`:
+   e. Runs `install.sh` (`no_log: true`):
       - Moves the temp .ini to `/etc/tpe-ssl/cloudflare.ini` 0600 root:root
         and shreds the source.
-      - Installs `tpe-ssl-renew.{service,timer}`, enables the timer.
-      - Installs the certbot deploy hook at
-        `/etc/letsencrypt/renewal-hooks/deploy/00-reload-nginx` which does
-        `systemd-run --wait --pipe /opt/stacks/tpe-ssl-stack/scripts/reload-nginx.sh`
-        on cert rotation.
-      - Pulls the pinned certbot image.
+      - Creates `/var/log/tpe-ssl-alerts.log` 0640 root:adm.
+      - Installs `tpe-ssl-renew.{service,timer}`, `tpe-ssl-monitor.{service,timer}`, `tpe-ssl-alert@.service`;
+        enables the renew + monitor timers.
+      - Deletes any legacy `/etc/letsencrypt/renewal-hooks/deploy/00-reload-nginx`
+        from an earlier v0.1.0 install (v0.1.1 detects rotation host-side
+        in `scripts/renew.sh`, not via a deploy hook).
+      - Pulls the pinned certbot image for linux/amd64.
       - Runs preflight.
       - Runs bootstrap — DNS-01 issuance for every entry in `domains.yml`
         that has no live cert. For MugfulMuse this issues
         `/etc/letsencrypt/live/mugfulmuse.com/{fullchain,privkey,chain,cert}.pem`.
-3. The deferred `Reload custom nginx` handler fires. `nginx -t` now passes
-   because the LE cert exists. nginx is reloaded; the new public vhost is
-   live on `0.0.0.0:443`.
+3. The deferred `Reload custom nginx` handler fires. `nginx -t` now
+   validates the LE cert path, the ModSecurity config, and the vhost.
+   nginx is reloaded; the public vhost is live on `0.0.0.0:443`.
 
-Verify on `tpe-px1`:
+### Step 3 — Verify on `tpe-px1`
+
+SSH to `tpe-px1` (`ssh -i ~/.ssh/id_ed25519_tpe root@89.167.82.220`) and
+run each block. Each `# expected: ...` comment names the pass condition.
+
+Cert on disk:
+
 ```sh
 sudo test -s /etc/letsencrypt/live/mugfulmuse.com/fullchain.pem && echo "cert: OK"
+# expected: cert: OK
+
 sudo openssl x509 -in /etc/letsencrypt/live/mugfulmuse.com/cert.pem \
-    -noout -dates -subject -ext subjectAltName
-sudo systemctl is-active tpe-ssl-renew.timer
-sudo systemctl list-timers tpe-ssl-renew.timer --no-pager
-sudo /usr/share/nginx/sbin/nginx -T 2>/dev/null | grep -c "server_name mugfulmuse.com"
-# expected: 2  (one on :80, one on :443)
+    -noout -subject -issuer -dates -ext subjectAltName
+# expected: subject=CN=mugfulmuse.com; issuer=C=US, O=Let's Encrypt, ...;
+# notBefore today, notAfter 90 days out; SAN lists mugfulmuse.com,
+# www.mugfulmuse.com.
 ```
 
-Verify stack health:
+Timers:
+
+```sh
+sudo systemctl is-active tpe-ssl-renew.timer
+# expected: active
+
+sudo systemctl is-active tpe-ssl-monitor.timer
+# expected: active
+
+sudo systemctl list-timers tpe-ssl-renew.timer tpe-ssl-monitor.timer --no-pager
+# expected: both NEXT in the future; LAST is `n/a` on first install.
+```
+
+nginx config:
+
+```sh
+sudo /usr/share/nginx/sbin/nginx -t
+# expected: nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+# and nginx: configuration file /etc/nginx/nginx.conf test is successful
+
+sudo /usr/share/nginx/sbin/nginx -T 2>/dev/null \
+    | grep -c "server_name mugfulmuse.com"
+# expected: 2  (one on :80, one on :443)
+
+sudo /usr/share/nginx/sbin/nginx -T 2>/dev/null \
+    | grep -E "modsecurity (on|off)|modsecurity_rules_file"
+# expected: `modsecurity on;` and
+# `modsecurity_rules_file /etc/nginx/modsec/main.conf;` once each
+```
+
+ModSecurity + CRS loaded:
+
+```sh
+sudo test -d /etc/nginx/modsec/coreruleset && echo "crs: present"
+# expected: crs: present
+
+sudo /usr/share/nginx/sbin/nginx -T 2>&1 \
+    | grep -E "^Include .*coreruleset/rules|SecRuleEngine" \
+    | head -5
+# expected: SecRuleEngine DetectionOnly;
+# Include /etc/nginx/modsec/coreruleset/rules/*.conf
+```
+
+Stack health:
+
 ```sh
 sudo /opt/stacks/tpe-ssl-stack/scripts/preflight.sh
-# all ✓, exit 0
+# expected: all checks ✓, exit 0
+
 sudo /opt/stacks/tpe-ssl-stack/scripts/monitor-expiry.sh
-# mugfulmuse.com    ~89    OK    <notAfter>
-# exit 0
+# expected: one line `mugfulmuse.com    ~89    OK    <notAfter>`, exit 0
 ```
 
-Confirm the first-mile reload hook will work (dry run):
+Renewal dry run (does not consume an issuance):
+
 ```sh
 sudo docker compose \
     --project-directory /opt/stacks/tpe-ssl-stack \
     --env-file /opt/stacks/tpe-ssl-stack/.env \
     -f /opt/stacks/tpe-ssl-stack/docker-compose.yml \
     run --rm certbot renew --dry-run
+# expected: "Simulating renewal of an existing certificate for mugfulmuse.com"
+# followed by "Congratulations, all simulated renewals succeeded".
 ```
-This exercises the issuance code path end-to-end against the LE staging
-flow for an existing cert, without consuming an issuance. On success, no
-cert rotates and the reload hook does not fire — that is correct.
 
-### Step 3 — Verify Cloudflare origin reachability
-
-With UFW on `tpe-px1` already allowing 80/443 from the public internet (the
-control plane always has them open — see `ufw/tasks/main.yml`), Cloudflare
-can now reach the origin. Test the end-to-end chain while the holding page
-is still intercepting apex traffic:
+Host-side reload path dry-run (proves `nginx -t && systemctl reload` works
+from the same shell `renew.sh` uses — the only cross-boundary we rely on):
 
 ```sh
-# From any workstation. The --resolve bypass points DNS directly at the
-# origin IP, so we see what CF would see post-flip.
-curl -sS -I --resolve mugfulmuse.com:443:89.167.82.220 https://mugfulmuse.com/
-# Expected: HTTP/2 200 served by the origin (storefront via the mesh).
-# Pay attention to the Server: header — it should be nginx, not cloudflare.
+sudo /opt/stacks/tpe-ssl-stack/scripts/reload-nginx.sh
+# expected: `[tpe-ssl] reload-nginx — invoked after certbot rotation`
+# followed by `[tpe-ssl] reload-nginx — nginx reloaded`, exit 0.
+# If nginx -t fails, the script exits 1 and does NOT reload — fix the
+# config, re-run.
 ```
 
-If this fails:
-- `HTTP/2 525` from CF → origin cert chain is invalid (unlikely with LE).
-- `Timeout` → UFW on tpe-px1 does not have 443 open (reload the ufw role).
-- `522` from CF → origin is up but refused the TCP accept — probably the
-  deferred nginx reload did not fire. Check `nginx -t` and `nginx -s reload`
-  by hand.
+### Step 3b — Verify origin reachability from an authorised location
 
-### Step 4 — Flip Cloudflare and remove the holding page
+The TPE provider firewall (Hetzner Cloud Firewall for `tpe-px1`) and the
+host UFW together scope origin access — a workstation `curl --resolve`
+from an unauthorised IP will be dropped by the provider firewall, so the
+test MUST come from a location Cloudflare or the operator mesh already
+reaches. Two options; use whichever is available.
+
+**Option A — Loopback from `tpe-px1` itself.** This is the simplest and
+is always available. It proves the vhost + cert + proxy chain works
+end-to-end on the origin host.
+
+```sh
+# SSH to tpe-px1 first; then:
+curl -sS -o /dev/null -w "status=%{http_code} tls=%{ssl_verify_result} server=%header{server}\n" \
+    --resolve mugfulmuse.com:443:127.0.0.1 \
+    https://mugfulmuse.com/
+# expected: status=200 (or 301 → the storefront's locale redirect),
+# tls=0 (OK), server=nginx
+```
+
+If the loopback resolves but returns 525 or 502, the problem is the
+mesh hop (tpe-px1 → tpe-px1-rmt1 at 100.64.0.2). Verify from `tpe-px1`:
+
+```sh
+curl -sS -o /dev/null -w "mesh=%{http_code}\n" -k \
+    -H "Host: mugfulmuse.com" \
+    https://100.64.0.2/
+# expected: mesh=200 (or 301 locale redirect). If this fails, the issue
+# is on tpe-px1-rmt1, not tpe-px1.
+```
+
+**Option B — Cloudflare's own reachability test.** In the Cloudflare
+dashboard for `mugfulmuse.com`, go to **SSL/TLS → Overview** and look at
+the Edge Certificate status; CF itself probes the origin on this hostname.
+Status "Active Certificate" means CF has already validated origin TLS.
+For an active probe:
+
+- **Workers Playground** (if available on the plan): run a `fetch("https://mugfulmuse.com/")` from the CF edge.
+- **Health Check** (Pro+): create a one-off health check against the apex, read the first response code.
+
+Do NOT run `curl --resolve 89.167.82.220` from an operator workstation —
+it will time out at the Hetzner firewall. If the firewall is open to
+operator ranges, say so in writing and reference the specific inbound
+allowlist entry before trusting the test.
+
+### Step 4 — Watch ModSecurity audit log for 60 minutes
+
+ModSecurity starts in `DetectionOnly`. Before flipping Cloudflare to
+remove the holding page, generate some traffic against the loopback (or
+let the Cloudflare edge do it) and inspect the audit log for rules that
+would have blocked legitimate requests had the engine been `On`.
+
+```sh
+# On tpe-px1. Live-tail JSON audit entries.
+sudo tail -F /var/log/nginx/modsec_audit.log
+```
+
+Legitimate traffic produces zero entries in `RelevantOnly` mode. Any
+entries that appear are candidates for an entry in
+`/etc/nginx/modsec/exclusions.conf`:
+
+```sh
+# Count entries by rule ID in the last hour.
+sudo awk -F'"id":"' '/"id":"/{print $2}' /var/log/nginx/modsec_audit.log \
+    | awk -F'"' '{print $1}' \
+    | sort | uniq -c | sort -rn
+# expected after loopback testing: either empty (ideal) or a short list of
+# IDs matching known Woo / WP paths. Any ID with a high count on a 60-min
+# window is a false positive — add an entry to exclusions.conf before
+# flipping to `On` later.
+```
+
+### Step 5 — DNS-flip gate — safe to point DNS when all of the following are true
+
+Only remove the Cloudflare holding-page intercept once every item below
+is a YES.
+
+- [ ] `/etc/letsencrypt/live/mugfulmuse.com/fullchain.pem` exists and is not expired (Step 3).
+- [ ] `tpe-ssl-renew.timer` and `tpe-ssl-monitor.timer` are both `active` (Step 3).
+- [ ] `nginx -T` lists `server_name mugfulmuse.com` twice (:80 + :443) and `modsecurity on;` once (Step 3).
+- [ ] `nginx -t` passes.
+- [ ] `monitor-expiry.sh` exit 0.
+- [ ] `certbot renew --dry-run` reports "Congratulations" (Step 3).
+- [ ] `scripts/reload-nginx.sh` exits 0 on a manual invocation (Step 3).
+- [ ] Loopback `curl --resolve mugfulmuse.com:443:127.0.0.1` returns 200 (or expected 301 locale redirect) with `server=nginx` (Step 3b).
+- [ ] Mesh probe from tpe-px1 to 100.64.0.2 returns the same code (Step 3b).
+- [ ] 60 minutes of `modsec_audit.log` observation show either no entries or only expected IDs you can enumerate (Step 4).
+
+### Step 6 — Flip Cloudflare and remove the holding page
 
 Change window step. One operator at the CF dashboard, one tailing
-`/var/log/nginx/mugfulmuse.com.error.log` on `tpe-px1`.
+`/var/log/nginx/mugfulmuse.com.error.log` AND
+`/var/log/nginx/modsec_audit.log` on `tpe-px1`.
 
-1. **Delete the holding page intercept** on CF for `mugfulmuse.com`:
-   - If a **Worker Route** on `mugfulmuse.com/*` → delete.
-   - If a **Pages project** mapped to the apex → remove the custom domain.
-   - If a **Page Rule** or **Transform Rule** → disable.
-2. Confirm the apex A record is still `89.167.82.220` orange cloud.
-3. Flush CF cache for the zone (optional — belt-and-braces so a cached copy
-   of the holding page does not linger).
-4. Run smoke tests §5. If anything fails, run rollback §6.
+```sh
+# On tpe-px1 — one terminal:
+sudo tail -F /var/log/nginx/mugfulmuse.com.error.log
 
-### Step 5 — Smoke tests
+# Another terminal:
+sudo tail -F /var/log/nginx/modsec_audit.log
+```
 
-See §5. Record pass/fail per item in the change ticket.
+In the Cloudflare dashboard for `mugfulmuse.com`:
+
+1. **Delete the holding page intercept.** Depending on how it was deployed:
+   - If a **Worker Route** on `mugfulmuse.com/*` → `Workers Routes → delete the route`.
+   - If a **Pages project** mapped to the apex → `Pages → <project> → Custom domains → remove`.
+   - If a **Page Rule** redirecting to a static page → `Rules → Page Rules → delete`.
+   - If a **Transform/Response rule** → `Rules → Transform Rules → disable`.
+2. Confirm the apex A record is still `89.167.82.220`, **orange cloud (proxied)**.
+3. Confirm `SSL/TLS → Overview → Mode = Full (strict)`.
+4. (Optional) `Caching → Configuration → Purge Everything` so a cached copy of the holding page does not linger.
+5. Run smoke tests §5 immediately. If any fails, execute rollback §6.1.
 
 ---
 
@@ -682,52 +824,152 @@ No 5xx bursts, no `SSL_do_handshake` errors from Cloudflare.
 
 ## 6. Rollback
 
-Reverse order of §4A. Each step is reversible without data loss.
+**Invariants — do not touch under any rollback.** These stay in place
+through every step; disabling them is NOT an acceptable rollback option:
 
-### 6.1 Immediate (restore holding page)
+- Cloudflare proxy posture: **orange cloud (proxied)**. Never flip to
+  DNS-only (grey cloud) — the apex loses CF DDoS protection, CF WAF, and
+  the LE cert on the origin becomes directly visible to anyone, which is
+  not a scanned-and-hardened posture.
+- SSL/TLS mode: **Full (strict)**. Never switch to Flexible, Full (not
+  strict), or Off — all three permit plaintext or MITM-able origin hops.
 
-In Cloudflare dashboard:
-- Re-enable the holding page Worker / Page Rule / Pages binding.
-- OR: temporarily switch SSL/TLS mode to **Off** to prove whether the problem is TLS or
-  routing; do **not** leave it off (customers would see plaintext). Flip back to Full
-  (strict) once diagnosed.
+Rollback steps below are ordered from fastest / least invasive to most
+invasive. Each is reversible without customer-visible data loss **as
+long as the invariants above are preserved**.
 
-### 6.2 Remove the public vhost
+### 6.1 Immediate — reinstate the Cloudflare holding page
+
+Fastest customer-facing rollback. In the Cloudflare dashboard:
+
+- Re-enable whichever holding-page intercept was in place before go-live
+  (Worker Route, Pages mapping, Page Rule, or Transform/Response rule).
+  See §4B Step 6 for the four variants.
+- Keep the apex A record at `89.167.82.220`, orange cloud.
+- Keep SSL/TLS mode at Full (strict).
+
+Within seconds, every apex request is served by the holding page again,
+independent of the origin. The origin keeps serving — this just stops
+visitors from reaching it. Diagnose on the host without customer impact.
+
+### 6.2 Remove the public vhost on `tpe-px1`
+
+If the problem is specifically the vhost (bad modsec rule, broken proxy
+chain). Keeps the cert, timer, and stack units; only the server block
+goes away.
 
 ```sh
-# on tpe-px1-rmt1
-sudo rm /etc/nginx/conf.d/mugfulmuse-public.conf
+# SSH to tpe-px1 first, then:
+sudo rm /etc/nginx/conf.d/mugfulmuse.com-public.conf
 sudo /usr/share/nginx/sbin/nginx -t
 sudo /usr/share/nginx/sbin/nginx -s reload
 ```
 
-The cert and renewal hook are harmless — leave them in place. nginx now serves nothing on
-`0.0.0.0:443` for the `mugfulmuse.com` server_name, so Cloudflare origin requests fail at
-TCP accept. CF's error page or the holding page takes over.
+With the vhost removed, origin requests on `mugfulmuse.com` hit the
+default `return 444` fallback in `00-tpe-ssl-stack-base.conf` and
+Cloudflare returns a `522` to the client. 6.1 (holding page) MUST be
+done first or clients see a 522.
 
-### 6.3 Revert UFW Cloudflare allowlist (optional)
+### 6.3 Flip ModSecurity engine back to DetectionOnly
 
-Only if the Cloudflare allowlist itself is suspected (e.g., CF range drift). Re-run deploy
-after reverting the UFW task change:
+If the problem is a ModSecurity false positive blocking legitimate
+traffic (only possible if someone already flipped
+`custom_nginx_modsec_engine: "On"` in host_vars). Keeps everything else.
 
 ```sh
-cd infrastructure/ansible
-ansible-playbook playbooks/tpe-px1-rmt1.yml --tags ufw
+# Edit host_vars/tpe-px1.yml and set:
+#   custom_nginx_modsec_engine: "DetectionOnly"
+# Then from the operator workstation:
+cd /Users/falcon9/Documents/repos-inprogress/tpe-omega/infrastructure/ansible
+ansible-playbook playbooks/tpe-px1.yml --tags custom_nginx --diff
 ```
 
-### 6.4 Container-level rollback
+ModSecurity switches from blocking to logging-only within one nginx
+reload. The audit log keeps capturing hits so you can add a specific
+exclusion to `exclusions.conf` once you have the rule ID.
 
-If the storefront or wordpress-mugfulmuse itself regressed:
+### 6.4 Full stack rollback — explicit host restoration
+
+A `git revert` in `tpe-infrastructure` reverts the **source** of truth
+only; the **host** still carries every file, systemd unit, and cron
+entry Ansible deployed. These must be removed on the host, in order,
+or the next `make deploy` re-renders them against a now-reverted
+pointer and the state drifts further.
+
+Fully undo the go-live wire-up on `tpe-px1`:
+
 ```sh
-# in Komodo UI
-# Stacks → tpe-software → rollback to <pre-go-live snapshot>
+# SSH to tpe-px1. All of the following run as root.
+
+# 1. Stop and disable the stack's timers.
+sudo systemctl disable --now tpe-ssl-renew.timer
+sudo systemctl disable --now tpe-ssl-monitor.timer
+
+# 2. Remove the stack's systemd units.
+sudo rm -f /etc/systemd/system/tpe-ssl-renew.service
+sudo rm -f /etc/systemd/system/tpe-ssl-renew.timer
+sudo rm -f /etc/systemd/system/tpe-ssl-monitor.service
+sudo rm -f /etc/systemd/system/tpe-ssl-monitor.timer
+sudo rm -f /etc/systemd/system/tpe-ssl-alert@.service
+sudo systemctl daemon-reload
+
+# 3. Remove the public tenant vhost and reload nginx.
+sudo rm -f /etc/nginx/conf.d/mugfulmuse.com-public.conf
+sudo /usr/share/nginx/sbin/nginx -t
+sudo /usr/share/nginx/sbin/nginx -s reload
+
+# 4. Remove the ModSecurity ruleset + engine config.
+sudo rm -rf /etc/nginx/modsec
+
+# 5. Remove the stack clone (keeps LE certs and credential — see note).
+sudo rm -rf /opt/stacks/tpe-ssl-stack
+
+# 6. KEEP /etc/letsencrypt/live/mugfulmuse.com/* and
+#    /etc/tpe-ssl/cloudflare.ini in place by default. Removing them
+#    costs a fresh issuance against the LE weekly rate limit (5
+#    duplicate certs per registered domain). Only delete if the
+#    credential is suspected compromised.
+# sudo rm -rf /etc/letsencrypt/live/mugfulmuse.com
+# sudo rm -rf /etc/letsencrypt/archive/mugfulmuse.com
+# sudo rm -f  /etc/letsencrypt/renewal/mugfulmuse.com.conf
+# sudo shred -u /etc/tpe-ssl/cloudflare.ini && sudo rmdir /etc/tpe-ssl
+
+# 7. Remove the alert log (optional — operator may want to keep for
+#    post-mortem).
+# sudo rm -f /var/log/tpe-ssl-alerts.log /var/log/nginx/modsec_audit.log
 ```
 
-### 6.5 DNS rollback
+Then, from the operator workstation:
 
-Last resort — set the apex A record **DNS only** (grey cloud) temporarily to short-circuit
-CF; or set CF SSL mode to Off (plaintext). Both are visible-to-customer degradations.
-Prefer §6.1.
+```sh
+# 8. Revert the infrastructure commits and the superproject pointer.
+cd /Users/falcon9/Documents/repos-inprogress/tpe-omega/infrastructure
+git revert --no-edit 3b15381..HEAD
+git push origin main
+
+cd /Users/falcon9/Documents/repos-inprogress/tpe-omega
+git add infrastructure
+git -c user.name="$(git log -1 --format=%an)" -c user.email="$(git log -1 --format=%ae)" \
+    commit -m "opstate: revert infrastructure — rollback tpe_ssl_stack bring-up"
+git push origin main
+```
+
+**The git revert alone does not reverse the host state.** Steps 1–7
+must have run first; step 8 is what prevents the next scheduled or
+manual `make deploy` from re-rendering the reverted state onto the host.
+
+### 6.5 Container-level rollback (storefront or WordPress regression)
+
+If the storefront or `wordpress-mugfulmuse` on `tpe-px1-rmt1` is the
+problem, not the ingress on `tpe-px1`:
+
+```sh
+# In the Komodo UI, on the tpe-production stack:
+# Stacks → tpe-production → History → <pre-go-live snapshot> → Rollback
+```
+
+Keeps CF proxy + Full (strict) intact; the ingress keeps serving the
+LE cert; only the mesh backend changes.
 
 ---
 

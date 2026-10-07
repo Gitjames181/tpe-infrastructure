@@ -344,6 +344,79 @@
   when: inventory_hostname in groups['control']
   notify: Reload custom nginx
 
+# ── ModSecurity + OWASP Core Rule Set ────────────────────────────────────────
+# tpe-nginx loads libmodsecurity's connector in nginx.conf.j2. These tasks
+# install the actual ruleset and engine config. Only runs on hosts where
+# custom_nginx_modsec_enabled is true (control plane only by default — the
+# compute mesh vhosts don't need WAF).
+#
+# Loaded BEFORE the tenant public vhost task below so the vhost references
+# /etc/nginx/modsec/main.conf against files that already exist. nginx -t
+# would otherwise fail at the Reload custom nginx handler.
+
+- name: Ensure modsec directory exists
+  file:
+    path: "{{ custom_nginx_modsec_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: custom_nginx_modsec_enabled | bool
+
+- name: Clone / update OWASP Core Rule Set at pinned tag
+  git:
+    repo: "{{ custom_nginx_modsec_crs_repo }}"
+    dest: "{{ custom_nginx_modsec_dir }}/coreruleset"
+    version: "{{ custom_nginx_modsec_crs_version }}"
+    force: true
+    # Shallow clones break on tag checkouts in older git versions; take
+    # the full history. CRS repo is small.
+    depth: 0
+  when: custom_nginx_modsec_enabled | bool
+  notify: Reload custom nginx
+
+- name: Deploy modsec main.conf
+  template:
+    src: modsec-main.conf.j2
+    dest: "{{ custom_nginx_modsec_dir }}/main.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  when: custom_nginx_modsec_enabled | bool
+  notify: Reload custom nginx
+
+- name: Deploy CRS tuning (crs-setup.conf)
+  template:
+    src: modsec-crs-setup.conf.j2
+    dest: "{{ custom_nginx_modsec_dir }}/crs-setup.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  when: custom_nginx_modsec_enabled | bool
+  notify: Reload custom nginx
+
+- name: Deploy modsec local exclusions
+  template:
+    src: modsec-exclusions.conf.j2
+    dest: "{{ custom_nginx_modsec_dir }}/exclusions.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  when: custom_nginx_modsec_enabled | bool
+  notify: Reload custom nginx
+
+- name: Ensure modsec audit log exists with sensible mode
+  # tpe-nginx worker user (www-data) must be able to write; adm group so
+  # operators can tail it over SSH without sudo.
+  copy:
+    content: ""
+    dest: "{{ custom_nginx_modsec_audit_log }}"
+    force: false   # do not clobber existing log
+    owner: www-data
+    group: adm
+    mode: '0640'
+  when: custom_nginx_modsec_enabled | bool
+
 # ── Public tenant apex vhosts (Option B) ───────────────────────────────────
 # One rendered file per entry in tpe_public_tenants, e.g.
 # /etc/nginx/conf.d/mugfulmuse.com-public.conf. Owned by tpe-infrastructure,

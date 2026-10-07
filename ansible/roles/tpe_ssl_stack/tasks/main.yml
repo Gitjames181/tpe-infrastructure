@@ -74,7 +74,12 @@
     owner: root
     group: root
     mode: '0600'
+  # Belt-and-braces secret suppression: no_log hides the task result + any
+  # unrelated keys referenced via templating; diff: false additionally
+  # suppresses the content diff on `--diff` runs, where Ansible would
+  # otherwise print the full before/after of the file including the token.
   no_log: true
+  diff: false
 
 # ── Render .env ──────────────────────────────────────────────────────────────
 
@@ -119,17 +124,27 @@
   environment:
     STACK_DIR: "{{ tpe_ssl_stack_dir }}"
     ENV_FILE: "{{ tpe_ssl_stack_dir }}/.env"
+    # The source path still exists on disk at this point. install.sh moves
+    # it to /etc/tpe-ssl/cloudflare.ini and shreds the source. We suppress
+    # no_log here because install.sh prints "installing cloudflare.ini →
+    # /etc/tpe-ssl/cloudflare.ini (0600 root:root)" — innocuous but better
+    # kept out of structured logs that might be shipped off-host.
     CLOUDFLARE_INI_SRC: "{{ tpe_ssl_cloudflare_ini_tmp }}"
     SKIP_BOOTSTRAP: "{{ '1' if tpe_ssl_skip_bootstrap else '0' }}"
   register: _tpe_ssl_install
+  no_log: true
   # The script is noisy on first run and quiet on repeat; `changed_when: false`
   # would hide useful "image pulled" output on upgrade. Mark changed any time
-  # the output mentions action verbs.
+  # the output mentions action verbs. The .stdout access works even under
+  # no_log — the register value is populated; what no_log suppresses is the
+  # log/display, not the ability to assert on the result.
   changed_when: >-
     'issuing cert' in _tpe_ssl_install.stdout
     or 'installing systemd units' in _tpe_ssl_install.stdout
-    or 'installing certbot deploy hook' in _tpe_ssl_install.stdout
+    or 'ensuring alert log' in _tpe_ssl_install.stdout
+    or 'removing legacy deploy hook' in _tpe_ssl_install.stdout
     or 'Pulling' in _tpe_ssl_install.stdout
+    or 'Pulled' in _tpe_ssl_install.stdout
 
 # Defence in depth: if install.sh errored before shredding the source (e.g.
 # docker daemon was down), make sure the plaintext does not linger on disk.

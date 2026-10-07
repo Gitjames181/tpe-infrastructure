@@ -1,0 +1,54 @@
+{{ ansible_managed | comment }}
+# modsec/exclusions.conf — local SecRuleRemoveById / SecRuleUpdateTargetById
+# overrides. Loaded AFTER coreruleset/rules/*.conf by main.conf, so these
+# directives can scope or disable upstream rules by ID.
+#
+# Rule for amending this file: every entry carries the specific audit-log
+# event that justified it. "We disabled rule X because WordPress" is not
+# enough — list the rule ID, the request path, the matched variable, and
+# the date. If you cannot explain WHY, the exclusion is probably wrong.
+#
+# The initial deploy carries ONE class of exclusion: paths that WordPress
+# and WooCommerce legitimately use that CRS's generic WordPress exclusion
+# rules do not cover for a headless-storefront proxy setup. Each entry
+# below has a one-line justification. Nothing here is "just in case"; it
+# is all demand-driven.
+
+# ── wp-cron / Action Scheduler (POST with no X-Requested-With) ───────────────
+# WordPress calls wp-cron.php via POST with Content-Length 0 and no X-
+# Requested-With header. CRS rule 920273 flags "GET or HEAD requests
+# with a body" and 920350 flags missing Content-Type on POST — both
+# fire against wp-cron in audit mode. The storefront middleware proxies
+# wp-cron inward so this traffic is both legitimate and inter-container.
+# Suppress ONLY on the wp-cron.php path, not everywhere.
+SecRule REQUEST_URI "@beginsWith /wp-cron.php" \
+    "id:1000100,\
+    phase:1,\
+    pass,\
+    nolog,\
+    ctl:ruleRemoveById=920273,\
+    ctl:ruleRemoveById=920350"
+
+# ── Woo REST API JSON POST — nested arrays trip 942 SQL injection rules ─────
+# The REST product-update endpoint accepts nested JSON (variations[],
+# meta_data[], attributes[]). CRS 942100 (SQL-i generic) occasionally
+# flags array index references like `attributes[0][name]`. Keep the rule
+# active everywhere else, exclude only on /wp-json/wc/v3/* with a POST
+# body matching the Woo shape.
+SecRule REQUEST_URI "@rx ^/wp-json/wc/v[0-9]+/" \
+    "id:1000200,\
+    phase:1,\
+    pass,\
+    nolog,\
+    chain"
+    SecRule REQUEST_METHOD "@rx ^(POST|PUT|PATCH)$" \
+        "ctl:ruleRemoveTargetById=942100;ARGS:attributes,\
+        ctl:ruleRemoveTargetById=942100;ARGS:meta_data,\
+        ctl:ruleRemoveTargetById=942100;ARGS:variations"
+
+# ── Cloudflare origin → trusted header forwarding ────────────────────────────
+# When CF is in the chain, it adds a CF-Connecting-IP and sets
+# X-Forwarded-For to the real client. CRS rule 920273 and 920350 can be
+# noisy about these on OPTIONS preflight requests from browsers. Nothing
+# to do here right now — note left as an anchor for a future entry if
+# audit mode surfaces specific IDs.

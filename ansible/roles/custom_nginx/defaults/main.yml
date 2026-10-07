@@ -69,3 +69,32 @@ custom_nginx_tpe_control_dir: "/opt/stacks/tpe-control"
 # Where Komodo Periphery clones the tpe-governance repo (Material for MkDocs handbook).
 # Its handbook.tpe vhost is included from here — see templates/00-tpe-governance.conf.j2.
 custom_nginx_tpe_governance_dir: "/opt/stacks/tpe-governance"
+
+# ── ModSecurity + OWASP Core Rule Set ────────────────────────────────────────
+# tpe-nginx ships libmodsecurity and the connector module (loaded in
+# nginx.conf.j2); this role installs the actual ruleset. OWASP CRS cloned at
+# a pinned tag, not a tarball, so the full source tree + Git history is on
+# disk and the operator can `git log` under /etc/nginx/modsec/coreruleset/
+# to audit upstream changes between pins.
+#
+# Only installed on hosts where `custom_nginx_modsec_enabled` is true — the
+# control plane (public ingress) only, by default. Compute node mesh vhosts
+# use the self-signed internal cert and serve only authenticated callers,
+# so WAF there is noise rather than protection.
+custom_nginx_modsec_enabled: "{{ inventory_hostname in groups['control'] }}"
+custom_nginx_modsec_dir: "/etc/nginx/modsec"
+custom_nginx_modsec_crs_repo: "https://github.com/coreruleset/coreruleset.git"
+custom_nginx_modsec_crs_version: "v4.19.0"
+# Engine mode. Start every new tenant in DetectionOnly for at least one
+# full week so WordPress / WooCommerce false positives surface in the
+# audit log before they block real traffic. Flip to "On" by overriding
+# in host_vars when the audit log has been clean for a week.
+custom_nginx_modsec_engine: "DetectionOnly"
+# Paranoia level 1 is the vendor default and the sane choice for a public
+# WordPress-adjacent origin. Levels 2–4 catch more but with increasing
+# false positive rates; raise deliberately per tenant.
+custom_nginx_modsec_paranoia_level: 1
+# Audit log destination. Serial format lands one request per log line
+# (per `SecAuditLogFormat JSON` below) and is cheap to tail / grep. The
+# log is 0640 root:adm so operators in adm can read without sudo.
+custom_nginx_modsec_audit_log: "/var/log/nginx/modsec_audit.log"
