@@ -1,0 +1,11 @@
+{{ ansible_managed | comment }}
+# Rendered by tpe-infrastructure/ansible/roles/tpe_ssl_stack from
+# tpe_ssl_cert_requests. DO NOT edit by hand.
+
+{% for req in tpe_ssl_cert_requests %}
+- name: {{ req.name }}
+  domains:
+{% for d in req.domains %}
+    - {{ d }}
+{% endfor %}
+{% endfor %}

@@ -1,0 +1,139 @@
+{{ ansible_managed | comment }}
+# {{ item.apex }} — public tenant apex vhost on tpe-px1.
+#
+# Rendered by custom_nginx from tpe_public_tenants in host_vars/tpe-px1.yml.
+# DO NOT edit by hand — any change is clobbered on the next `make deploy`.
+#
+# ── What this does ───────────────────────────────────────────────────────────
+# Terminates public TLS for {{ item.apex }}{% if item.aliases %} and its aliases{% endif %}
+# on tpe-px1's public interface (0.0.0.0:443), using the Let's Encrypt cert
+# issued and renewed by the `tpe_ssl_stack` role via the Cloudflare DNS-01
+# plugin. Reverse-proxies every request inward over the tailnet to
+# {{ item.upstream }} (tpe-px1-rmt1), which serves the matching server_name
+# block in applications/nginx/conf.d/storefront.conf and ultimately proxies
+# to the Next.js storefront container at 127.0.0.1:3100.
+#
+# ── Option B: why terminate here instead of at tpe-px1-rmt1 ──────────────────
+# CONSTITUTION.md Article 5–6 + docs/TPE_External_Firewall_SOP.md §PRINCIPLE
+# pin the public internet to `80+443/tcp on tpe-px1 alone`. Option B keeps
+# that invariant intact. TLS is terminated twice (CF→tpe-px1 with LE,
+# tpe-px1→{{ item.upstream }} with a self-signed cert we do not verify) in
+# exchange for the "one public ingress" rule and co-locating TLS with the
+# other public control-plane vhosts.
+#
+# ── Cloudflare proxy posture ─────────────────────────────────────────────────
+# {{ item.apex }} is proxied through Cloudflare (orange cloud). SSL/TLS mode
+# MUST be Full (strict); the LE cert this vhost serves is the one CF
+# validates against. CF-Connecting-IP → X-Real-IP is handled in the proxy
+# header block below. For strict origin protection, add Cloudflare
+# Authenticated Origin Pull cert post-go-live; out of scope for first
+# bring-up.
+#
+# ── Install prerequisites ────────────────────────────────────────────────────
+# nginx -t will FAIL and the reload handler refuses to reload until
+# /etc/letsencrypt/live/{{ item.apex }}/fullchain.pem exists. The
+# tpe_ssl_stack role issues the cert BEFORE custom_nginx reloads nginx with
+# this vhost in place (role order in playbooks/tpe-px1.yml).
+
+# ── Port 80: HTTP-01 webroot + redirect to HTTPS ─────────────────────────────
+# DNS-01 is the primary issuance path, but the webroot stays wired as a
+# fallback for a CF-token-revocation re-issue.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ item.apex }}{% if item.aliases %} {{ item.aliases | join(' ') }}{% endif %};
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://{{ item.apex }}$request_uri;
+    }
+}
+
+# ── Port 443: public origin for {{ item.apex }} ──────────────────────────────
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name {{ item.apex }}{% if item.aliases %} {{ item.aliases | join(' ') }}{% endif %};
+
+    ssl_certificate     /etc/letsencrypt/live/{{ item.apex }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ item.apex }}/privkey.pem;
+    ssl_trusted_certificate /etc/letsencrypt/live/{{ item.apex }}/chain.pem;
+
+    # OCSP stapling: on here because the LE cert has a real responder.
+    ssl_stapling on;
+    ssl_stapling_verify on;
+
+    access_log /var/log/nginx/{{ item.apex }}.access.log;
+    error_log  /var/log/nginx/{{ item.apex }}.error.log;
+
+    # HSTS — 2-year max-age, includeSubDomains. `preload` is deliberately
+    # omitted; add only after submitting to hstspreload.org (post-go-live
+    # follow-up).
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+
+    # Additional hardening headers. Do not override anything the Next app
+    # sets — if a route needs a different CSP it can emit its own.
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(self)" always;
+
+    # Checkout proxies WordPress inward via the storefront middleware
+    # allowlist; the WP media library sets the ceiling on upload size.
+    client_max_body_size 64m;
+
+{% if item.aliases %}
+    # Normalise aliases to the apex at the origin as well as at CF, so a
+    # client typing an alias directly at the origin IP still gets normalised.
+{% for alias in item.aliases %}
+    if ($host = {{ alias }}) {
+        return 301 https://{{ item.apex }}$request_uri;
+    }
+{% endfor %}
+{% endif %}
+
+    # Rate limit the login path even though the storefront middleware returns
+    # 404 for it — defence in depth against credential-stuffing bots that
+    # probe for /wp-login.php. Zones declared at the http level in
+    # tpe-px1.conf.j2.
+    location = /wp-login.php {
+        limit_req zone=tpe_login burst=3 nodelay;
+        return 404;
+    }
+
+    # Every request proxied over the tailnet to {{ item.upstream }}. The
+    # upstream TLS handshake uses the shared internal self-signed cert
+    # (CN=tpe.internal) — we deliberately do not verify it. The hop is
+    # cryptographically secured by WireGuard underneath.
+    location / {
+        proxy_pass {{ item.upstream }};
+
+        # ── proxy headers (CF → tpe-px1 → mesh → compute) ────────────────
+        proxy_http_version 1.1;
+        proxy_set_header Connection        "";
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $http_cf_connecting_ip;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host  $host;
+        proxy_set_header X-Forwarded-Port  $server_port;
+        proxy_set_header CF-Ray            $http_cf_ray;
+
+        # ── mesh TLS handshake knobs ─────────────────────────────────────
+        proxy_ssl_verify            off;
+        proxy_ssl_server_name       on;
+        proxy_ssl_name              $host;
+        proxy_ssl_session_reuse     on;
+        proxy_ssl_protocols         TLSv1.2 TLSv1.3;
+
+        # Longer than a mesh-direct timeout: the browser already crossed
+        # Cloudflare, we're now three hops in. 60s matches a slow Next.js
+        # ISR render that still eventually returns.
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+    }
+}

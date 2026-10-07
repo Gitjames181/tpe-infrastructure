@@ -7,3 +7,37 @@ custom_nginx_package_url: "https://raw.githubusercontent.com/Gitjames181/tpe-ngi
 custom_nginx_package_name: "tpe-nginx"
 
 letsencrypt_email: "james@thrillingpursuit.org"
+
+# ── Public TLS termination for tenant apex names (Option B) ────────────────
+# This host is the only public ingress for the estate (CONSTITUTION.md Art 5
+# + External Firewall SOP §PRINCIPLE). Tenant apex certs are issued and
+# renewed here via the tpe-ssl-stack repo, pinned by tag; the public nginx
+# vhosts (one per tenant apex) are deployed by the custom_nginx role from
+# templates in-tree. See
+# docs/procedures/mugfulmuse-com-go-live.md §4B for the first-tenant bring-up
+# and ansible/roles/tpe_ssl_stack/README.md for the role contract.
+tpe_ssl_stack_ref:  "v0.1.0"
+tpe_ssl_stack_repo: "git@github.com:Gitjames181/tpe-ssl-stack.git"
+# Image pin — populate from `docker image inspect certbot/dns-cloudflare:v4.0.0
+# --format '{{index .RepoDigests 0}}'` on first install. tpe_ssl_stack asserts
+# this is not the placeholder.
+tpe_ssl_image_tag:    "v4.0.0"
+tpe_ssl_image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+# One entry per LE cert. First tenant: MugfulMuse.
+tpe_ssl_cert_requests:
+  - name: mugfulmuse.com
+    domains:
+      - mugfulmuse.com
+      - www.mugfulmuse.com
+
+# Public tenant vhosts the custom_nginx role must render on this host.
+# Keep in sync with tpe_ssl_cert_requests — the cert must exist by the time
+# nginx reloads with the vhost in place, or `nginx -t` fails.
+tpe_public_tenants:
+  - name: mugfulmuse.com
+    apex: mugfulmuse.com
+    aliases: [www.mugfulmuse.com]
+    # Mesh backend — compute host's host-nginx on 100.64.0.2 serves the
+    # self-signed CN=tpe.internal cert; our hop uses proxy_ssl_verify off.
+    upstream: "https://100.64.0.2"

@@ -28,6 +28,51 @@ Full FQDNs:
 
 ---
 
+## Tenant public DNS — Cloudflare-managed zones
+
+Each tenant apex (first: `mugfulmuse.com`) is a Cloudflare-hosted zone, NOT part of
+`thrillingpursuit.org`. Nameservers are set at the registrar once per zone; records inside
+Cloudflare are the authority. This section is the audit record of what *should* be set — it
+does not provision them.
+
+### mugfulmuse.com
+
+Zone nameservers (set at registrar; verify with `dig +short mugfulmuse.com NS`):
+- `newt.ns.cloudflare.com.`
+- `joselyn.ns.cloudflare.com.`
+
+Records inside the Cloudflare zone:
+
+| Hostname | Type | Value | Proxied | TTL | Purpose |
+|----------|------|-------|---------|-----|---------|
+| `mugfulmuse.com` | A | **89.167.82.220** | ✅ orange | Auto | Public origin — tpe-px1 terminates public TLS; proxies over tailnet to tpe-px1-rmt1 |
+| `www.mugfulmuse.com` | A | **89.167.82.220** | ✅ orange | Auto | Mirror of apex; nginx 301 → apex |
+| `cdn.mugfulmuse.com` | CNAME | `tpe-media-external.b-cdn.net` | ❌ DNS-only | Auto | BunnyCDN pull-zone for product media + 3D renders |
+
+Optional hardening (apply after go-live, see `docs/procedures/mugfulmuse-com-go-live.md`):
+
+| Hostname | Type | Value |
+|----------|------|-------|
+| `mugfulmuse.com` | CAA | `0 issue "letsencrypt.org"` |
+| `mugfulmuse.com` | CAA | `0 iodef "mailto:admin@mugfulmuse.com"` |
+
+Zone-level Cloudflare settings:
+- SSL/TLS mode: **Full (strict)**. Flexible is forbidden — the origin only serves HTTPS.
+- Minimum TLS Version: 1.2. TLS 1.3: On. Always Use HTTPS: On.
+- Authenticated Origin Pulls: post-go-live follow-up; see runbook §7.
+
+The origin IP points at **`tpe-px1`** (control plane). This is Option B: public TLS
+terminates here using a Let's Encrypt cert issued and renewed by the
+[`tpe-ssl-stack`](https://github.com/Gitjames181/tpe-ssl-stack) via the Cloudflare
+DNS-01 challenge, then `tpe-px1` reverse-proxies tenant apex traffic over the tailnet
+to `tpe-px1-rmt1` (100.64.0.2), where the Next.js storefront runs. This preserves
+`CONSTITUTION.md` Article 5–6 and the External Firewall SOP §PRINCIPLE invariant
+("public internet reaches 80+443/tcp on tpe-px1 alone"). Trade-off: TLS is terminated
+twice (CF→tpe-px1 with the LE cert, tpe-px1→tpe-px1-rmt1 with the shared self-signed
+`CN=tpe.internal` cert we do not verify).
+
+---
+
 ## Internal DNS — `.tpe` Zone (Technitium, VPN only)
 
 Authoritative zone served by Technitium DNS on tpe-px1 (`100.64.0.1:53`). Accessible only from hosts on the `100.64.0.0/10` VPN. These records are provisioned automatically by the `technitium_dns` Ansible role.

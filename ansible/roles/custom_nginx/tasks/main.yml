@@ -344,6 +344,31 @@
   when: inventory_hostname in groups['control']
   notify: Reload custom nginx
 
+# ── Public tenant apex vhosts (Option B) ───────────────────────────────────
+# One rendered file per entry in tpe_public_tenants, e.g.
+# /etc/nginx/conf.d/mugfulmuse.com-public.conf. Owned by tpe-infrastructure,
+# not tpe-ssl-stack: the stack owns cert automation only. The LE cert path
+# each vhost references is created by the tpe_ssl_stack role which runs
+# AFTER custom_nginx in playbooks/tpe-px1.yml — so on the very first run,
+# tpe-ssl-stack will issue the cert, and nginx picks it up on the next
+# `Reload custom nginx` handler fire (or the deploy hook invokes the host
+# reload itself if the cert rotates post-boot).
+
+- name: Deploy public tenant apex vhosts (control plane only)
+  template:
+    src: tpe-tenant-public.conf.j2
+    dest: "/etc/nginx/conf.d/{{ item.name }}-public.conf"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ tpe_public_tenants | default([]) }}"
+  loop_control:
+    label: "{{ item.name | default('<unnamed>') }}"
+  when:
+    - inventory_hostname in groups['control']
+    - tpe_public_tenants is defined
+  notify: Reload custom nginx
+
 - name: Add certbot renewal cron job
   cron:
     name: "certbot-renew"

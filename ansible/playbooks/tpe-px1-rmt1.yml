@@ -42,11 +42,13 @@
     - netdata
     - docker
     - { role: custom_nginx, tags: [custom_nginx] }
-    # Public LE certs via Cloudflare DNS-01. No-op on hosts without
-    # certbot_cloudflare_certs (installs certbot only). Must come after
-    # custom_nginx so the renewal deploy hook can reload nginx.
-    - role: certbot_cloudflare
-      tags: [certbot, certbot_cloudflare, tls]
+    # NOTE (Option B migration): the `certbot_cloudflare` role has been
+    # removed from this host. Public cert issuance now lives entirely on
+    # tpe-px1 via `tpe_ssl_stack`. The role directory is retained in-tree
+    # until it is confirmed unused across the fleet, then deleted in a
+    # follow-up change. See roles/tpe_ssl_stack/README.md §"Compatibility".
+    # If a stock certbot.timer is still enabled from a previous deploy on
+    # this host, mask it: `systemctl disable --now certbot.timer`.
     # Tagged so credentials can be re-rendered on their own. The agent's .env carries the
     # Komodo API keypair, which is empty until Komodo Core has been through first login, so
     # a targeted re-run is a normal part of bring-up rather than an exception.

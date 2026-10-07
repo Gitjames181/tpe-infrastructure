@@ -15,13 +15,14 @@ vpn_ip: "100.64.0.2"
 # 2026-09-09 — detection reproduces exactly the values that used to be pinned
 # here. Set dns_fallback_resolvers only if detection ever comes up empty.
 
-# ── Public Let's Encrypt certs (DNS-01 via Cloudflare) ───────────────────
-# This host is the public ingress for mugfulmuse.com. The storefront compose
-# publishes :3100 on loopback and nginx terminates TLS here. See
-# roles/certbot_cloudflare/README.md.
-certbot_cloudflare_api_token: "{{ vault_certbot_cloudflare_api_token }}"
-certbot_cloudflare_certs:
-  - name: mugfulmuse.com
-    domains:
-      - mugfulmuse.com
-      - www.mugfulmuse.com
+# ── Public Let's Encrypt certs — now on tpe-px1 (Option B) ───────────────
+# Cert issuance moved from this host to tpe-px1 in the Option B public-ingress
+# wire-up. Public TLS terminates at tpe-px1 (89.167.82.220); tpe-px1 reverse-
+# proxies tenant apex traffic over the tailnet to this host at 100.64.0.2,
+# where the storefront compose publishes on 127.0.0.1:3100 and the host-local
+# nginx (from applications/nginx/conf.d/storefront.conf) serves the mesh
+# vhost on 100.64.0.2:443 with the shared self-signed CN=tpe.internal cert.
+#
+# certbot_cloudflare_certs and certbot_cloudflare_api_token are therefore
+# intentionally NOT set here. The old `certbot_cloudflare` role is slated
+# for removal — see roles/tpe_ssl_stack/README.md §"Compatibility".

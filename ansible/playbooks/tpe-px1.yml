@@ -32,6 +32,12 @@
     - { role: custom_nginx, tags: [custom_nginx] }
     - { role: technitium_dns, tags: [technitium_dns, dns] }
     - komodo_core
+    # Public cert issuance + renewal for every tenant apex this host fronts
+    # (Option B). AFTER custom_nginx so install.sh's preflight finds the nginx
+    # binary + service. Owned by Gitjames181/tpe-ssl-stack, pinned by tag in
+    # host_vars (tpe_ssl_stack_ref). See roles/tpe_ssl_stack/README.md.
+    - role: tpe_ssl_stack
+      tags: [tpe_ssl_stack, tls, certbot]
     # Last: by now Technitium exists, so pointing resolv.conf at it is safe and
     # the role's internal .tpe health check is meaningful rather than noisy.
     - role: dns_client

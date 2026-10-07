@@ -1,0 +1,142 @@
+---
+# =============================================================================
+# ROLE: tpe_ssl_stack
+# Clones Gitjames181/tpe-ssl-stack at the pinned tag, renders its .env and
+# config/domains.yml from host_vars + SOPS, and runs install.sh.
+# =============================================================================
+
+- name: Assert required variables are set
+  assert:
+    that:
+      - tpe_ssl_cert_requests is defined
+      - (tpe_ssl_cert_requests | type_debug) == 'list'
+      - (tpe_ssl_cert_requests | length) > 0
+      - tpe_ssl_stack_ref is defined
+      - tpe_ssl_stack_ref is match('^v\\d+\\.\\d+\\.\\d+$')
+      - tpe_ssl_image_digest is defined
+      - tpe_ssl_image_digest is match('^sha256:[0-9a-f]{64}$')
+      - tpe_ssl_image_digest != 'sha256:' + ('0' * 64)
+      - vault_certbot_cloudflare_api_token | default('') | length > 0
+    fail_msg: >-
+      tpe_ssl_stack prerequisites missing. Set tpe_ssl_cert_requests,
+      tpe_ssl_stack_ref (semver tag), and tpe_ssl_image_digest in
+      host_vars/tpe-px1.yml, and ensure
+      vault_certbot_cloudflare_api_token is populated in vars/vault.yml.
+
+- name: Validate each cert request entry
+  assert:
+    that:
+      - item.name is defined
+      - item.domains is defined
+      - (item.domains | length) > 0
+      - item.name in item.domains
+    fail_msg: >-
+      tpe_ssl_cert_requests entry {{ item | to_json }} is malformed. Each
+      entry needs `name` and a non-empty `domains` list containing `name`.
+  loop: "{{ tpe_ssl_cert_requests }}"
+  loop_control:
+    label: "{{ item.name | default('<unnamed>') }}"
+
+# ── Clone / update the stack repo at the pinned ref ──────────────────────────
+
+- name: Ensure parent of stack dir exists
+  file:
+    path: "{{ tpe_ssl_stack_dir | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Clone or update tpe-ssl-stack at pinned ref
+  git:
+    repo: "{{ tpe_ssl_stack_repo }}"
+    dest: "{{ tpe_ssl_stack_dir }}"
+    version: "{{ tpe_ssl_stack_ref }}"
+    # Force the working tree to match the pinned ref even if someone edited
+    # files on the host — this role is the authority.
+    force: true
+    # Shallow clones break on tag checkouts in older git versions; take the
+    # full history. The repo is small.
+    depth: 0
+    accept_hostkey: true
+  # IMPORTANT: SSH key is the operator's own, since this role runs over the
+  # Ansible connection; keep ansible_user=root but SSH-forward the operator's
+  # agent (ansible.cfg already sets `forward_agent = True`).
+
+# ── Deploy the plaintext Cloudflare credentials to a short-lived temp file ──
+# install.sh picks the file up, moves it to /etc/tpe-ssl/cloudflare.ini with
+# 0600 root:root, and shreds the source.
+
+- name: Deploy Cloudflare credentials to temp file
+  copy:
+    content: "dns_cloudflare_api_token = {{ vault_certbot_cloudflare_api_token }}\n"
+    dest: "{{ tpe_ssl_cloudflare_ini_tmp }}"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+
+# ── Render .env ──────────────────────────────────────────────────────────────
+
+- name: Ensure stack config dir exists
+  file:
+    path: "{{ tpe_ssl_stack_dir }}/config"
+    state: directory
+    owner: root
+    group: root
+    mode: '0750'
+
+- name: Render /opt/stacks/tpe-ssl-stack/.env
+  template:
+    src: env.j2
+    dest: "{{ tpe_ssl_stack_dir }}/.env"
+    owner: root
+    group: root
+    mode: '0600'
+  # The stack reads this; a mistake here is user-visible on next renewal.
+  # Do not no_log — the file carries no secrets.
+
+- name: Render /opt/stacks/tpe-ssl-stack/config/domains.yml
+  template:
+    src: domains.yml.j2
+    dest: "{{ tpe_ssl_stack_dir }}/config/domains.yml"
+    owner: root
+    group: root
+    mode: '0640'
+
+# ── Run install.sh ──────────────────────────────────────────────────────────
+# install.sh is idempotent. It will:
+# - Create /etc/tpe-ssl, /etc/letsencrypt, /var/www/certbot.
+# - Move the temp cloudflare.ini into place (0600, root).
+# - Install systemd units and enable the timer.
+# - Install the certbot deploy hook that reloads host nginx on rotation.
+# - Pull the pinned image.
+# - Run preflight.
+# - On first run, run bootstrap (issuance for every cert without a live file).
+
+- name: Run install.sh (idempotent — safe to repeat)
+  command: "{{ tpe_ssl_stack_dir }}/install.sh"
+  environment:
+    STACK_DIR: "{{ tpe_ssl_stack_dir }}"
+    ENV_FILE: "{{ tpe_ssl_stack_dir }}/.env"
+    CLOUDFLARE_INI_SRC: "{{ tpe_ssl_cloudflare_ini_tmp }}"
+    SKIP_BOOTSTRAP: "{{ '1' if tpe_ssl_skip_bootstrap else '0' }}"
+  register: _tpe_ssl_install
+  # The script is noisy on first run and quiet on repeat; `changed_when: false`
+  # would hide useful "image pulled" output on upgrade. Mark changed any time
+  # the output mentions action verbs.
+  changed_when: >-
+    'issuing cert' in _tpe_ssl_install.stdout
+    or 'installing systemd units' in _tpe_ssl_install.stdout
+    or 'installing certbot deploy hook' in _tpe_ssl_install.stdout
+    or 'Pulling' in _tpe_ssl_install.stdout
+
+# Defence in depth: if install.sh errored before shredding the source (e.g.
+# docker daemon was down), make sure the plaintext does not linger on disk.
+
+- name: Shred the plaintext cloudflare.ini temp if install.sh left it
+  command: "shred -u {{ tpe_ssl_cloudflare_ini_tmp }}"
+  args:
+    removes: "{{ tpe_ssl_cloudflare_ini_tmp }}"
+  no_log: true
+  when: not ansible_check_mode
