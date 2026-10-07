@@ -16,7 +16,7 @@ letsencrypt_email: "james@thrillingpursuit.org"
 # templates in-tree. See
 # docs/procedures/mugfulmuse-com-go-live.md §4B for the first-tenant bring-up
 # and ansible/roles/tpe_ssl_stack/README.md for the role contract.
-tpe_ssl_stack_ref:  "v0.1.1"
+tpe_ssl_stack_ref:  "v0.1.2"
 tpe_ssl_stack_repo: "git@github.com:Gitjames181/tpe-ssl-stack.git"
 # Image pin — linux/amd64 digest of certbot/dns-cloudflare:v4.0.0. tpe-px1
 # is Hetzner Cloud, amd64. Per-architecture digest rather than the multi-

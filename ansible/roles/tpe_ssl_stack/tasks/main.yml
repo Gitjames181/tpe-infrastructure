@@ -98,8 +98,14 @@
     owner: root
     group: root
     mode: '0600'
-  # The stack reads this; a mistake here is user-visible on next renewal.
-  # Do not no_log — the file carries no secrets.
+  # The .env can carry TPE_SSL_ALERT_WEBHOOK_URL, which when sourced from
+  # SOPS (`"{{ vault_tpe_ssl_alert_webhook_url }}"`) is a secret-grade
+  # value (Slack webhooks embed a token in the URL). Suppress both the
+  # task log and the content diff to keep that value off --diff output
+  # and off any shipped log stream. The file is still inspectable on
+  # the host at 0600 root:root.
+  no_log: true
+  diff: false
 
 - name: Render /opt/stacks/tpe-ssl-stack/config/domains.yml
   template:

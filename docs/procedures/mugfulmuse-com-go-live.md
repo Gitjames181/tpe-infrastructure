@@ -617,105 +617,346 @@ sudo docker compose \
 # followed by "Congratulations, all simulated renewals succeeded".
 ```
 
-Host-side reload path dry-run (proves `nginx -t && systemctl reload` works
-from the same shell `renew.sh` uses — the only cross-boundary we rely on):
+Host-side reload path — under production hardening. A sudo-shell
+invocation of `scripts/reload-nginx.sh` runs it OUTSIDE the systemd
+sandbox the production renewal path uses (ProtectSystem=strict,
+PrivateTmp, NoNewPrivileges, narrow ReadWritePaths). To prove the
+production path, drive the reload through the dedicated test unit:
 
 ```sh
-sudo /opt/stacks/tpe-ssl-stack/scripts/reload-nginx.sh
-# expected: `[tpe-ssl] reload-nginx — invoked after certbot rotation`
-# followed by `[tpe-ssl] reload-nginx — nginx reloaded`, exit 0.
-# If nginx -t fails, the script exits 1 and does NOT reload — fix the
-# config, re-run.
+sudo systemctl start tpe-ssl-reload-test.service
+sudo systemctl status tpe-ssl-reload-test.service --no-pager
+# expected: Active: inactive (dead); last run shows result=success; the
+# journal entries show `[tpe-ssl] reload-nginx — invoked ...` and
+# `[tpe-ssl] reload-nginx — nginx reloaded`.
+#
+# If the service shows `result=exit-code` or `Main PID ... (code=exited, status=1)`,
+# scripts/reload-nginx.sh failed under the hardening — most commonly a
+# ReadWritePaths= entry needs widening for a path reload-nginx.sh now
+# writes to. Inspect the journal:
+sudo journalctl -u tpe-ssl-reload-test.service -b --no-pager | tail -n 40
 ```
 
-### Step 3b — Verify origin reachability from an authorised location
-
-The TPE provider firewall (Hetzner Cloud Firewall for `tpe-px1`) and the
-host UFW together scope origin access — a workstation `curl --resolve`
-from an unauthorised IP will be dropped by the provider firewall, so the
-test MUST come from a location Cloudflare or the operator mesh already
-reaches. Two options; use whichever is available.
-
-**Option A — Loopback from `tpe-px1` itself.** This is the simplest and
-is always available. It proves the vhost + cert + proxy chain works
-end-to-end on the origin host.
+Renewal path — under production hardening. Same reasoning: drive the
+renewal through its real service unit, not via `sudo scripts/renew.sh`.
 
 ```sh
-# SSH to tpe-px1 first; then:
-curl -sS -o /dev/null -w "status=%{http_code} tls=%{ssl_verify_result} server=%header{server}\n" \
+sudo systemctl start tpe-ssl-renew.service
+sudo systemctl status tpe-ssl-renew.service --no-pager
+# expected on first run after a successful bootstrap: result=success,
+# journal shows `renew — complete` and `renew — no cert rotated;
+# nginx not reloaded`. (First-day certs are ~89 days from expiry; LE
+# renews at ~30 days remaining, so no rotation here is correct.)
+sudo journalctl -u tpe-ssl-renew.service -b --no-pager | tail -n 40
+```
+
+### Step 3b — Verify Cloudflare-to-origin reachability (separate from loopback)
+
+Loopback success and an active CF edge certificate do NOT prove
+Cloudflare's edge POPs can reach the origin — the edge cert is an
+end-user-visible cert, not an origin-side probe, and a firewall
+misconfiguration can block CF edge IPs while leaving loopback and the
+CF cert both green. Verify CF-to-origin with two independent signals.
+
+**Signal 1 — origin access log receives a request from a Cloudflare
+edge IP, caused by a CF edge probe.** On `tpe-px1`:
+
+```sh
+sudo tail -F /var/log/nginx/mugfulmuse.com.access.log
+```
+
+Trigger CF-edge traffic by hand (holding page is still active, so this
+does NOT expose the real site):
+
+- `curl -sS https://mugfulmuse.com/cdn-cgi/trace` from any public
+  workstation. The response proves the request terminated at a CF
+  POP; the `fl=` field identifies which colo. CF forwards `/cdn-cgi/trace`
+  to its own edge, NOT to the origin, so no access log entry yet.
+- With `tail -F` still running, visit `https://mugfulmuse.com/` from
+  the SAME workstation. The holding page intercept returns a CF-served
+  response — but Cloudflare will have validated the origin behind the
+  intercept at least once during cache warming. If the holding page
+  mechanism is a Worker that itself fetches the origin, every request
+  shows in the access log.
+- If the current holding mechanism does NOT touch the origin (static
+  Worker/Pages), add a one-off Cloudflare **Health Check** targeting
+  `/healthz` or `/` on `mugfulmuse.com`:
+  `Traffic → Health Checks → Create → Monitor type: HTTPS, Hostname:
+  mugfulmuse.com, Path: /, Expected codes: 200,301, Interval: 60s`.
+  CF edge probes the origin from multiple regions; the probe shows in
+  the access log as hits from documented CF IP ranges.
+
+The access-log entry MUST carry:
+- A source IP from CF's published ranges (https://www.cloudflare.com/ips-v4
+  and ips-v6).
+- `CF-RAY` and `CF-Connecting-IP` request headers (visible with
+  `log_format` that includes `$http_cf_ray` — the default access log
+  does not; enable with
+  `log_format cf '$remote_addr $http_cf_connecting_ip $http_cf_ray "$request" $status';
+  access_log /var/log/nginx/mugfulmuse.com.access.log cf;` for the
+  duration of the check and revert).
+- `Server: nginx` on the response (not `Server: cloudflare`), which
+  means the request reached THIS origin, not another one.
+
+**Signal 2 — Cloudflare dashboard confirms origin-side TLS reach.** In
+`SSL/TLS → Overview → Origin Server → Diagnostics` (naming varies by
+plan), run an **origin probe** against `mugfulmuse.com`. Record:
+- The reported edge POP → origin status (200/301 expected, NOT 522/525).
+- The TLS fingerprint CF saw at the origin — this is the LE cert we
+  just issued, not the self-signed internal CA (that one is on the
+  mesh hop, not the public hop).
+
+Do NOT run `curl --resolve mugfulmuse.com:443:89.167.82.220` from any
+operator workstation. tpe-px1's public ports are open to the full
+internet at the OS layer (`ufw/tasks/main.yml` opens 80/443 on
+control), but the Hetzner Cloud Firewall (provider layer; see
+`docs/TPE_External_Firewall_SOP.md`) may already be scoped to CF edge
+ranges. A workstation `curl --resolve` from a non-CF IP will succeed
+or fail based on which firewall layer is in play — proving nothing
+about the CF→origin path. The two signals above test the real path.
+
+### Step 3c — Verify upstream TLS trust and SNI mapping
+
+`proxy_ssl_verify off` on the mesh hop is deliberate (the backend uses
+the shared internal self-signed `CN=tpe.internal`), but SNI MUST be
+set correctly so the backend nginx picks the `mugfulmuse.com` server
+block rather than falling through to a default. A successful `curl -k`
+to the mesh is only a connectivity check — it does not prove the SNI
+mapping.
+
+**Confirm the backend serves the SNI-selected vhost.** From `tpe-px1`:
+
+```sh
+echo | openssl s_client \
+    -connect 100.64.0.2:443 \
+    -servername mugfulmuse.com \
+    -brief 2>&1
+# expected: a TLS 1.3 handshake completes; the server cert's Subject is
+# `CN=tpe.internal` (self-signed, as designed). Verification: Error
+# `unable to get local issuer certificate` is EXPECTED here — we do not
+# trust the self-signed CA on this hop. The point of this test is that
+# the handshake completes and we got the self-signed cert back; a wrong
+# SNI mapping would return a different cert or RST.
+```
+
+Compare response bodies with the correct SNI vs. a bogus one:
+
+```sh
+# SNI = mugfulmuse.com — picks the storefront vhost on 100.64.0.2.
+curl -sS -k --max-time 10 \
+    -H "Host: mugfulmuse.com" \
+    --resolve mugfulmuse.com:443:100.64.0.2 \
+    https://mugfulmuse.com/ \
+    -o /tmp/body-correct.html -w "status=%{http_code}\n"
+
+# SNI = unknown.example — must NOT return the storefront. Should fall
+# through to the mesh default (00-tpe-mesh-default.conf returns 444).
+curl -sS -k --max-time 10 \
+    -H "Host: unknown.example" \
+    --resolve unknown.example:443:100.64.0.2 \
+    https://unknown.example/ \
+    -o /tmp/body-bogus.html -w "status=%{http_code}\n" || true
+
+# These bodies MUST differ. If they are identical, the backend is
+# falling through to a default server block for both — SNI mapping is
+# broken.
+cmp -s /tmp/body-correct.html /tmp/body-bogus.html && \
+    echo "FAIL — SNI mapping broken" || echo "OK — SNI mapping distinct"
+rm -f /tmp/body-correct.html /tmp/body-bogus.html
+```
+
+**Confirm nginx on tpe-px1 is actually sending SNI=mugfulmuse.com to
+the backend.** On `tpe-px1-rmt1`, tail the mesh access log the
+`applications/nginx/conf.d/storefront.conf` writes:
+
+```sh
+sudo tail -F /var/log/nginx/mugfulmuse.com.mesh.access.log
+```
+
+Then on `tpe-px1` loopback-test the public vhost:
+
+```sh
+curl -sS -o /dev/null \
     --resolve mugfulmuse.com:443:127.0.0.1 \
     https://mugfulmuse.com/
-# expected: status=200 (or 301 → the storefront's locale redirect),
-# tls=0 (OK), server=nginx
 ```
 
-If the loopback resolves but returns 525 or 502, the problem is the
-mesh hop (tpe-px1 → tpe-px1-rmt1 at 100.64.0.2). Verify from `tpe-px1`:
+The mesh access log MUST show:
+- `100.64.0.1` as the client IP (tpe-px1 over the tailnet).
+- `Host: mugfulmuse.com` in the request line (proves SNI → server_name
+  → access_log all matched the right vhost).
+
+If the mesh log shows a different `Host:` header or no entry at all,
+the public vhost's `proxy_ssl_name $host` isn't flowing correctly.
+
+### Step 3d — Test ModSecurity against representative storefront requests
+
+ModSecurity starts in `SecRuleEngine DetectionOnly` — rules fire into
+the audit log but do not block. Elapsed time and rule frequency alone
+do NOT prove absence of false positives; we must drive the specific
+request shapes the storefront serves and inspect the matched rules.
+
+**Drive representative requests from `tpe-px1` loopback.** Each one
+exercises a different ModSec attack-category hotspot:
 
 ```sh
-curl -sS -o /dev/null -w "mesh=%{http_code}\n" -k \
-    -H "Host: mugfulmuse.com" \
-    https://100.64.0.2/
-# expected: mesh=200 (or 301 locale redirect). If this fails, the issue
-# is on tpe-px1-rmt1, not tpe-px1.
+BASE="https://mugfulmuse.com"
+R=(--resolve "mugfulmuse.com:443:127.0.0.1" -sS -o /dev/null -w "%{http_code} %{url_effective}\n")
+
+# 1. Homepage (Next.js SSR) — baseline GET.
+curl "${R[@]}" "$BASE/en"
+
+# 2. Shop listing — GET with query params (CRS 942 SQL-i can over-match
+#    on filter params).
+curl "${R[@]}" "$BASE/en/shop?price_min=10&price_max=100&orderby=popularity"
+
+# 3. PDP — GET with slug (CRS 941 XSS can over-match on quoted slugs).
+curl "${R[@]}" "$BASE/en/products/example-mug"
+
+# 4. WPGraphQL — JSON POST (CRS 942 nested-array shape). Woo mutations
+#    look like this.
+curl "${R[@]}" -X POST "$BASE/api/graphql" \
+    -H "Content-Type: application/json" \
+    --data '{"query":"query{products(first:12){nodes{id,name,price}}}"}'
+
+# 5. Woo wc-ajax — form POST (CRS 920 missing-content-type can over-match).
+curl "${R[@]}" -X POST "$BASE/?wc-ajax=get_refreshed_fragments" \
+    -H "Content-Type: application/x-www-form-urlencoded"
+
+# 6. Media library — GET to the proxied /wp-content path.
+curl "${R[@]}" "$BASE/wp-content/uploads/sample.jpg" || true
+
+# 7. CORS preflight — OPTIONS (CRS 911 method whitelist).
+curl "${R[@]}" -X OPTIONS "$BASE/api/graphql" \
+    -H "Origin: https://mugfulmuse.com" \
+    -H "Access-Control-Request-Method: POST"
 ```
 
-**Option B — Cloudflare's own reachability test.** In the Cloudflare
-dashboard for `mugfulmuse.com`, go to **SSL/TLS → Overview** and look at
-the Edge Certificate status; CF itself probes the origin on this hostname.
-Status "Active Certificate" means CF has already validated origin TLS.
-For an active probe:
-
-- **Workers Playground** (if available on the plan): run a `fetch("https://mugfulmuse.com/")` from the CF edge.
-- **Health Check** (Pro+): create a one-off health check against the apex, read the first response code.
-
-Do NOT run `curl --resolve 89.167.82.220` from an operator workstation —
-it will time out at the Hetzner firewall. If the firewall is open to
-operator ranges, say so in writing and reference the specific inbound
-allowlist entry before trusting the test.
-
-### Step 4 — Watch ModSecurity audit log for 60 minutes
-
-ModSecurity starts in `DetectionOnly`. Before flipping Cloudflare to
-remove the holding page, generate some traffic against the loopback (or
-let the Cloudflare edge do it) and inspect the audit log for rules that
-would have blocked legitimate requests had the engine been `On`.
+**Inspect the audit log for which rules fired against those requests.**
+Each line of `modsec_audit.log` is JSON; we extract rule IDs by request
+URI and show the rules' blocking disposition.
 
 ```sh
-# On tpe-px1. Live-tail JSON audit entries.
-sudo tail -F /var/log/nginx/modsec_audit.log
+# Which rule IDs fired per request URI in the last 10 minutes?
+# Shows: URI | rule_id | message
+sudo awk -v since="$(date -d '10 minutes ago' +%s)" '
+    { tsmatch = match($0, /"client_timestamp":"[^"]+"/); }
+    /"uri":"\/en\/(shop|products|cart|checkout)/ ||
+    /"uri":"\/api\/graphql"/ ||
+    /"uri":"\/wp-content\// ||
+    /"uri":"\/\?wc-ajax=/ {
+        uri_m = match($0, /"uri":"[^"]+"/); uri = substr($0, RSTART+7, RLENGTH-8);
+        id_m  = match($0, /"id":"[^"]+"/);  id  = substr($0, RSTART+6, RLENGTH-7);
+        msg_m = match($0, /"msg":"[^"]+"/); msg = substr($0, RSTART+7, RLENGTH-8);
+        print uri "\t" id "\t" msg;
+    }
+' /var/log/nginx/modsec_audit.log | sort -u
+# expected: ideally empty — every representative request completed
+# with no audit entry. If entries appear, the next step is each one.
 ```
 
-Legitimate traffic produces zero entries in `RelevantOnly` mode. Any
-entries that appear are candidates for an entry in
-`/etc/nginx/modsec/exclusions.conf`:
+**For each rule ID that fired against a legitimate request**, read the
+rule's own body and record whether it would have blocked (anomaly
+score ≥ 5 for the inbound threshold set in `crs-setup.conf`):
 
 ```sh
-# Count entries by rule ID in the last hour.
-sudo awk -F'"id":"' '/"id":"/{print $2}' /var/log/nginx/modsec_audit.log \
-    | awk -F'"' '{print $1}' \
-    | sort | uniq -c | sort -rn
-# expected after loopback testing: either empty (ideal) or a short list of
-# IDs matching known Woo / WP paths. Any ID with a high count on a 60-min
-# window is a false positive — add an entry to exclusions.conf before
-# flipping to `On` later.
+# Example — rule ID 942100 fired against /api/graphql.
+sudo grep -R "id:942100" /etc/nginx/modsec/coreruleset/rules/ | head -3
+# Read the rule — its `severity:` and `setvar:tx.sql_injection_score=+5`
+# etc. tell you the contribution to inbound_anomaly_score. With the
+# default threshold of 5, a single severity:CRITICAL rule hit will
+# block.
 ```
+
+If any rule would have blocked a representative request, add an entry
+to `/etc/nginx/modsec/exclusions.conf` BEFORE flipping to `On` (see
+the file for the shape — `SecRule REQUEST_URI` chained with
+`ctl:ruleRemoveById=...` or `ctl:ruleRemoveTargetById=...`). Re-run
+the request battery, confirm the audit log is clean for that request
+type, commit the exclusion.
+
+Do NOT accept "the audit log is quiet, probably fine" as readiness —
+if the storefront is not yet serving real customer traffic at
+`https://mugfulmuse.com` (holding page still active), low activity in
+`modsec_audit.log` means the rules have not seen the request shapes
+yet, not that the rules will not block them. Drive the shapes
+explicitly, as above.
+
+### Step 3e — Confirm alerts actually reach an operator
+
+The `OnFailure=tpe-ssl-alert@%n.service` wiring is only useful if an
+operator sees the alert. Verify each configured sink:
+
+```sh
+# 1. Trigger a controlled failure of a benign unit so the alert fires
+#    end-to-end. This uses a fake "always fail" oneshot — safer than
+#    tampering with tpe-ssl-renew.service.
+sudo systemd-run --unit=tpe-ssl-alert-smoke --service-type=oneshot \
+    --property=OnFailure=tpe-ssl-alert@%n.service \
+    /bin/false
+# expected: tpe-ssl-alert@tpe-ssl-alert-smoke.service fires
+
+# 2. Confirm journald CRIT sink landed.
+sudo journalctl -t tpe-ssl-alert --since '2 minutes ago' --no-pager
+# expected: an entry starting `[tpe-ssl-alert] FAILURE at ...`
+
+# 3. Confirm file sink landed.
+sudo tail -n 20 /var/log/tpe-ssl-alerts.log
+# expected: the same alert body, with --- end --- separator
+
+# 4. If TPE_SSL_ALERT_WEBHOOK_URL is set in /opt/stacks/tpe-ssl-stack/.env,
+#    confirm the webhook received it (check the Slack/Discord/etc.
+#    channel — scripts/alert.sh deliberately swallows curl errors so a
+#    429 or 404 at the webhook end will NOT fail this smoke test here).
+sudo grep '^TPE_SSL_ALERT_WEBHOOK_URL=' /opt/stacks/tpe-ssl-stack/.env \
+    | sed 's/=.*/=<set>/'
+# expected: either `TPE_SSL_ALERT_WEBHOOK_URL=` (unset — relying on
+# the two always-on sinks) or `TPE_SSL_ALERT_WEBHOOK_URL=<set>`.
+
+# 5. Clean up the smoke unit.
+sudo systemctl reset-failed tpe-ssl-alert-smoke.service 2>/dev/null || true
+```
+
+Also verify Netdata is actually watching the journal priority band:
+
+```sh
+# On tpe-px1 — list the Netdata collectors picking up systemd-journal.
+sudo find /etc/netdata/go.d/ -name 'systemd*.conf' 2>/dev/null
+# expected: either a config exists and is enabled, OR the operator has
+# wired Netdata to a different sink (noted in writing). If neither is
+# true, document this gap in the change ticket before go-live — the
+# webhook sink or a mail hook via /etc/systemd/system/tpe-ssl-alert@.service.d/
+# must then be the primary alert path.
+```
+
+### Step 4 — Watch ModSecurity audit log for real traffic patterns
+
+Keep the DetectionOnly watch running continuously once the gate below
+passes and traffic flips. See `tpe-ssl-stack/docs/RUNBOOK.md` for the
+daily-ops version. The one-time run above (Step 3d) is for proving
+specific request shapes do not trip blocking rules; the ongoing watch
+is for shapes the request battery did not cover.
 
 ### Step 5 — DNS-flip gate — safe to point DNS when all of the following are true
 
 Only remove the Cloudflare holding-page intercept once every item below
-is a YES.
+is a YES. Keep the holding page active until every item passes.
 
 - [ ] `/etc/letsencrypt/live/mugfulmuse.com/fullchain.pem` exists and is not expired (Step 3).
 - [ ] `tpe-ssl-renew.timer` and `tpe-ssl-monitor.timer` are both `active` (Step 3).
 - [ ] `nginx -T` lists `server_name mugfulmuse.com` twice (:80 + :443) and `modsecurity on;` once (Step 3).
 - [ ] `nginx -t` passes.
 - [ ] `monitor-expiry.sh` exit 0.
+- [ ] `tpe-ssl-reload-test.service` completes with `result=success` under production hardening (Step 3).
+- [ ] `tpe-ssl-renew.service` manual start completes with `result=success` (Step 3).
 - [ ] `certbot renew --dry-run` reports "Congratulations" (Step 3).
-- [ ] `scripts/reload-nginx.sh` exits 0 on a manual invocation (Step 3).
-- [ ] Loopback `curl --resolve mugfulmuse.com:443:127.0.0.1` returns 200 (or expected 301 locale redirect) with `server=nginx` (Step 3b).
-- [ ] Mesh probe from tpe-px1 to 100.64.0.2 returns the same code (Step 3b).
-- [ ] 60 minutes of `modsec_audit.log` observation show either no entries or only expected IDs you can enumerate (Step 4).
+- [ ] CF-to-origin signal: at least one request from a documented CF IP range appears in `/var/log/nginx/mugfulmuse.com.access.log` with `Server: nginx` on the response (Step 3b, Signal 1).
+- [ ] CF dashboard origin diagnostic returns 200/301 against the apex (Step 3b, Signal 2).
+- [ ] `openssl s_client -servername mugfulmuse.com -connect 100.64.0.2:443` returns the self-signed `CN=tpe.internal` cert; SNI-mismatch probe returns a different body (Step 3c).
+- [ ] Mesh access log on tpe-px1-rmt1 shows `Host: mugfulmuse.com` from `100.64.0.1` on a loopback-driven request (Step 3c).
+- [ ] All 7 representative storefront requests in Step 3d return expected codes AND no ModSec rule in the audit log for those requests would have blocked (anomaly score contribution < 5 OR covered by `exclusions.conf`).
+- [ ] `tpe-ssl-alert` smoke test lands in journald CRIT, in `/var/log/tpe-ssl-alerts.log`, and (if configured) in the webhook target (Step 3e).
+- [ ] Netdata picks up journald CRIT, OR the webhook is set, OR an alternative alert sink is documented in writing (Step 3e).
 
 ### Step 6 — Flip Cloudflare and remove the holding page
 
@@ -939,23 +1180,49 @@ sudo rm -rf /opt/stacks/tpe-ssl-stack
 # sudo rm -f /var/log/tpe-ssl-alerts.log /var/log/nginx/modsec_audit.log
 ```
 
-Then, from the operator workstation:
+Then, from the operator workstation. Revert ONLY the specific commits
+that introduced this go-live wire-up — not a broad `3b15381..HEAD`
+range, which would also catch any unrelated commits landed since.
+Confirm the identified SHAs still match before running `git revert`:
 
 ```sh
-# 8. Revert the infrastructure commits and the superproject pointer.
 cd /Users/falcon9/Documents/repos-inprogress/tpe-omega/infrastructure
-git revert --no-edit 3b15381..HEAD
-git push origin main
+git log --oneline --grep='tpe_ssl_stack\|mugfulmuse.com public ingress\|v0.1.1 pin\|v0.1.2 pin' main
+# expected: three commits identified by subject —
+#   <sha>  tpe_ssl_stack v0.1.2 pin + runbook verification corrections
+#   <sha>  tpe-ssl-stack v0.1.1 pin + ModSecurity + runbook corrections
+#   <sha>  tpe_ssl_stack role + mugfulmuse.com public ingress (Option B)
+# Capture the three SHAs — they are the ONLY commits to revert.
+```
 
+Then revert each by SHA, newest first (so each revert applies against
+the state the next one expects):
+
+```sh
+# Substitute the three SHAs from the git log above. Example form:
+cd /Users/falcon9/Documents/repos-inprogress/tpe-omega/infrastructure
+git revert --no-edit <v0.1.2-pin-sha>
+git revert --no-edit <v0.1.1-pin-sha>
+git revert --no-edit <mugfulmuse-ingress-sha>
+# If any revert fails with a conflict, resolve it against the OLD side
+# (the pre-go-live state) and `git revert --continue`. Do NOT skip or
+# abort — a half-reverted state is worse than either end.
+git push origin main
+```
+
+Bump the superproject pointer to the reverted infrastructure HEAD:
+
+```sh
 cd /Users/falcon9/Documents/repos-inprogress/tpe-omega
 git add infrastructure
-git -c user.name="$(git log -1 --format=%an)" -c user.email="$(git log -1 --format=%ae)" \
+git -c user.name="$(git log -1 --format=%an)" \
+    -c user.email="$(git log -1 --format=%ae)" \
     commit -m "opstate: revert infrastructure — rollback tpe_ssl_stack bring-up"
 git push origin main
 ```
 
 **The git revert alone does not reverse the host state.** Steps 1–7
-must have run first; step 8 is what prevents the next scheduled or
+must have run first; this step is what prevents the next scheduled or
 manual `make deploy` from re-rendering the reverted state onto the host.
 
 ### 6.5 Container-level rollback (storefront or WordPress regression)

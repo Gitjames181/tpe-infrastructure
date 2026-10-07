@@ -52,3 +52,13 @@ tpe_ssl_cloudflare_ini_tmp: "/root/.tpe-ssl-cloudflare.ini.tmp"
 # preflight warns on nginx not being ready. Set in host_vars for a staged
 # bring-up, flip back once ready.
 tpe_ssl_skip_bootstrap: false
+
+# Alert webhook (optional). If set, scripts/alert.sh in the stack POSTs a
+# JSON {text:"..."} body to this URL on any tpe-ssl-renew.service or
+# tpe-ssl-monitor.service failure. Slack / Discord / Mattermost /
+# generic incoming webhook shape. Leave empty to rely on the two
+# always-on sinks: journald priority=user.crit (Netdata picks up) and
+# /var/log/tpe-ssl-alerts.log. If the operator stores the URL in SOPS
+# as vault_tpe_ssl_alert_webhook_url, override here with
+#   tpe_ssl_alert_webhook_url: "{{ vault_tpe_ssl_alert_webhook_url }}"
+tpe_ssl_alert_webhook_url: ""
