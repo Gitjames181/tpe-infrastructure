@@ -133,10 +133,13 @@
     name: "WAL-G MySQL daily base backup"
     hour: "4"
     minute: "0"
+    # Use POSIX `.` not bash `source`: cron's SHELL is /bin/sh (dash on Debian),
+    # which has no `source`. See INC-2026-10-07-22. Also redirect the whole chain
+    # with `{ ... ; } >>log 2>&1` so an early failure (env-file missing, etc.) is
+    # captured instead of silently going to root's local mail.
     job: >
-      set -a && source /etc/walg/walg-mysql.env && set +a &&
-      wal-g-mysql backup-push
-      >> /var/log/walg-mysql-backup.log 2>&1
+      { set -a && . /etc/walg/walg-mysql.env && set +a &&
+      wal-g-mysql backup-push ; } >> /var/log/walg-mysql-backup.log 2>&1
 
 - name: Deploy MySQL retention cleanup cron job
   cron:
@@ -145,10 +148,10 @@
     minute: "0"
     # retain FULL 7: logical dumps are standalone (no delta chain), so this is
     # exactly 7 independent daily dumps = a true 7-day window.
+    # POSIX `.` + whole-chain redirect, see INC-2026-10-07-22.
     job: >
-      set -a && source /etc/walg/walg-mysql.env && set +a &&
-      wal-g-mysql delete retain FULL 7 --confirm
-      >> /var/log/walg-mysql-cleanup.log 2>&1
+      { set -a && . /etc/walg/walg-mysql.env && set +a &&
+      wal-g-mysql delete retain FULL 7 --confirm ; } >> /var/log/walg-mysql-cleanup.log 2>&1
 
 - name: Deploy MySQL binlog archiving cron job (DISABLED — binlog PITR not wired)
   # Correct subcommand is `binlog-push` (not `wal-push`), but it reads binlogs by
@@ -156,14 +159,14 @@
   # path (/opt/mysql/data/binlog.*). Until that mismatch is resolved this cron
   # would fail every 5 min, so it is deployed DISABLED. RPO stays at the daily
   # base backup. Re-enable once the path mismatch is fixed (procedure doc §3).
+  # POSIX `.` + whole-chain redirect, see INC-2026-10-07-22.
   cron:
     name: "WAL-G MySQL binlog push"
     minute: "*/5"
     disabled: true
     job: >
-      set -a && source /etc/walg/walg-mysql.env && set +a &&
-      wal-g-mysql binlog-push
-      >> /var/log/walg-mysql-binlog.log 2>&1
+      { set -a && . /etc/walg/walg-mysql.env && set +a &&
+      wal-g-mysql binlog-push ; } >> /var/log/walg-mysql-binlog.log 2>&1
 
 # -----------------------------------------------------------------------------
 # Log rotation — the WAL-G crons append (`>>`) to /var/log/walg-*.log forever

@@ -110,6 +110,10 @@ Control server is `headscale.thrillingpursuit.org`.
 | `archive_command` / `wal-g wal-push` fails; WAL never recycles | [INC-2026-09-24-20](#inc-2026-09-24-20) |
 | `wal-g: command not found` / `sh: /usr/local/bin/wal-g: not found` / exit 127 (file exists) | [INC-2026-09-24-20](#inc-2026-09-24-20) |
 | `walg-runner` / `base-backup.sh` container `Exited (127)` | [INC-2026-09-24-20](#inc-2026-09-24-20) |
+| `wal-g-mysql backup-list` shows no new entries for days while cron fires daily | [INC-2026-10-07-22](#inc-2026-10-07-22) |
+| `/var/log/walg-mysql-backup.log` does not exist on tpe-dbx1 but the crontab line is present | [INC-2026-10-07-22](#inc-2026-10-07-22) |
+| `syslog` shows `CRON[...]: (root) CMD (set -a && source ...)` dispatched but no walg output anywhere | [INC-2026-10-07-22](#inc-2026-10-07-22) |
+| `/bin/sh: 1: source: not found` from a cron body that uses `source` to load an env file | [INC-2026-10-07-22](#inc-2026-10-07-22) |
 
 ---
 
@@ -2110,6 +2114,233 @@ Permanent fix in a follow-up: either surface the flash on the login pages, or re
 
 ---
 
+## INC-2026-10-07-22
+
+### `wal-g-mysql` has not run since 2026-09-24 — the cron body uses bash `source` under `/bin/sh`, which is dash
+
+- **Status:** **RESOLVED 2026-10-07** — role fix pushed (`ansible/roles/walg/tasks/main.yml`), live
+  crontab on tpe-dbx1 rewritten to match, and catch-up base backup `stream_20261007T210803Z` landed
+  in S3 (87.5 MB uncompressed → 38 MB brotli, 6 s, exit 0). `/var/log/walg-mysql-backup.log` now
+  exists and is populated for the first time. See *Resolution* below. The ansible change is in the
+  working tree and **not yet committed**; redeploying the role on top is a no-op convergence.
+- **Severity:** **High** — MySQL went **13 days** (2026-09-24 → 2026-10-07) with no new base backup
+  on tpe-dbx1 while the daily cron silently no-op'd. During that window the recovery-point objective
+  for every MySQL schema (`cells` — Pydio Cells's catalog / workspaces / users / ACLs; `mkt_crm`;
+  `web_stats`; `p202_track`; `sys`) was a dump from 2026-09-24. MySQL binlog PITR is still
+  commented out ([INC-2026-09-24-20](#inc-2026-09-24-20) OPEN items), so there was no finer-grained
+  recovery to fall back on either. Risk window is now closed; the binlog gap is separate.
+- **Discovered:** 2026-10-07, during a routine health confirmation of tpe-dbx1 + WAL-G.
+- **Latent since:** 2026-09-25, when the walg role was reconciled into Ansible (change-record row
+  `2026-09-25 uncommitted`). The hand-run MySQL backups on 2026-09-24 are what the archive still
+  shows.
+- **Hosts:** tpe-dbx1.
+
+#### Scope — what IS healthy
+
+Recorded first because the fault presents inside an otherwise green host, which is the whole
+reason it stayed hidden.
+
+| Check | Result |
+|---|---|
+| `uptime` | 71 days, load 0.33 |
+| `df -h /` (data moved to root disk on 2026-09-25, see INC-2026-09-24-20) | 22% used (16G/75G) |
+| `postgres` container (Debian image, per the 2026-09-24 fix) | `Up 12 days (healthy)` |
+| `mysql` container | `Up 12 days (healthy)` |
+| `pg_stat_archiver` | `archived_count=3732`, `failed_count=1` (last fail `2026-09-24 23:56` — the original incident), `last_archived_wal=000000010000005400000040` at `2026-10-07 20:55` — minutes-fresh |
+| `pg_wal` size | **81 MB** (well under the 2 GB alarm from the baseline) |
+| `pg_wal/archive_status` | 2 `.done`, **0 `.ready`** — no backlog |
+| `wal-g backup-list` (Postgres) | 8 base backups, 2026-09-30 → **2026-10-07 02:00**, delta chain intact; the weekly-full / daily-delta pattern the procedure specifies |
+
+Postgres WAL-G is behaving exactly as [`docs/procedures/wal-g-backups.md`](docs/procedures/wal-g-backups.md)
+describes. The entry below is only about the MySQL half.
+
+#### What was observed
+
+```
+$ wal-g-mysql backup-list
+backup_name              modified              wal_file_name            storage_name
+stream_20260924T222103Z  2026-09-24T22:21:14Z  ZZZZZZZZZZZZZZZZZZZZZZZZ default
+stream_20260924T230229Z  2026-09-24T23:02:36Z  ZZZZZZZZZZZZZZZZZZZZZZZZ default
+```
+
+Two entries, both from the 2026-09-24 recovery session, nothing since. `/var/log/walg-mysql-backup.log`
+**does not exist** on tpe-dbx1 — the shell redirect `>> …log 2>&1` creates the file on first write,
+so a missing log means the command was never written to even once. Meanwhile syslog shows the cron
+*dispatching* every day at 04:00 and 05:00:
+
+```
+2026-10-07T04:00:01 tpe-dbx1 CRON[311720]: (root) CMD (set -a && source /etc/walg/walg-mysql.env
+                                                        && set +a && wal-g-mysql backup-push
+                                                        >> /var/log/walg-mysql-backup.log 2>&1)
+```
+
+CRON logged the dispatch; nothing produced output on disk.
+
+#### Root cause
+
+cron's default shell is **`/bin/sh`**, which on Debian is **dash**. The cron body uses
+`source /etc/walg/walg-mysql.env` to load the env file. **`source` is a bash builtin; dash does not
+have it**, and the POSIX equivalent is `.` (dot). Proved on the host:
+
+```
+$ /bin/sh -c 'source /etc/walg/walg-mysql.env'
+/bin/sh: 1: source: not found
+$ /bin/sh -c 'set -a && . /etc/walg/walg-mysql.env && set +a && echo "$WALG_S3_PREFIX"'
+s3://tpe-ent-dbbackup-prod/mysql
+```
+
+`source` returns 127, `&&` short-circuits, `wal-g-mysql backup-push` **never runs**. The 127 goes
+to cron's default stderr (root's local mail); `/var/mail/root` does not exist on this host, so
+the stderr was discarded. The `>> /var/log/walg-mysql-backup.log 2>&1` redirect is attached only
+to `wal-g-mysql backup-push`, not to the whole `&&` chain, so it never caught the `source` error
+either.
+
+The same construct is used for all three MySQL walg crons — `backup-push`, `delete retain FULL 7`,
+`binlog-push` — in [`ansible/roles/walg/tasks/main.yml`](ansible/roles/walg/tasks/main.yml) at
+lines 137, 149, 165. The *live* crontab matches the role, so this is a repo-source defect, not
+host drift: redeploying the role as-is would reproduce the fault anywhere.
+
+The Postgres crons are unaffected because they do not use `source` — they are simple
+`docker exec postgres wal-g backup-push …` lines, which is why Postgres is green.
+
+#### Why it was not detected sooner
+
+Three independent reasons, each of which alone would have been enough:
+
+- **The error went nowhere observable.** `source: not found` was dash's stderr, which cron mails
+  to root. `/var/mail/root` is absent on tpe-dbx1 → silently discarded. Nothing in `/var/log/`,
+  nothing in a monitored channel.
+- **The redirect looks like it should catch everything, and does not.**
+  `… && wal-g-mysql backup-push >> /var/log/walg-mysql-backup.log 2>&1` reads at a glance as
+  redirecting the whole chain; it redirects only the final command. The absence of a log file is
+  the *direct* evidence that command never executed, but "the log is missing" was not a signal
+  anybody was watching for.
+- **The procedure's own monitoring is not wired.** [`docs/procedures/wal-g-backups.md` §7](docs/procedures/wal-g-backups.md)
+  mandates an alert "if the newest `wal-g backup-list` / `wal-g-mysql backup-list` entry is older
+  than ~2 days." That alert does not exist yet. With Postgres passing, the whole walg
+  subsystem reported green on the one external signal there is (`pg_stat_archiver`).
+
+This has the same shape as the original [INC-2026-09-24-20](#inc-2026-09-24-20): a wal-g that
+fails to execute looks indistinguishable from a wal-g that is working. There it was glibc-vs-musl
+in the Alpine Postgres container; here it is bash-vs-dash in the host cron shell. The lesson from
+that entry — *presence proves nothing; execution does* — generalises to the shell interpreter,
+not just the libc.
+
+#### Resolution (2026-10-07, 21:05–21:08 UTC)
+
+Two fixes, applied in the order below so the live host and the repo converge rather than diverge.
+Both go further than the one-character minimum discussed before measurement — they also change
+the redirect idiom, for a reason that only became visible once the fault was traced end to end.
+
+1. **Role patched** (`ansible/roles/walg/tasks/main.yml`, three cron tasks: `backup-push`,
+   `delete retain FULL 7`, disabled `binlog-push`). Each `source` is now `.` — POSIX, dash-safe
+   — **and** the whole `&&` chain is wrapped in `{ … ; } >> …log 2>&1` so a failure anywhere in
+   the chain lands in the log. Under the previous form the redirect bound only to the last
+   command, which is why dash's `source: not found` went to root's local mail (which doesn't
+   exist) and left no on-disk trail. The `.` fix alone would re-enable the backup; the braces
+   fix is what makes any future chain failure *loud* instead of silent, which is the lesson
+   from the original 2026-09-24 incident applied one layer up. Alternative considered —
+   `SHELL=/bin/bash` at the top of the crontab — rejected: it would make the specific crons
+   work by widening the shell contract for every cron on the host, which is a worse trade.
+
+2. **Live crontab rewritten in place** on tpe-dbx1, with the previous version preserved at
+   `/root/crontab.bak-20261007T210547Z-pre-inc2026-10-07-22`. The three MySQL walg lines now
+   read:
+
+   ```
+   0 4 * * * { set -a && . /etc/walg/walg-mysql.env && set +a && wal-g-mysql backup-push ; } >> /var/log/walg-mysql-backup.log 2>&1
+   0 5 * * * { set -a && . /etc/walg/walg-mysql.env && set +a && wal-g-mysql delete retain FULL 7 --confirm ; } >> /var/log/walg-mysql-cleanup.log 2>&1
+   #*/5 * * * * { … binlog-push … }   # intentionally commented out — INC-2026-09-24-20 OPEN items
+   ```
+
+   Both active bodies pass `/bin/sh -n` (dash parse-check).
+
+3. **Catch-up `backup-push` run by hand** at 2026-10-07T21:08:03Z, 6 seconds to completion:
+
+   ```
+   INFO: 2026/10/07 21:08:09 FILE PATH: stream_20261007T210803Z/stream.br
+   Backup sentinel: {"StartLocalTime":"2026-10-07T21:08:03.834Z","StopLocalTime":"...09.953Z",
+                     "UncompressedSize":87507332,"CompressedSize":38061319,"Hostname":"tpe-dbx1",
+                     "ServerVersion":"8.4.11", ...}
+   ```
+
+   `wal-g-mysql backup-list` now shows three entries:
+
+   ```
+   stream_20260924T222103Z  2026-09-24T22:21:14Z  (operator-run during the original incident)
+   stream_20260924T230229Z  2026-09-24T23:02:36Z  (operator-run during the original incident)
+   stream_20261007T210803Z  2026-10-07T21:08:09Z  (catch-up, this incident)
+   ```
+
+   `/var/log/walg-mysql-backup.log` exists and is populated for the first time. From here, the
+   normal 04:00 UTC cron drives rotation and `retain FULL 7` prunes anything older than 7 days.
+
+4. **Postgres half verified unaffected** throughout. `pg_stat_archiver.failed_count` stayed at 1
+   (the historical 2026-09-24 23:56 entry); `last_archived_wal` kept advancing on the ~5-minute
+   cadence (`archive_timeout=300`); eight base backups from 2026-09-30 → 2026-10-07 remain intact.
+
+#### What now prevents recurrence
+
+- **[RESOLVED — repo]** `source` is gone from the walg role. There are no other `source`
+  invocations under `ansible/`; grep is clean. The role is now the authoritative, dash-safe
+  definition — the live crontab reconciles cleanly, so [INC-2026-09-10-07](#inc-2026-09-10-07)'s
+  revert-on-deploy trap stays closed.
+- **[RESOLVED — repo]** The `{ … ; }` whole-chain redirect idiom means a future env-file rename,
+  permission flip, or `wal-g-mysql` upgrade regression writes to `/var/log/walg-mysql-backup.log`
+  rather than to a mail spool nobody reads. "The log file is missing" is now a sufficient signal
+  for "the cron did not run," because the first `>>` writes to a file that did not exist.
+- **[OPEN — monitoring]** [`docs/procedures/wal-g-backups.md` §7](docs/procedures/wal-g-backups.md)'s
+  "alert if newest `wal-g-mysql backup-list` entry is older than ~2 days" is still not wired. That
+  alert is what should have caught *this* incident on 2026-09-26, not thirteen days later. Carried
+  as a follow-up — same shape as the Postgres WAL/`failed_count` alerts in the same procedure
+  section.
+- **[OPEN — process]** Not expanded in this entry: the `binlog-push` path mismatch and `my.cnf`
+  not-loaded issue (both INC-2026-09-24-20 open items). Fixing them narrows RPO from "one day"
+  to "five minutes" but is strictly additive to this resolution.
+
+#### Triage commands (keep for the next time)
+
+```
+# Is wal-g-mysql actually running?
+ls -la /var/log/walg-mysql-backup.log      # should exist and have today's date
+grep walg-mysql /var/log/syslog | tail     # cron dispatches
+wal-g-mysql --version                      # binary is runnable at all (sanity)
+set -a && . /etc/walg/walg-mysql.env && set +a && wal-g-mysql backup-list   # newest entry < 2d old
+
+# Does cron's shell understand the body?
+grep '^SHELL' /etc/crontab                 # /bin/sh on Debian = dash
+/bin/sh -n -c '<the exact cron body as a string>'   # parse-check only, no execution
+```
+
+#### Triage commands
+
+```
+# Is wal-g-mysql actually running?
+ls -la /var/log/walg-mysql-backup.log      # should exist and have today's date
+grep walg-mysql /var/log/syslog | tail     # cron dispatches
+wal-g-mysql --version                      # binary is runnable at all (sanity)
+set -a && . /etc/walg/walg-mysql.env && set +a && wal-g-mysql backup-list   # newest entry < 2d old
+
+# Does cron's shell understand the body?
+grep '^SHELL' /etc/crontab                 # /bin/sh on Debian = dash
+/bin/sh -c '<the exact cron body as a string>'
+```
+
+#### Lesson
+
+**`source` is not portable.** In a cron body, in any `/bin/sh` script, or anywhere the shell is
+not pinned to bash, use `.`. The two are only interchangeable in bash; dash has one, not the
+other, and dash is the default `/bin/sh` on every Debian/Ubuntu system this fleet runs on. Grep
+for `source ` under `ansible/` before merging anything that writes a cron.
+
+**A missing log file is a loud signal — if anyone is listening for it.** Cron's redirect idiom
+creates the file on first write. "The log does not exist" means "the redirected command never
+ran" — which is exactly what you want to know when a cron body silently falls over earlier in
+the chain. Add that check to the walg procedure's §7 monitoring so a repeat of this does not
+need thirteen days and a routine check-in to surface.
+
+---
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -2180,6 +2411,7 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-09-24 | live host only (`/opt/postgres/compose.yml`, `/etc/walg/walg-container.env`) | INC-2026-09-24-20 *Resolution*: replaced the stopgap with a working WAL-G archiver — image `postgres:16` (Debian), `archive_command='wal-g wal-push %p'`, CA bundle mounted, `walg-container.env` (socket `PGHOST` + `PGDATABASE`), data volume `chown 999`. Continuous WAL shipping verified (`failed_count=0`); initial base backup `base_0000000100000045000000C6` confirmed in S3. Reconciled into Ansible the next day (next row). |
 | 2026-09-25 | **uncommitted** (`ansible/roles/postgres/`, `ansible/roles/walg/`, `ansible/playbooks/tpe-dbx1.yml`) | INC-2026-09-24-20 follow-up: reconciled the Ansible templates to the live working config (Debian `postgres:16`, CA bundle mount, `archive_timeout=300`, `/opt/postgres/data` bind, IPv6 off, container env_file/socket `PGHOST`); set retention `retain FULL 2` (PG) / `FULL 7` (MySQL); removed dead `walg.env.j2`; fixed role order (`walg`→`postgres`/`mysql`); added `ALTER ROLE` password-reconcile task; disabled the MySQL binlog cron. Syntax-check passes. Also migrated DB data back off the 300 GB Hetzner Cloud Volume onto the root disk (`/opt/postgres/data` on `/dev/sda1`); cloud volume `scsi-0HC_Volume_106859612` OS-detached, pending console deletion. |
 | 2026-10-05 | repo only (`ansible/roles/custom_nginx/tasks/main.yml`) | INC-2026-10-05-21: `custom_nginx` role now writes `subjectAltName=DNS:tpe.internal,DNS:*.tpe` on the internal self-signed cert and includes a detect+delete step that forces regeneration on hosts still carrying a pre-SAN cert (tpe-px1). Not yet applied to the live hosts — rotation reloads nginx on tpe-px1 and tpe-px1-rmt1 and invalidates operator-laptop trust of the old root, pending approval. |
+| 2026-10-07 | live host + **uncommitted** (`ansible/roles/walg/tasks/main.yml`) | INC-2026-10-07-22: during a routine tpe-dbx1 health check, `wal-g-mysql backup-list` showed its newest base backup was 2026-09-24 — 13 days stale — while the daily crons at 04:00/05:00 UTC had been dispatching unmodified. Root cause: three cron bodies in the walg role used bash `source` under cron's `/bin/sh` (dash on Debian), which returned 127 before `wal-g-mysql` ever ran; the error went to root's non-existent local mail, and the `>> …log 2>&1` redirect only covered the final command in the `&&` chain. **Resolved same day:** role patched (`source` → `.`, whole-chain `{ … ; }` redirect so future failures surface in the log, not the mail spool); live crontab on tpe-dbx1 rewritten in place to match (previous version preserved at `/root/crontab.bak-20261007T210547Z-pre-inc2026-10-07-22`); catch-up base backup `stream_20261007T210803Z` landed in S3 at 21:08 UTC (87.5 MB → 38 MB brotli, 6 s). Both active cron bodies pass `/bin/sh -n`. Postgres half remained healthy throughout. Still OPEN: wiring the procedure §7 "newest backup > 2 d" alert; the binlog-push path mismatch and `my.cnf` not-loaded items (both inherited INC-2026-09-24-20). |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.
