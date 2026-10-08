@@ -144,6 +144,63 @@ server {
         return 404;
     }
 
+{% if item.shutter | default(false) | bool %}
+    # ── MAINTENANCE SHUTTER (TEMPORARY ENFORCEMENT OVERRIDE) ────────────
+    # host_vars tpe_public_tenants[*].shutter is TRUE for {{ item.apex }}.
+    # Every request on 0.0.0.0:443 returns 503 Service Unavailable with
+    # Retry-After. This is a BAND-AID; the durable fence is the
+    # §6A.4 managed_settings contract in woointegration, which the
+    # storefront middleware does not yet consume. See
+    # applications/woointegration/app/Support/Commerce/StorefrontMode.php
+    # and the §20 unresolved-bindings register.
+    #
+    # Rules of engagement for this override:
+    # 1. managed_settings row for module=shutter stays `state=pending`
+    #    until the storefront acknowledges the revision. This nginx
+    #    override does NOT mark it applied — the audit truth is still
+    #    "operator desired maintenance, enforcement not yet acknowledged
+    #    by the storefront".
+    # 2. CF edge is told not to cache the 503 (cache-control: no-store).
+    #    Without this, a 503 would stick on CF cache servers for ~5s
+    #    even after the shutter flips OFF.
+    # 3. ACME HTTP-01 fallback MUST survive maintenance — the port-80
+    #    `/.well-known/acme-challenge/` location is unaffected (above),
+    #    and we re-add a 443-side webroot location below as belt-and-
+    #    braces for operators who manually trigger HTTP-01 while the
+    #    shutter is up.
+    # 4. The upstream `proxy_pass` block is dropped entirely while the
+    #    shutter is on. No request should reach the storefront or the
+    #    mesh — the whole point of the override is to be independent of
+    #    them.
+    #
+    # Rollback: `shutter: false` in host_vars/tpe-px1.yml →
+    # `ansible-playbook playbooks/tpe-px1.yml --tags custom_nginx
+    #  --limit tpe-px1`. ~5 seconds to full open.
+
+    # ACME HTTP-01 fallback — kept open even during maintenance so an
+    # emergency re-issue (DNS-01 broke, CF token revoked, etc.) still
+    # has a path.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    # Cloudflare: do not cache 503s. Without these, CF edge may hold the
+    # shutter response in cache after the operator reopens, serving stale
+    # 503s to visitors for up to the default CF retry interval.
+    add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+    add_header Pragma "no-cache" always;
+    add_header CDN-Cache-Control "no-store" always;
+
+    location / {
+        add_header Retry-After "{{ item.shutter_retry_after | default(3600) | int }}" always;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        add_header Content-Type "text/plain; charset=utf-8" always;
+        return 503 "{{ item.apex }} is undergoing scheduled maintenance. We will be back shortly.\n";
+    }
+}
+{% else %}
     # Every request proxied over the tailnet to {{ item.upstream }}. The
     # upstream TLS handshake uses the shared internal self-signed cert
     # (CN=tpe.internal) — we deliberately do not verify it. The hop is
@@ -176,3 +233,4 @@ server {
         proxy_send_timeout 60s;
     }
 }
+{% endif %}

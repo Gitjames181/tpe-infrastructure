@@ -43,3 +43,17 @@ tpe_public_tenants:
     # Mesh backend — compute host's host-nginx on 100.64.0.2 serves the
     # self-signed CN=tpe.internal cert; our hop uses proxy_ssl_verify off.
     upstream: "https://100.64.0.2"
+    # ── Maintenance shutter (TEMPORARY ENFORCEMENT OVERRIDE) ─────────────
+    # true  → public vhost returns 503 Service Unavailable + Retry-After
+    #         for every path except /.well-known/acme-challenge/.
+    # false → normal proxy to {{ upstream }} (the storefront).
+    #
+    # This is a BAND-AID until the §6A.4 storefront integration lands.
+    # The durable fence is `managed_settings` (module=shutter) in the
+    # woointegration tenant DB, dispatched via the `set-storefront-mode`
+    # operation. The storefront middleware does not yet consume that
+    # contract — see §20 unresolved-bindings register. Toggling this
+    # flag does NOT mark managed_settings.state=applied; that transition
+    # only happens when the storefront acknowledges the revision.
+    shutter: false
+    shutter_retry_after: 3600
