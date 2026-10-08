@@ -55,5 +55,5 @@ tpe_public_tenants:
     # contract — see §20 unresolved-bindings register. Toggling this
     # flag does NOT mark managed_settings.state=applied; that transition
     # only happens when the storefront acknowledges the revision.
-    shutter: false
+    shutter: true   # ← ACTIVE 2026-10-08 — maintenance override pending storefront integration
     shutter_retry_after: 3600
