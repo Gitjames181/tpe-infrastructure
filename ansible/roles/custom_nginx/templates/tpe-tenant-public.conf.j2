@@ -63,9 +63,13 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/{{ item.apex }}/privkey.pem;
     ssl_trusted_certificate /etc/letsencrypt/live/{{ item.apex }}/chain.pem;
 
-    # OCSP stapling: on here because the LE cert has a real responder.
-    ssl_stapling on;
-    ssl_stapling_verify on;
+    # OCSP stapling: deliberately NOT enabled. Let's Encrypt's YE2 shortlived
+    # issuer chain (rotated into use mid-2026) omits the OCSP responder URL
+    # from the leaf certificate, so `ssl_stapling on` is a no-op that emits
+    # a `[warn]` on every `nginx -t`. See LE's "ending OCSP responder service"
+    # announcement; CRLs are the forward path. Re-enable only if a future
+    # LE chain reinstates the responder URL AND the operational value is
+    # still worth it.
 
     access_log /var/log/nginx/{{ item.apex }}.access.log;
     error_log  /var/log/nginx/{{ item.apex }}.error.log;
@@ -120,6 +124,23 @@ server {
     # tpe-px1.conf.j2.
     location = /wp-login.php {
         limit_req zone=tpe_login burst=3 nodelay;
+        return 404;
+    }
+
+    # WordPress admin — short-circuit before the request reaches Next.js.
+    # `^~` prefix match (stronger than regex) catches /wp-admin, /wp-admin/,
+    # /wp-admin/anything. Without this, /wp-admin/ hits a Next.js trailing-
+    # slash normaliser that 308-redirects to /wp-admin, which then 500s on
+    # some middleware code paths. Clean 404 is the right scanner response —
+    # WordPress admin is served only over the tailnet on wp.tpe.
+    location ^~ /wp-admin {
+        return 404;
+    }
+
+    # XML-RPC — WordPress uses this for pingbacks and remote publishing; we
+    # expose neither on the public origin. Next.js 500s on this path on some
+    # proxy code paths; clean 404 is correct.
+    location = /xmlrpc.php {
         return 404;
     }
 

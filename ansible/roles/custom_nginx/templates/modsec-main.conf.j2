@@ -42,7 +42,20 @@ SecAuditEngine RelevantOnly
 # one rule — anomaly-scoring rules match constantly in DetectionOnly, so
 # this still produces plenty of signal without logging every request.
 SecAuditLogRelevantStatus "^(?:5|4(?!04))"
-SecAuditLogParts ABIJDEFHZ
+# Parts: ABIJDHZ (dropped E and F from the previous ABIJDEFHZ).
+#   A — audit header (timestamp, unique ID)
+#   B — request headers
+#   I — compact request body (text or multipart-form metadata)
+#   J — multipart upload file info
+#   D — intermediate response headers (reserved; ModSec may populate later)
+#   H — audit trailer — the rule-match detail (ruleId, severity, score)
+#   Z — terminator
+# E (intermediate response body) is OUT: Next.js and WordPress responses
+# are gzip-encoded, which drops 0x8b magic bytes into the log and makes
+# any UTF-8 reader (Python json.load, awk, grep -P) choke mid-stream.
+# F (final response headers) is OUT: not useful for rule-match analysis
+# and doubles the per-entry size on 200 responses.
+SecAuditLogParts ABIJDHZ
 SecAuditLogType Serial
 SecAuditLog {{ custom_nginx_modsec_audit_log }}
 SecAuditLogFormat JSON
