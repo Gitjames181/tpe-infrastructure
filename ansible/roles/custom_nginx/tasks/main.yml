@@ -277,7 +277,22 @@
     mode: '0755'
   when: inventory_hostname in groups['control']
 
-- name: Deploy bootstrap nginx config for ACME (control plane)
+# ── Bootstrap gate ──────────────────────────────────────────────────────────
+# The bootstrap sequence (deploy bootstrap conf → remove conflicts →
+# nginx -t → reload → certbot HTTP-01 for aux domains) was designed for
+# TRUE first install. On re-run after real tenants exist in conf.d/, the
+# intermediate nginx -t step fires against the full conf.d/ tree and can
+# fail if any tenant vhost references primitives (rate-limit zones, maps)
+# declared in files that aren't deployed until later in this same role.
+# Gate the bootstrap tasks on aux-domain cert absence: if that cert
+# already exists, bootstrap has already run and this host is past it.
+- name: Check whether bootstrap has already run (aux cert present?)
+  stat:
+    path: "/etc/letsencrypt/live/headscale.{{ base_domain }}/fullchain.pem"
+  register: _tpe_px1_bootstrap_done
+  when: inventory_hostname in groups['control']
+
+- name: Deploy bootstrap nginx config for ACME (control plane, first install only)
   template:
     src: tpe-px1-bootstrap.conf.j2
     dest: /etc/nginx/conf.d/tpe-px1-bootstrap.conf
@@ -285,27 +300,24 @@
   when:
     - inventory_hostname in groups['control']
     - not ansible_check_mode
+    - not (_tpe_px1_bootstrap_done.stat.exists | default(false))
 
-- name: Remove any conflicting default nginx configs
+- name: Remove any conflicting default nginx configs (first install only)
   file:
     path: "{{ item }}"
     state: absent
   loop:
     - /etc/nginx/conf.d/default.conf
     - /etc/nginx/sites-enabled/default
-    # NOTE (2026-10-08): /etc/nginx/conf.d/tpe-px1.conf is NOT listed here.
-    # The subsequent `Deploy full production nginx config` task re-renders
-    # tpe-px1.conf idempotently via `template:`, so pre-deleting it was
-    # redundant. Pre-deletion also broke a load-bearing invariant: when
-    # tpe-px1.conf is gone, its http-level `limit_req_zone tpe_login/...`
-    # declarations are gone with it, and any `limit_req zone=tpe_login`
-    # elsewhere in /etc/nginx/conf.d/*.conf (e.g. the public tenant
-    # vhost) fires `nginx -t` as "zero size shared memory zone", failing
-    # the bootstrap test. Keep the file, let template: overwrite.
-  when: inventory_hostname in groups['control']
+    # Deliberately does NOT include /etc/nginx/conf.d/tpe-px1.conf — see
+    # the comment on the matching 2026-10-08 change. The template: task
+    # below re-renders tpe-px1.conf idempotently.
+  when:
+    - inventory_hostname in groups['control']
+    - not (_tpe_px1_bootstrap_done.stat.exists | default(false))
   notify: Reload custom nginx
 
-- name: Test nginx config before reload (bootstrap)
+- name: Test nginx config before reload (bootstrap, first install only)
   shell: |
     if command -v nginx >/dev/null 2>&1; then
       nginx -t
@@ -316,14 +328,16 @@
   when:
     - inventory_hostname in groups['control']
     - not ansible_check_mode
+    - not (_tpe_px1_bootstrap_done.stat.exists | default(false))
 
-- name: Reload nginx for bootstrap config
+- name: Reload nginx for bootstrap config (first install only)
   service:
     name: "{{ custom_nginx_service_name }}"
     state: reloaded
   when:
     - inventory_hostname in groups['control']
     - not ansible_check_mode
+    - not (_tpe_px1_bootstrap_done.stat.exists | default(false))
 
 - name: Issue Let's Encrypt certificates for all aux domains
   command: >-
