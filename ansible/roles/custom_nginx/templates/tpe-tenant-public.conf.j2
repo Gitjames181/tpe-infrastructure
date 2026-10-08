@@ -108,9 +108,12 @@ server {
     # allowlist; the WP media library sets the ceiling on upload size.
     client_max_body_size 64m;
 
-{% if item.aliases %}
+{% if item.aliases and not (item.shutter | default(false) | bool) %}
     # Normalise aliases to the apex at the origin as well as at CF, so a
     # client typing an alias directly at the origin IP still gets normalised.
+    # Suppressed when the shutter is on: during maintenance, both apex and
+    # aliases return 503 DIRECTLY (one round-trip), rather than aliases
+    # 301-redirecting to the apex which then 503s.
 {% for alias in item.aliases %}
     if ($host = {{ alias }}) {
         return 301 https://{{ item.apex }}$request_uri;
