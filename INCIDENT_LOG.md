@@ -114,6 +114,10 @@ Control server is `headscale.thrillingpursuit.org`.
 | `/var/log/walg-mysql-backup.log` does not exist on tpe-dbx1 but the crontab line is present | [INC-2026-10-07-22](#inc-2026-10-07-22) |
 | `syslog` shows `CRON[...]: (root) CMD (set -a && source ...)` dispatched but no walg output anywhere | [INC-2026-10-07-22](#inc-2026-10-07-22) |
 | `/bin/sh: 1: source: not found` from a cron body that uses `source` to load an env file | [INC-2026-10-07-22](#inc-2026-10-07-22) |
+| Komodo renders the `ssl-stack` Stack as **down** while LE renewals + nginx reloads keep working | [INC-2026-10-09-23](#inc-2026-10-09-23) |
+| `komodo-core` logs `Failed to refresh Stack cache … did not find any Repo matching <24-hex>` every hour | [INC-2026-10-09-23](#inc-2026-10-09-23) |
+| A Komodo Stack is targeted at a server that does not run Periphery, and its state is perpetually stale | [INC-2026-10-09-23](#inc-2026-10-09-23) |
+| A Komodo Stack has zero containers reported *and* nothing is actually broken | [INC-2026-10-09-23](#inc-2026-10-09-23) — the stack is run-to-completion by design |
 
 ---
 
@@ -2341,6 +2345,155 @@ need thirteen days and a routine check-in to surface.
 
 ---
 
+## INC-2026-10-09-23
+
+### Komodo renders `ssl-stack` as down even though cert automation on tpe-px1 is healthy — orphaned Stack→Repo pointer compounded by a run-to-completion stack Komodo cannot represent
+
+- **Status:** **MITIGATED** — diagnosed and documented; the dangling Komodo resource still exists in
+  Core's Mongo but is harmless (it has no Periphery agent to act on it either way). Clearing it is a
+  one-off Komodo-UI delete pending operator confirmation (see *Fix* below). No cert, nginx, or
+  renewal behaviour on tpe-px1 is affected by that cleanup.
+- **Severity:** **Low** — false-positive signal only. The actual TLS automation (containerised
+  certbot run-to-completion, host systemd renew + monitor timers, nginx reload hook) is operating as
+  designed and both live LE certs are current (`mugfulmuse.com` → 2027-01-06, 88 d; `headscale.thrillingpursuit.org`
+  → 2027-01-03). Operator cost: the Komodo dashboard shows a persistent red tile for `ssl-stack`,
+  which is easy to misread as a renewal outage (the whole point of the incident log is to catch
+  that misread before someone starts rotating certs that do not need rotating).
+- **Discovered:** 2026-10-09, operator noticed Komodo marking `/opt/stacks/tpe-ssl-stack` down and
+  asked for a check.
+- **Latent since:** unknown — pre-dates the earliest `komodo-core` log retained in this session
+  (hourly WARN entries present at least across 2026-10-09 08:52 → 17:52 UTC, identical message
+  every refresh cycle).
+- **Hosts:** tpe-px1 (hosts the stack via Ansible; **does not** run Komodo Periphery);
+  tpe-px1-rmt1 (hosts `komodo-core`, which is the thing emitting the warning).
+
+#### Scope — what IS healthy on tpe-px1
+
+Recorded first because the fault is **only** a Komodo reporting artefact, and conflating it with a
+real cert outage would push an operator to force-rotate working certificates.
+
+| Check | Result |
+|---|---|
+| `/opt/stacks/tpe-ssl-stack` git state | tag `v0.1.3`, matches `tpe_ssl_stack_ref: "v0.1.3"` pinned in `ansible/inventory/host_vars/tpe-px1.yml` |
+| `systemctl list-timers tpe-ssl-*` | `tpe-ssl-renew.timer` active, next 2026-10-10 03:27 UTC (last ran 2026-10-09 04:04, exit 0); `tpe-ssl-monitor.timer` active, next 2026-10-10 06:38 UTC (last ran 2026-10-09 06:26, exit 0) |
+| `journalctl -u tpe-ssl-renew.service` (latest) | `Certificate not yet due for renewal` for both certs, `renew — no cert rotated; nginx not reloaded`, service `Deactivated successfully` |
+| `journalctl -u tpe-ssl-monitor.service` (latest) | `headscale.thrillingpursuit.org  86  OK  Jan  3 23:53:40 2027 GMT`; `mugfulmuse.com  88  OK  Jan  6 00:35:41 2027 GMT` |
+| `openssl x509 -enddate` on each LE live cert | `headscale.thrillingpursuit.org` → `Jan  3 23:53:40 2027 GMT`; `mugfulmuse.com` → `Jan  6 00:35:41 2027 GMT` |
+| `curl -I https://mugfulmuse.com/` (public, through Cloudflare) | `HTTP/2 503` with the maintenance body — the shutter from the 2026-10-07 commits, not a TLS fault; the TLS handshake itself completes against a Google Trust Services cert valid Sep 19 → Dec 18 2026 |
+| `docker compose ps` inside `/opt/stacks/tpe-ssl-stack` | zero containers — **by design** (see Root cause below) |
+
+#### What was observed
+
+Komodo UI shows the `ssl-stack` resource perpetually "down". `docker logs komodo-core` on
+tpe-px1-rmt1 produces one entry per hourly refresh cycle:
+
+```
+WARN core::resource::refresh: Failed to refresh Stack cache in refresh task
+    | Stack: ssl-stack
+    | did not find any Repo matching 6ac6ee35ba6e0b0498f5c381
+```
+
+The hex id is a Mongo `ObjectId` for a Komodo `Repo` resource that no longer exists in Core's
+`komodo-mongo`. Every hourly refresh of the `ssl-stack` Stack resource hits that broken foreign
+key, cannot resolve the stack's git backing, and leaves the dashboard tile in whatever "unknown"
+state Komodo renders as red.
+
+#### Root cause
+
+Two layered reasons, in combination:
+
+1. **Dangling Stack → Repo foreign key.** The `ssl-stack` Stack resource was created in Komodo
+   Core at some point and configured to resolve its compose source from a Komodo `Repo` resource
+   (id `6ac6ee35ba6e0b0498f5c381`). That Repo was subsequently deleted (operator action in Komodo
+   UI, not recorded in a sync) without unlinking or removing the Stack that referenced it. Komodo
+   Core has no referential integrity on `Stack.repo_id`, so the Stack survived with a now-invalid
+   pointer, and `core::resource::refresh` warns once per hour and marks state unresolvable.
+
+2. **The stack is run-to-completion — Komodo cannot represent it correctly even with the Repo
+   restored.** The ssl-stack's `docker-compose.yml` has one service, `certbot`, declared with
+   `profiles: ["tools"]` and `restart: "no"`. A plain `docker compose up` creates **zero**
+   containers; the actual renewal is driven by host-side systemd units (`tpe-ssl-renew.timer`,
+   `tpe-ssl-renew.service`) that run `docker compose run --rm certbot …` on their own schedule,
+   writing to the shared `/etc/letsencrypt` bind and firing the deploy hook (`reload-nginx.sh`).
+   Komodo's "stack is healthy = running-container-count > 0" heuristic therefore reports this
+   stack as down **permanently**, by construction. The stack's own `komodo/stack.toml` in
+   `Gitjames181/tpe-ssl-stack@v0.1.3` admits this inline:
+
+   > The stack has one service, `certbot`, under a `tools` profile so a plain `docker compose up`
+   > does nothing — Komodo should NOT issue `up` here. Instead point Komodo's "Deploy" action at
+   > `pull` so image refreshes still happen through the UI.
+
+   And flags that the adoption prerequisite is not yet met:
+
+   > Not currently wired: tpe-px1 does not yet run Komodo Periphery (only Core). The immediate
+   > deploy path is Ansible via `tpe-infrastructure/ansible/roles/tpe_ssl_stack`. When Periphery
+   > lands on the control node, point Komodo at this file and the ansible role becomes a no-op
+   > bootstrap for the systemd units.
+
+Together: Komodo is trying to track a stack whose server (`tpe-px1`) has no Periphery agent to
+report state from, pointing at a `Repo` id that was later deleted, for a stack whose expected
+healthy state is zero containers. Any one of those three alone would show the stack as not green.
+All three stacked produce a tile that cannot be made green by anything happening on the host.
+
+#### Why it was not caught sooner
+
+- The dashboard tile has (presumably) always been red since the Stack was adopted into Komodo —
+  operators learned to ignore it because the certs kept renewing. INCIDENT_LOG.md was the right
+  place to break that pattern, but no entry existed, so the symptom came up as "new" today.
+- The `komodo-core` WARN is emitted once an hour at `WARN`-level into a container stdout log that
+  is only read when someone goes looking. Komodo Core has no built-in alert channel for
+  broken-foreign-key refresh failures.
+- The role README (`roles/tpe_ssl_stack/README.md`) and the stack's own `komodo/stack.toml` both
+  note the Komodo adoption gap, but neither says "if you *do* register this Stack early, Komodo
+  will show it down forever." That footgun is now explicit here.
+
+#### Fix
+
+Two parts, in order. The first is the actual resolution; the second is the belt-and-braces that
+keeps a future operator from repeating the diagnosis.
+
+1. **Komodo-side cleanup (operator action, Komodo UI).** In Komodo Core → Resources → Stacks,
+   delete the `ssl-stack` resource. The host-side ssl automation on tpe-px1 is driven by the
+   `tpe_ssl_stack` Ansible role and by host systemd units — removing the Komodo resource has zero
+   effect on cert issuance, renewal, or nginx reloads. The hourly WARN in `komodo-core` logs will
+   stop with the next refresh cycle. **Do not** re-adopt the stack in Komodo until two
+   preconditions are met: (a) Komodo Periphery is installed on tpe-px1 (HOST_ACCESS §1.B is for
+   tpe-px1-rmt1 only; tpe-px1 adoption is a separate step), and (b) the Komodo stack adoption
+   procedure for a run-to-completion stack is documented — most likely by pointing the Deploy
+   action at `pull` only, as the stack's `komodo/stack.toml` instructs. Even then, expect the
+   dashboard tile to need a "run-to-completion / zero containers = OK" convention; Komodo does
+   not model that natively.
+2. **Repo-side documentation (this file, applied).** This entry closes the gap in the symptom
+   index. No code change in `tpe-infrastructure` is required for the stack itself — `host_vars`,
+   the role tasks, and the inventory pin at `v0.1.3` are all consistent with what is on-host and
+   working. The role README already says this stack is not Komodo-wired yet; the only thing it
+   was missing was the explicit "Komodo will show it red if you ignore that" line, which the
+   symptom-index entries above now carry.
+
+#### Lesson
+
+**Dashboard colour is not a reading of host state when the dashboard cannot observe the host.**
+tpe-px1 has no Periphery; Komodo's status card for anything running there is a reflection of
+Komodo's own metadata, not of the host. Trust the host-side signals (systemd timer state,
+journal, `openssl x509 -enddate` on the live cert) for anything safety-critical. For TLS on this
+fleet, the three queries that actually settle "is renewal working" are the ones in the *Scope*
+table above.
+
+**A run-to-completion stack does not fit Komodo's current health model.** `profiles: ["tools"]` +
+`restart: "no"` + "work is scheduled by host systemd" is a legitimate pattern (certbot was
+*designed* for this), but Komodo will mark the stack down forever. Either keep that stack
+out of Komodo's resource list, or add a trivial long-lived sentinel container whose only job is
+to report back the last successful renewal timestamp from `/etc/letsencrypt/renewal/*.conf`.
+Picking one of those options is a prerequisite to adopting ssl-stack into Komodo properly.
+
+**Komodo Core has no referential integrity on `Stack.repo_id`.** Deleting a Repo resource that a
+Stack points at leaves a dangling foreign key, emits an hourly `WARN`, and renders the Stack
+unresolvable in the UI. Treat Repo deletion in Komodo UI the way you would any `DROP TABLE` — grep
+the dependent resources first. If you see `did not find any Repo matching <ObjectId>` in
+`komodo-core` logs, it is this.
+
+---
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -2412,6 +2565,7 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-09-25 | **uncommitted** (`ansible/roles/postgres/`, `ansible/roles/walg/`, `ansible/playbooks/tpe-dbx1.yml`) | INC-2026-09-24-20 follow-up: reconciled the Ansible templates to the live working config (Debian `postgres:16`, CA bundle mount, `archive_timeout=300`, `/opt/postgres/data` bind, IPv6 off, container env_file/socket `PGHOST`); set retention `retain FULL 2` (PG) / `FULL 7` (MySQL); removed dead `walg.env.j2`; fixed role order (`walg`→`postgres`/`mysql`); added `ALTER ROLE` password-reconcile task; disabled the MySQL binlog cron. Syntax-check passes. Also migrated DB data back off the 300 GB Hetzner Cloud Volume onto the root disk (`/opt/postgres/data` on `/dev/sda1`); cloud volume `scsi-0HC_Volume_106859612` OS-detached, pending console deletion. |
 | 2026-10-05 | repo only (`ansible/roles/custom_nginx/tasks/main.yml`) | INC-2026-10-05-21: `custom_nginx` role now writes `subjectAltName=DNS:tpe.internal,DNS:*.tpe` on the internal self-signed cert and includes a detect+delete step that forces regeneration on hosts still carrying a pre-SAN cert (tpe-px1). Not yet applied to the live hosts — rotation reloads nginx on tpe-px1 and tpe-px1-rmt1 and invalidates operator-laptop trust of the old root, pending approval. |
 | 2026-10-07 | live host + **uncommitted** (`ansible/roles/walg/tasks/main.yml`) | INC-2026-10-07-22: during a routine tpe-dbx1 health check, `wal-g-mysql backup-list` showed its newest base backup was 2026-09-24 — 13 days stale — while the daily crons at 04:00/05:00 UTC had been dispatching unmodified. Root cause: three cron bodies in the walg role used bash `source` under cron's `/bin/sh` (dash on Debian), which returned 127 before `wal-g-mysql` ever ran; the error went to root's non-existent local mail, and the `>> …log 2>&1` redirect only covered the final command in the `&&` chain. **Resolved same day:** role patched (`source` → `.`, whole-chain `{ … ; }` redirect so future failures surface in the log, not the mail spool); live crontab on tpe-dbx1 rewritten in place to match (previous version preserved at `/root/crontab.bak-20261007T210547Z-pre-inc2026-10-07-22`); catch-up base backup `stream_20261007T210803Z` landed in S3 at 21:08 UTC (87.5 MB → 38 MB brotli, 6 s). Both active cron bodies pass `/bin/sh -n`. Postgres half remained healthy throughout. Still OPEN: wiring the procedure §7 "newest backup > 2 d" alert; the binlog-push path mismatch and `my.cnf` not-loaded items (both inherited INC-2026-09-24-20). |
+| 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-23: Komodo UI reported `ssl-stack` as down; `komodo-core` logs an hourly `Failed to refresh Stack cache … did not find any Repo matching 6ac6ee35ba6e0b0498f5c381`. Verified host-side state is healthy — stack cloned at `v0.1.3` matches `tpe_ssl_stack_ref` in `host_vars/tpe-px1.yml`; `tpe-ssl-renew.timer`/`tpe-ssl-monitor.timer` active and ran today (04:04 / 06:26 UTC) with exit 0; both LE certs valid (`mugfulmuse.com` → 2027-01-06, `headscale.thrillingpursuit.org` → 2027-01-03). Root cause is two-layered: an orphaned `Stack → Repo` foreign key in Komodo Core's Mongo, compounded by the stack being run-to-completion (service `certbot` behind `profiles: ["tools"]` + `restart: "no"`) so Komodo's container-count heuristic sees zero containers by design. Fix is a Komodo-UI delete of the dangling `ssl-stack` resource — **pending operator action** — and this log entry, which closes the symptom-index gap so the red tile is not rediagnosed as a renewal outage. No role or `host_vars` change; the on-host stack is correct as deployed. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.
