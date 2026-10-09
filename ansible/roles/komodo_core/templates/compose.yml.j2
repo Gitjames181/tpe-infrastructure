@@ -24,9 +24,16 @@ services:
       MONGO_INITDB_ROOT_USERNAME: komodo
       MONGO_INITDB_ROOT_PASSWORD: {{ vault_komodo_passkey }}
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
-      interval: 30s
-      timeout: 10s
+      # The original mongosh ping was spawning a full Node.js runtime every
+      # 30 s (~2 s per probe, 5 TCP sockets each for mongosh's SDAM pool).
+      # On a 2-core host that ran containerd + dockerd ~65 % steady, which
+      # bled through to a slow Komodo UI. A pure-bash /dev/tcp check tells
+      # us the same thing (mongod is listening) at ~0 cost. Core's own
+      # driver pool will surface a real connection failure far faster than
+      # the healthcheck would, so losing a little depth here is harmless.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/27017"]
+      interval: 60s
+      timeout: 5s
       retries: 5
 
   komodo-core:
@@ -51,8 +58,12 @@ services:
       komodo-mongo:
         condition: service_healthy
     healthcheck:
+      # 60 s interval matches komodo-mongo — same reasoning: docker exec
+      # churn on a 2-core host is the thing we are cutting, not probe
+      # resolution. curl here is cheap compared with mongosh so the
+      # dominant saving came from the mongo side.
       test: ["CMD", "curl", "-f", "http://localhost:9120/"]
-      interval: 30s
-      timeout: 10s
+      interval: 60s
+      timeout: 5s
       retries: 5
       start_period: 30s
