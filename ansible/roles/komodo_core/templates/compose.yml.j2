@@ -10,6 +10,12 @@ networks:
 
 volumes:
   mongo_data:
+  # v2 auto-generates a key pair on first start (core.key + core.pub) under
+  # /config/keys and uses it to authenticate with Periphery. Backward
+  # compatible with KOMODO_PASSKEY while both ends still carry it; drop
+  # the passkey after a soak period once v2 is proven stable on both
+  # Core and Periphery. See docs/komodo-v2-upgrade-plan.md.
+  komodo_keys:
 
 services:
   komodo-mongo:
@@ -37,13 +43,21 @@ services:
       retries: 5
 
   komodo-core:
-    image: moghtech/komodo-core:latest
+    # v2 lives on ghcr.io; `moghtech/*:latest` on Docker Hub was deprecated
+    # with v2.0.0 and is frozen at a pre-v2 digest. The `:2` tag floats
+    # within the v2 line (currently v2.3.3). `init: true` was added as a
+    # v2.0.0 release-note requirement to avoid zombie processes under the
+    # new deploy model.
+    image: ghcr.io/moghtech/komodo-core:2
+    init: true
     container_name: komodo-core
     restart: unless-stopped
     networks:
       - komodo
     ports:
       - "127.0.0.1:9120:9120"
+    volumes:
+      - komodo_keys:/config/keys
     environment:
       KOMODO_HOST: https://komodo.tpe
       KOMODO_PASSKEY: {{ vault_komodo_passkey }}

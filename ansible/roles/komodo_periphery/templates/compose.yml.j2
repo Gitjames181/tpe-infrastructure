@@ -4,7 +4,13 @@
 
 services:
   komodo-periphery:
-    image: moghtech/komodo-periphery:latest
+    # v2 lives on ghcr.io; `moghtech/*:latest` on Docker Hub was deprecated
+    # with v2.0.0 and is frozen at a pre-v2 digest. The `:2` tag floats
+    # within the v2 line (currently v2.3.3). `init: true` was added as a
+    # v2.0.0 release-note requirement to avoid zombie processes under the
+    # new deploy model.
+    image: ghcr.io/moghtech/komodo-periphery:2
+    init: true
     container_name: komodo-periphery
     restart: unless-stopped
     # Published on the VPN address only, never 0.0.0.0 — Periphery is a remote-exec agent
@@ -31,6 +37,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/proc
       - /opt/stacks:/opt/stacks
+      # v2 writes periphery.key + periphery.pub here on first start and uses
+      # them for Core authentication. See docs/komodo-v2-upgrade-plan.md.
+      - komodo_periphery_keys:/config/keys
     environment:
       PERIPHERY_PASSKEY: {{ vault_komodo_passkey }}
       PERIPHERY_CORE_URL: http://{{ hostvars[groups['control'][0]]['vpn_ip'] }}:9120
@@ -43,6 +52,9 @@ services:
       # is not in allowed_ips), so this only asserts liveness; curl exits non-zero if the
       # TLS/HTTP exchange never completes. The Core -> Periphery path is not checked here.
       test: ["CMD-SHELL", "curl -sk -o /dev/null https://localhost:8120/"]
-      interval: 30s
-      timeout: 10s
+      interval: 60s
+      timeout: 5s
       retries: 5
+
+volumes:
+  komodo_periphery_keys:
