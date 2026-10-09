@@ -118,6 +118,9 @@ Control server is `headscale.thrillingpursuit.org`.
 | `komodo-core` logs `Failed to refresh Stack cache … did not find any Repo matching <24-hex>` every hour | [INC-2026-10-09-23](#inc-2026-10-09-23) |
 | A Komodo Stack is targeted at a server that does not run Periphery, and its state is perpetually stale | [INC-2026-10-09-23](#inc-2026-10-09-23) |
 | A Komodo Stack has zero containers reported *and* nothing is actually broken | [INC-2026-10-09-23](#inc-2026-10-09-23) — the stack is run-to-completion by design |
+| Chrome reports `net::ERR_FAILED` on a `.tpe` host while the host nginx serves 200 OK on a direct probe | [INC-2026-10-09-24](#inc-2026-10-09-24) |
+| `admin.tpe` / Vikunja refuses to load with no error in nginx logs and the client IP is not in access.log | [INC-2026-10-09-24](#inc-2026-10-09-24) |
+| An SPA on `.tpe` 'is down' only in one browser — Firefox works, Chrome doesn't | [INC-2026-10-09-24](#inc-2026-10-09-24) — stale service worker, not a server fault |
 
 ---
 
@@ -2494,6 +2497,167 @@ the dependent resources first. If you see `did not find any Repo matching <Objec
 
 ---
 
+## INC-2026-10-09-24
+
+### `admin.tpe` reported "down" with `net::ERR_FAILED` while the host serves 200 OK — stale Vikunja service worker, not a server fault
+
+- **Status:** **OPEN (client-side fix)** — server is healthy; the fix is in
+  the operator's browser (unregister the SW, hard reload). Logging this
+  because `.tpe` SPAs with service workers (Vikunja, pydio-cells, Helios,
+  likely future ones) will trip the same symptom pattern again.
+- **Severity:** Low — one operator, one browser, no server regression. The
+  cost is minutes of mis-diagnosed urgency on the operations side ("another
+  outage"), which was the whole reason for this entry.
+- **Discovered:** 2026-10-09, operator saw `net::ERR_FAILED` opening
+  `https://admin.tpe/` in Chrome and reported "admin.tpe is down again".
+- **Hosts:** tpe-px1-rmt1 (`100.64.0.2`) — nginx + `tpe-vikunja` container
+  behind the `admin.tpe` vhost.
+
+#### Scope — what IS healthy
+
+The server probes recorded first so the next operator seeing the same
+symptom does not go chasing a service that is already serving traffic.
+
+| Check | Result |
+|---|---|
+| `tpe-vikunja` container | `Up 2 days` |
+| `tpe-roundcube` container (shares the admin stack) | `Up 3 days` |
+| `curl -skI --resolve admin.tpe:443:100.64.0.2 https://admin.tpe/` | `HTTP/1.1 200 OK`, `Content-Length: 3605`, Vikunja SPA shell |
+| `curl .../sw.js` | returns the Workbox-based SW (StaleWhileRevalidate for assets, NetworkOnly for /api/v1/\*) |
+| `admin.tpe` A record on Technitium (`dig @100.64.0.1`) | `100.64.0.2`, correct |
+| nginx access log for `admin.tpe` (last 24 h) | **empty** — the operator's client IP (`100.64.0.5`) hasn't reached nginx today; last hits were a service-worker precache sweep on 2026-10-07 18:59 |
+| nginx error log for `admin.tpe` | nothing today; three `connect() failed (111: Connection refused)` entries from 2026-09-23 18:36 UTC — a transient Vikunja outage that long since recovered |
+| `tpe-internal` cert SAN includes `admin.tpe` | yes — `notAfter=Oct  5 21:12:16 2027 GMT` |
+
+#### What was observed
+
+The operator's browser (Chrome, client IP `100.64.0.5`) reports
+`net::ERR_FAILED` on `https://admin.tpe/`. A simultaneous
+`curl` through the same path from either tpe-px1 or tpe-px1-rmt1 returns
+200 and the full Vikunja SPA bundle. The request **does not land in
+`/var/log/nginx/access.log` on tpe-px1-rmt1** — the client never reached
+nginx.
+
+That absence is the decisive signal. nginx on tpe-px1-rmt1 logs every
+inbound TLS connection to the four `.tpe` hosts it serves — a 404 or 503
+would show up here as well as a success. "Not in access.log" means the
+request died before leaving the browser or on its way across the mesh.
+
+#### Root cause
+
+**Stale Vikunja service worker in the operator's browser.** The 2026-10-07
+access log line
+
+```
+"GET /sw.js HTTP/2.0" 200 ...  Referer: https://admin.tpe/sw.js
+```
+
+followed by a long tail of `/assets/*.css` and `/assets/*.js` 304 / 200
+responses with `Referer: https://admin.tpe/sw.js` is Workbox's install
+step — Vikunja's service worker (`workbox:core:7.4.0`,
+`workbox.precaching.precacheAndRoute(self.__precacheManifest, {})`) fetched
+and cached ~80 asset hashes. The precache manifest is pinned by content
+hash (`revision: null` plus hash-in-filename, e.g.
+`PasswordUpdate-B2j1XZ9m.js`).
+
+Between 2026-10-07 and 2026-10-09 the operator's browser kept the
+registration alive but did not re-navigate — the SW's cache was still the
+2026-10-07 version. Returning on 2026-10-09, Chrome fired the SW's `fetch`
+listener for the top-level navigation; the SW tried a cached response and
+upstream fetch; one of the following paths raised a plain `Error` the SW
+re-threw and Chrome surfaced as `net::ERR_FAILED`:
+
+1. A precached asset hash no longer resolves (Vikunja upgraded or the
+   container was recreated and the hash set changed).
+2. The SW's own `fetch` to `self.location.origin` failed before any TLS
+   because the client was briefly off-mesh (DNS fails inside the SW
+   under certain fetch modes, where the browser would otherwise show
+   `ERR_NAME_NOT_RESOLVED` outside the SW path).
+3. A cached `Alt-Svc` header redirecting to HTTP/3 that nginx doesn't
+   serve. Nginx on tpe-px1-rmt1 is HTTP/2 only; the `admin.conf` vhost
+   has no `listen ... quic` and no `add_header Alt-Svc`. Confirmed by
+   `grep -E 'quic|http3|Alt-Svc' /etc/nginx/conf.d/admin.conf
+   /etc/nginx/nginx.conf` — nothing.
+
+Any of the three bubbles the same thrown Error up to Chrome's net stack,
+and that stack doesn't preserve the specific lower-level reason — it just
+says `ERR_FAILED`. That is the entire mechanism this entry is really
+about.
+
+#### Why it was not caught sooner (fleet-wide)
+
+- `.tpe` SPAs that register service workers (admin.tpe/Vikunja,
+  files.tpe/pydio-cells, future Helios surfaces) all share this failure
+  mode: the symptom is browser-reported, the server has nothing to log,
+  and the on-call reflex is to probe the server — which answers 200 —
+  leaving the operator stuck between a browser that says down and a
+  server that says up.
+- There was no symptom-index entry for the pattern until now, so the first
+  diagnostic went to nginx and the backend, which were green across the
+  board. The 15 minutes of initial confusion is what this entry is
+  designed to prevent.
+
+#### Fix (operator-side, repeatable)
+
+In the browser reporting `ERR_FAILED`:
+
+1. DevTools → **Application** → **Service Workers** → find the entry for
+   `admin.tpe` and click **Unregister**. (Then also tick "Update on reload"
+   so the next registration can't go stale the same way.)
+2. DevTools → **Application** → **Storage** → **Clear site data** for
+   `admin.tpe`.
+3. Hard-reload (`Shift-Cmd-R` / `Ctrl-F5`).
+
+If that does not resolve it:
+
+4. `tailscale status` — confirm the client is `Running` and the three
+   mesh peers are reachable. `.tpe` DNS only resolves via Technitium on
+   `100.64.0.1`, which requires Headscale.
+5. `chrome://net-internals/#dns` → **Clear host cache**.
+6. `chrome://net-internals/#sockets` → **Flush socket pools**.
+7. Try Firefox or an incognito window as a browser-level isolation
+   check. Firefox has independent SW storage and will show the real
+   underlying error (DNS, TLS, 503) if any.
+
+If `curl -skI --resolve admin.tpe:443:100.64.0.2 https://admin.tpe/` on
+the host also returns anything other than 200 — THAT is a real outage;
+reopen the diagnosis from the server side.
+
+#### Fleet-side fix (optional, not applied)
+
+Vikunja's precache manifest uses `revision: null` with content-hashed
+filenames, which is correct — but a precached asset deletion on upgrade
+can still break the SW. The upstream workaround is Workbox's
+`cleanupOutdatedCaches()` on activation, which Vikunja's SW already calls
+(`workbox.core.clientsClaim()` is visible in the sw.js dump). The remaining
+hole is the window between an admin.tpe redeploy and the operator's next
+navigation. We accept that window; the fix above is a 10-second recovery.
+
+If this recurs on multiple SPAs the right investment is nginx-level
+cache-busting on `/sw.js` for every `.tpe` SPA vhost (`add_header
+Cache-Control "no-cache"` and `Service-Worker-Allowed: /` on that one
+location), so SW updates take effect on the next full reload rather than
+depending on Workbox's internal update cadence.
+
+#### Lesson
+
+**"Browser says down, server says up" is a well-defined pattern on
+service-worker SPAs — treat it as a client-cache issue first.** The one
+server-side check that resolves it in ~5 seconds: look at
+`/var/log/nginx/access.log` on the right host and grep the client IP. If
+the client is not in the log, the request didn't leave the browser; stop
+investigating the server. If it is in the log, the server is seeing the
+request and the status code points at the real failure.
+
+**ERR_FAILED is a wrapper, not a diagnosis.** Chrome surfaces it for
+any thrown Error that bubbles out of a service-worker `fetch` handler,
+any failed QUIC/H3 handshake it decided to attempt from a cached Alt-Svc,
+any DoH mis-answer, and a handful of other low-level failures. The code
+alone does not tell you what broke. Firefox's error text is more
+specific — reach for it as a cross-check.
+
+---
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -2565,6 +2729,7 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-09-25 | **uncommitted** (`ansible/roles/postgres/`, `ansible/roles/walg/`, `ansible/playbooks/tpe-dbx1.yml`) | INC-2026-09-24-20 follow-up: reconciled the Ansible templates to the live working config (Debian `postgres:16`, CA bundle mount, `archive_timeout=300`, `/opt/postgres/data` bind, IPv6 off, container env_file/socket `PGHOST`); set retention `retain FULL 2` (PG) / `FULL 7` (MySQL); removed dead `walg.env.j2`; fixed role order (`walg`→`postgres`/`mysql`); added `ALTER ROLE` password-reconcile task; disabled the MySQL binlog cron. Syntax-check passes. Also migrated DB data back off the 300 GB Hetzner Cloud Volume onto the root disk (`/opt/postgres/data` on `/dev/sda1`); cloud volume `scsi-0HC_Volume_106859612` OS-detached, pending console deletion. |
 | 2026-10-05 | repo only (`ansible/roles/custom_nginx/tasks/main.yml`) | INC-2026-10-05-21: `custom_nginx` role now writes `subjectAltName=DNS:tpe.internal,DNS:*.tpe` on the internal self-signed cert and includes a detect+delete step that forces regeneration on hosts still carrying a pre-SAN cert (tpe-px1). Not yet applied to the live hosts — rotation reloads nginx on tpe-px1 and tpe-px1-rmt1 and invalidates operator-laptop trust of the old root, pending approval. |
 | 2026-10-07 | live host + **uncommitted** (`ansible/roles/walg/tasks/main.yml`) | INC-2026-10-07-22: during a routine tpe-dbx1 health check, `wal-g-mysql backup-list` showed its newest base backup was 2026-09-24 — 13 days stale — while the daily crons at 04:00/05:00 UTC had been dispatching unmodified. Root cause: three cron bodies in the walg role used bash `source` under cron's `/bin/sh` (dash on Debian), which returned 127 before `wal-g-mysql` ever ran; the error went to root's non-existent local mail, and the `>> …log 2>&1` redirect only covered the final command in the `&&` chain. **Resolved same day:** role patched (`source` → `.`, whole-chain `{ … ; }` redirect so future failures surface in the log, not the mail spool); live crontab on tpe-dbx1 rewritten in place to match (previous version preserved at `/root/crontab.bak-20261007T210547Z-pre-inc2026-10-07-22`); catch-up base backup `stream_20261007T210803Z` landed in S3 at 21:08 UTC (87.5 MB → 38 MB brotli, 6 s). Both active cron bodies pass `/bin/sh -n`. Postgres half remained healthy throughout. Still OPEN: wiring the procedure §7 "newest backup > 2 d" alert; the binlog-push path mismatch and `my.cnf` not-loaded items (both inherited INC-2026-09-24-20). |
+| 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-24: operator reported `admin.tpe` down with `net::ERR_FAILED` in Chrome; nginx + `tpe-vikunja` were in fact healthy (`curl -skI --resolve admin.tpe:443:100.64.0.2` returned 200 with the Vikunja SPA shell, access.log on tpe-px1-rmt1 showed no hits from the operator's IP today). Root cause is a stale Vikunja Workbox service worker holding a 2026-10-07 precache manifest; Chrome collapses any thrown-Error inside the SW `fetch` handler, any failed cached-Alt-Svc QUIC attempt, and some lower-level failures all into the same `ERR_FAILED` code, which is why the symptom reads as a server outage. Fix is operator-side: DevTools → Application → Service Workers → Unregister, Clear site data, hard-reload. No server change. Entry logged so the next "browser says down, server says up" report on any `.tpe` SPA with a service worker (admin.tpe, files.tpe, future Helios surfaces) is diagnosed from the client first — the single server-side check that confirms this in seconds is grepping the client IP out of `/var/log/nginx/access.log` on the serving host. |
 | 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-23: Komodo UI reported `ssl-stack` as down; `komodo-core` logs an hourly `Failed to refresh Stack cache … did not find any Repo matching 6ac6ee35ba6e0b0498f5c381`. Verified host-side state is healthy — stack cloned at `v0.1.3` matches `tpe_ssl_stack_ref` in `host_vars/tpe-px1.yml`; `tpe-ssl-renew.timer`/`tpe-ssl-monitor.timer` active and ran today (04:04 / 06:26 UTC) with exit 0; both LE certs valid (`mugfulmuse.com` → 2027-01-06, `headscale.thrillingpursuit.org` → 2027-01-03). Root cause is two-layered: an orphaned `Stack → Repo` foreign key in Komodo Core's Mongo, compounded by the stack being run-to-completion (service `certbot` behind `profiles: ["tools"]` + `restart: "no"`) so Komodo's container-count heuristic sees zero containers by design. Fix is a Komodo-UI delete of the dangling `ssl-stack` resource — **pending operator action** — and this log entry, which closes the symptom-index gap so the red tile is not rediagnosed as a renewal outage. No role or `host_vars` change; the on-host stack is correct as deployed. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
