@@ -71,8 +71,12 @@ authentik_oidc_apps:
     issuer: "{{ authentik_issuer_mesh }}"
     launch_url: "https://design.tpe/"
     redirect_uris:
+      # Callback lands on the API host (design-api.tpe), not the SPA host
+      # (design.tpe). The backend sets its session cookie during /api/auth/redirect
+      # on design-api.tpe; cookie scope prevents it from being sent back on
+      # design.tpe, so the callback must share the API host to recover state.
       - matching_mode: strict
-        url: "https://design.tpe/api/auth/callback"
+        url: "https://design-api.tpe/api/auth/callback"
     allowed_groups:
       - "{{ authentik_group_operator_admin }}"
       - "{{ authentik_group_operator_user }}"
