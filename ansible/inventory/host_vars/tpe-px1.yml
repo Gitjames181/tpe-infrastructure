@@ -55,5 +55,12 @@ tpe_public_tenants:
     # contract — see §20 unresolved-bindings register. Toggling this
     # flag does NOT mark managed_settings.state=applied; that transition
     # only happens when the storefront acknowledges the revision.
-    shutter: true   # ← ACTIVE 2026-10-08 — maintenance override pending storefront integration
+    # Retired 2026-10-14: §6A.4 storefront integration landed (woointegration
+    # f864900/49e82b1/abb80a5 + tpe-design 68a9f69). Public mugfulmuse.com now
+    # proxies through to the storefront, which enforces the per-host
+    # managed_settings row (currently maintenance for mugfulmuse.com and
+    # www.mugfulmuse.com; flip from the admin UI /shutter page). The actual
+    # go-live open-for-orders flip is a separate GO per
+    # docs/shutter-flip-preflight.md.
+    shutter: false
     shutter_retry_after: 3600
