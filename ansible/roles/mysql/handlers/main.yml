@@ -1,0 +1,31 @@
+---
+# =============================================================================
+# ROLE: mysql — handlers
+# =============================================================================
+#
+# The MySQL config lives at /opt/mysql/config/my.cnf (mounted into the
+# mysql container at /etc/mysql/conf.d/tpe.cnf). mysqld only reads that
+# file on process start; so when the template changes, mysqld must be
+# bounced for the new values to take effect. Prior to the handler being
+# added, `Deploy MySQL config` would write a new my.cnf on every apply
+# and the running mysqld would silently keep serving its last-boot
+# values — the exact drift that produced "max_connections=151 served,
+# file says 200" during the 2026-10-25 WP outage postmortem.
+#
+# The handler re-starts the mysql service inside the compose project.
+# community.docker.docker_compose_v2 with state=restarted bounces the
+# single named service without touching Postgres / Redis / WAL-G which
+# share the same host but different compose projects.
+#
+# Because handlers only fire when a notifying task reports changed=true,
+# a second idempotent apply with no template delta WILL NOT bounce
+# mysqld — satisfies the "verify a second Ansible apply causes no
+# unnecessary restart" rule.
+
+- name: Restart MySQL container
+  community.docker.docker_compose_v2:
+    project_src: /opt/mysql
+    services:
+      - mysql
+    state: restarted
+  listen: "restart mysql"

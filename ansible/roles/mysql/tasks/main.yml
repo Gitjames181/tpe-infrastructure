@@ -22,6 +22,7 @@
     src: my.cnf.j2
     dest: /opt/mysql/config/my.cnf
     mode: '0640'
+  notify: "restart mysql"
 
 - name: Deploy MySQL compose file
   template:

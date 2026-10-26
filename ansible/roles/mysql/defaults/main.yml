@@ -8,18 +8,29 @@ mysql_native_password_enabled: true
 
 # Connection ceiling.
 #
-# 2026-10-26: lifted from 200 to 512 after evidence from live tpe-dbx1:
-#   max_connections=151 (running default — the my.cnf 200 was never applied,
-#   container had not been bounced since the template was deployed),
-#   Threads_connected=151 (pegged at ceiling at observation time),
-#   Max_used_connections=152, Connection_errors_max_connections=1325.
-# The stack carrying the pool is woo (web + queue workers) + 4 WP containers'
-# PHP-FPM pool + proj52 queue + helios + mediabank; even without a wp-cli /
-# cron storm the steady footprint runs ~80-150 connections, so 200 is simply
-# the wrong ceiling. 512 gives headroom for burst (bulk ingest, drift reporter
-# cron waking all tenants at once) while staying well inside the per-connection
-# memory budget on dbx1 (innodb_buffer_pool_size=512M; 512 * ~1MB max per-conn
-# thread footprint is comfortable alongside Postgres).
-# Agent 1's mu-plugin fix in backends removes the hook-storm driver; this knob
-# removes the ceiling that let the storm cause user-visible 500s.
-mysql_max_connections: 512
+# 2026-10-26 (round 1): raised 200 → 512 under evidence of pool
+# exhaustion. Postmortem of the WP outage traced the real driver to
+# the 090-tpe-drift-reporter mu-plugin's hook storm (one
+# wp_schedule_single_event per registered_post_type + registered_
+# taxonomy hook × 13 nodes × every HTTP/CLI/cron bootstrap).
+#
+# 2026-10-26 (round 2 — this value): with the 090 fix landed in
+# backends/main @ 8df3f47 (short-circuit enqueue when webhook env
+# is unset) + ba72ad5 (also require secret), Threads_connected on
+# tpe-dbx1 fell to ~39 steady. 512 is overshoot for that demand.
+# Choose 200 — 4x headroom over current steady, 1.3x over the
+# historical peak of 152, same per-connection memory budget as the
+# pre-raise value, and under 40% of the 512 ceiling the earlier
+# round proposed.
+#
+# The restart handler added to roles/mysql/handlers/main.yml fires
+# on `Deploy MySQL config` reporting changed=true, so this value
+# will actually take effect on the next apply — the previous drift
+# (file said 200, mysqld served the compiled 151 because no bounce)
+# cannot recur.
+#
+# A follow-up raise is only justified if monitoring shows steady
+# Threads_connected climbing past ~140 OR Connection_errors_max_
+# connections ticking up again (the current 1435 is lifetime, pre-
+# fix; it resets on restart).
+mysql_max_connections: 200
