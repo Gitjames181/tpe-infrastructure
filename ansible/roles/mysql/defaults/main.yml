@@ -5,3 +5,21 @@
 # Flip to false once no client depends on caching_sha2_password being the only
 # option -- that is the desired end state, not this.
 mysql_native_password_enabled: true
+
+# Connection ceiling.
+#
+# 2026-10-26: lifted from 200 to 512 after evidence from live tpe-dbx1:
+#   max_connections=151 (running default — the my.cnf 200 was never applied,
+#   container had not been bounced since the template was deployed),
+#   Threads_connected=151 (pegged at ceiling at observation time),
+#   Max_used_connections=152, Connection_errors_max_connections=1325.
+# The stack carrying the pool is woo (web + queue workers) + 4 WP containers'
+# PHP-FPM pool + proj52 queue + helios + mediabank; even without a wp-cli /
+# cron storm the steady footprint runs ~80-150 connections, so 200 is simply
+# the wrong ceiling. 512 gives headroom for burst (bulk ingest, drift reporter
+# cron waking all tenants at once) while staying well inside the per-connection
+# memory budget on dbx1 (innodb_buffer_pool_size=512M; 512 * ~1MB max per-conn
+# thread footprint is comfortable alongside Postgres).
+# Agent 1's mu-plugin fix in backends removes the hook-storm driver; this knob
+# removes the ceiling that let the storm cause user-visible 500s.
+mysql_max_connections: 512
