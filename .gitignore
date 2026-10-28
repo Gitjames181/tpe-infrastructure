@@ -6,6 +6,13 @@ terraform/terraform.tfvars
 **/*.key
 **/*.pem
 
+# OpenVPN client bundles — only the .enc (SOPS-encrypted) copy is committed.
+# scripts/openvpn-client.sh writes a plaintext .ovpn into out/ for one-shot
+# delivery to the phone; it is never meant to be committed.
+out/
+secrets/openvpn/clients/*.ovpn
+!secrets/openvpn/clients/*.ovpn.enc
+
 # Terraform state — keep remote or gitignored
 terraform/.terraform/
 terraform/terraform.tfstate

@@ -104,6 +104,9 @@
     --auth-key {{ headscale_authkey_slurp.content | b64decode | trim }}
     --accept-routes
     --accept-dns=false
+    {% if tailscale_advertise_routes | default([]) | length > 0 -%}
+    --advertise-routes={{ tailscale_advertise_routes | join(',') }}
+    {% endif -%}
     --timeout 120s
   when:
     - not ansible_check_mode
@@ -171,5 +174,22 @@
 # looks fine now can break on its next reboot.
 - name: Ensure tailscale does not masquerade tailnet traffic (source IPs preserved)
   command: tailscale set --snat-subnet-routes=false
+  changed_when: false
+  when: not ansible_check_mode
+
+# `--advertise-routes` is a persisted pref, so an already-enrolled host that
+# gains a tailscale_advertise_routes entry in host_vars will NOT pick it up
+# from the enrolment task above — enrolment ran once, months ago.
+# `tailscale set --advertise-routes` is the right lever for every subsequent
+# run. Clearing it when the var is empty is deliberate: that is how a host
+# stops being a subnet router.
+#
+# Enabling the route in Headscale is still a one-shot that is not codified
+# here (`docker exec headscale headscale routes enable --route <id>`). See
+# roles/openvpn_server/README.md.
+- name: Set tailscale advertised subnet routes
+  command: >-
+    tailscale set
+    --advertise-routes={{ tailscale_advertise_routes | default([]) | join(',') }}
   changed_when: false
   when: not ansible_check_mode

@@ -1,0 +1,64 @@
+---
+# =============================================================================
+# ROLE: openvpn_server
+# OpenVPN server for authenticated remote SIP endpoints onto 10.9.0.0/24.
+# Lands on groups['control'] only — see CONSTITUTION.md Art 6 amendment
+# 2026-10-29. The client subnet is advertised into Tailscale by the tailscale
+# role (host_vars toggle), and `OPENVPN-SIP-FILTER` restricts what the subnet
+# can reach on the tailnet to the FusionPBX SIP + RTP ports on 100.64.0.2.
+# =============================================================================
+
+openvpn_dir: /etc/openvpn
+openvpn_server_name: tpe
+openvpn_server_conf: "{{ openvpn_dir }}/server/{{ openvpn_server_name }}.conf"
+openvpn_pki_dir: "{{ openvpn_dir }}/pki-{{ openvpn_server_name }}"
+openvpn_proto: udp
+openvpn_port: 1194
+# openvpn_client_subnet is defined once in inventory/hosts.yml all.vars so
+# the ufw role, this role and the tailscale advertise-routes host_var all
+# agree. The split here is only for OpenVPN's config file, which wants the
+# subnet and netmask as separate fields.
+openvpn_subnet_cidr: "{{ openvpn_client_subnet }}"
+openvpn_subnet: "{{ openvpn_client_subnet | ipaddr('network') }}"
+openvpn_netmask: "{{ openvpn_client_subnet | ipaddr('netmask') }}"
+
+# Destination the subnet is allowed to reach. The filter chain is scoped to this
+# single host and its SIP/RTP ports; nothing else on the tailnet is reachable
+# from the OpenVPN subnet. See CONSTITUTION.md Art 6 amendment.
+openvpn_sip_target_ip: 100.64.0.2
+openvpn_sip_port: 5060
+openvpn_rtp_port_min: 16384
+openvpn_rtp_port_max: 32768
+
+# Pushed to clients. A /32 route to the PBX, nothing else — client default
+# gateway is NOT redirected.
+openvpn_pushed_routes:
+  - "{{ openvpn_sip_target_ip }} 255.255.255.255"
+
+# Transport ciphers. GCM data channel; SHA256 HMAC on the (now redundant)
+# control-channel auth. `tls-crypt` is a one-flag upgrade from `tls-auth` once
+# the T31P firmware is confirmed to support it (OpenSSL 1.1-era).
+openvpn_cipher: AES-256-GCM
+openvpn_auth: SHA256
+openvpn_tls_crypt_enabled: false   # see roles/openvpn_server/README.md
+openvpn_tls_auth_enabled: true
+
+# Management socket for the openvpn-client bundle script to query status. Bound
+# to loopback only.
+openvpn_management_host: 127.0.0.1
+openvpn_management_port: 7505
+
+# Logging + verbosity.
+openvpn_verb: 3
+openvpn_log_dir: /var/log/openvpn
+openvpn_status_file: "{{ openvpn_log_dir }}/{{ openvpn_server_name }}-status.log"
+openvpn_log_file: "{{ openvpn_log_dir }}/{{ openvpn_server_name }}.log"
+
+# PKI material is read from SOPS vars (vault_openvpn_*) rather than
+# generated-and-left on the host, so a host rebuild recovers deterministically.
+# Keys expected in vars/vault.yml — see vars/vault.example.yml.
+#   vault_openvpn_ca_cert            — PEM, CA public cert
+#   vault_openvpn_server_cert        — PEM, server public cert
+#   vault_openvpn_server_key         — PEM, server private key
+#   vault_openvpn_dh_params          — PEM, DH params (openssl dhparam 2048)
+#   vault_openvpn_tls_auth_key       — OpenVPN static key (openvpn --genkey)

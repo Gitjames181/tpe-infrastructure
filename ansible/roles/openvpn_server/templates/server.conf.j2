@@ -1,0 +1,68 @@
+{{ ansible_managed | comment }}
+# =============================================================================
+# OpenVPN server — tpe (authenticated remote SIP endpoints)
+# Rendered by roles/openvpn_server from server.conf.j2.
+# See CONSTITUTION.md Art 6 amendment 2026-10-29 for the policy this implements.
+# =============================================================================
+
+port {{ openvpn_port }}
+proto {{ openvpn_proto }}
+dev tun
+
+# Topology subnet (not net30): the client sees its /24 as it would a LAN, so
+# routing is predictable and Yealink's firmware does not need the net30 oddity.
+topology subnet
+server {{ openvpn_subnet }} {{ openvpn_netmask }}
+
+ca   {{ openvpn_pki_dir }}/ca.crt
+cert {{ openvpn_pki_dir }}/server.crt
+key  {{ openvpn_pki_dir }}/server.key
+dh   {{ openvpn_pki_dir }}/dh.pem
+
+# Mutual x509 — the server verifies the client holds a cert signed by our CA
+# AND the client verifies the server likewise. remote-cert-tls client here
+# makes clients that lack TLS Web Client extensions fail-closed; the client
+# side carries `remote-cert-tls server` so a stolen client cert cannot be
+# used to spin up an impersonating server.
+remote-cert-tls client
+
+{% if openvpn_tls_crypt_enabled %}
+# tls-crypt — unauthenticated probes see noise rather than an OpenVPN handshake.
+# Requires client firmware with OpenVPN >=2.4 / OpenSSL >=1.1. See README.md.
+tls-crypt {{ openvpn_pki_dir }}/ta.key
+{% elif openvpn_tls_auth_enabled %}
+# tls-auth — HMAC-signs the control channel. Universal (OpenVPN >=2.0).
+# `0` on the server, `1` on each client, in the client config.
+tls-auth {{ openvpn_pki_dir }}/ta.key 0
+{% endif %}
+
+cipher {{ openvpn_cipher }}
+auth   {{ openvpn_auth }}
+
+# No redirect-gateway. The client's default route is untouched; we push only
+# the /32 route to the FusionPBX tailnet address. Everything else the client
+# does continues to go over its own LAN.
+{% for route in openvpn_pushed_routes %}
+push "route {{ route }}"
+{% endfor %}
+
+# Keepalive — the T31P's firmware tolerates a 10/60 cadence; raising ping-exit
+# past 60s risks RTP flow holes during NAT rebinds on the carrier side.
+keepalive 10 60
+
+persist-key
+persist-tun
+
+# Management socket, loopback-bound. The openvpn-client bundle script talks to
+# this to list connected peers. There is no world-reachable control plane.
+management {{ openvpn_management_host }} {{ openvpn_management_port }}
+
+# Logs. Status file is machine-readable; log file is for operators. Not sent
+# to syslog by default — journalctl -u openvpn-server@tpe is the canonical
+# source and the status file is the live state.
+status {{ openvpn_status_file }} 10
+log-append {{ openvpn_log_file }}
+verb {{ openvpn_verb }}
+
+user  nobody
+group nogroup

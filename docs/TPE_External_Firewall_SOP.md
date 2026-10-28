@@ -90,12 +90,24 @@ spoofed `Host:` header — an undocumented dependency on someone else's firewall
 | ICMP | ICMP | — | Any v4 + v6 | all | both |
 | HTTP | TCP | 80 | Any v4 + v6 | **tpe-px1 only** | both |
 | HTTPS | TCP | 443 | Any v4 + v6 | **tpe-px1 only** | both |
+| OpenVPN | UDP | 1194 | Any v4 + v6 | **tpe-px1 only** | both |
 
 Nothing else. In particular: Headscale's own port (8085) is **not** opened — it binds loopback and
 is reached through nginx on 443. Postgres (5432), pgBouncer (6432), Redis (6379), MySQL (3306),
 Technitium (53), Netdata (19999), Komodo Core (9120), Komodo Periphery (8120) and every
 control-stack port (9080/9443/9180, 8080, 8088, 8090, 9092, 8081) are tailnet-only and must never
-appear at the provider layer.
+appear at the provider layer. **SIP (5060) and the RTP range (16384:32768) are tailnet-only too;**
+remote endpoints reach them by tunnelling onto the OpenVPN subnet first — the 1194/udp row above
+is the ONLY row that carries SIP traffic, and it carries it encrypted.
+
+**1194/udp was added 2026-10-29** under `CONSTITUTION.md` Article 6 amendment, for authenticated
+remote SIP endpoints (initial driver: a Yealink SIP-T31P registering as a FusionPBX extension from
+outside the tailnet; the T31P has no Tailscale client, but it does have an OpenVPN client in
+firmware). Clients land on `10.9.0.0/24`, which is itself scoped by an iptables chain
+(`OPENVPN-SIP-FILTER`, installed by `ansible/roles/openvpn_server`) that only permits SIP + RTP
+traffic to `100.64.0.2`. The provider firewall rule is the FIRST gate — the OS layer's ufw
+`1194/udp` is the second, and `OPENVPN-SIP-FILTER` is the third — all three must be in place or
+the service is unreachable.
 
 ### Outbound
 
@@ -286,7 +298,9 @@ window is how you lose a host.
 | Public ingress still works | `curl -s https://headscale.thrillingpursuit.org/health` | `{"status":"pass"}` |
 | rmt1 internal vhosts NOT public | `nc -vz 152.53.116.230 80` and `443` | refused |
 | rmt1 has no stray public listener | `nc -vz 152.53.116.230 8082` | refused (see the FreeSWITCH note in §2.2) |
-| Nothing else open | `nmap -Pn -p 1-65535 <public_ip>` | px1: 80, 443 only. rmt1/dbx1: nothing. |
+| Nothing else TCP-open | `nmap -Pn -p 1-65535 <public_ip>` | px1: 80, 443 only. rmt1/dbx1: nothing. |
+| UDP ingress on px1 is 41641 + 1194 only | `nmap -Pn -sU -p 41641,1194,500,4500 89.167.82.220` | 41641 and 1194 open or `open|filtered`; everything else `closed`. UDP scan without the extra ports is misleading — see nmap's `-sU` caveats. |
+| OpenVPN accepts a TLS probe | `(sleep 1; printf '') \| openvpn --remote 89.167.82.220 1194 udp --proto udp --nobind --connect-retry 1 --tls-exit --verify-x509-name does-not-exist --remote-cert-tls server --client --dev tun 2>&1 \| head -5` | Logs show `Attempting to establish TCP connection` → `TLS Error` (expected — probe has no cert). A `Connection refused` or silence means the port is not actually reachable. |
 
 Run the `nc` checks from a network **outside** the tailnet and outside the estate — from px1 they
 prove nothing, and a host in the tailnet will succeed for the wrong reason. Run `nmap` against the
@@ -299,6 +313,7 @@ v6 address too where one exists; the v6 surface has diverged from the v4 surface
 | **Direction** | **Proto** | **Port** | **Source / Dest** | **Keep?** |
 | --- | --- | --- | --- | --- |
 | INBOUND | UDP | 41641 | Any | Yes — Tailscale |
+| INBOUND | UDP | 1194 | Any | Yes — OpenVPN (added 2026-10-29) |
 | INBOUND | TCP | 80 | Any | Yes — ACME http-01 + redirect |
 | INBOUND | TCP | 443 | Any | Yes — public ingress + Headscale enrollment |
 | INBOUND | ICMP | — | Any | Yes |

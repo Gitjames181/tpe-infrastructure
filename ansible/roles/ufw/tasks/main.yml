@@ -40,6 +40,20 @@
     proto: udp
     comment: "Tailscale WireGuard VPN"
 
+# OpenVPN concentrator for authenticated remote SIP endpoints. See
+# CONSTITUTION.md Article 6 amendment 2026-10-29. Control plane only — the
+# `groups['control']` scope is what keeps 1194/udp from leaking onto rmt1 or
+# dbx1, which have no OpenVPN role. The in-band enforcement that restricts
+# connected clients to the FusionPBX SIP + RTP ports is iptables
+# (OPENVPN-SIP-FILTER, installed by roles/openvpn_server), NOT this rule.
+- name: Allow OpenVPN (authenticated remote SIP endpoints) — control plane only
+  ufw:
+    rule: allow
+    port: "1194"
+    proto: udp
+    comment: "OpenVPN — authenticated remote SIP endpoints"
+  when: inventory_hostname in groups['control']
+
 # Only tpe-px1 is public ingress: it terminates headscale.{{ base_domain }} and the aux
 # Authentik hostname, and needs :80 open to the world for ACME http-01.
 - name: Allow HTTP from anywhere (ACME challenge + HTTPS redirect) — control plane only
@@ -170,6 +184,35 @@
     port: "16384:32768"
     proto: udp
     comment: "RTP — VPN only"
+  when: inventory_hostname in groups['compute']
+
+# OpenVPN client subnet — defence in depth only. The authoritative isolation
+# for OpenVPN peers is the OPENVPN-SIP-FILTER iptables chain on tpe-px1
+# (installed by roles/openvpn_server), inserted at FORWARD position 1 before
+# ts-forward and DOCKER-USER. See CONSTITUTION.md Art 7 for why UFW on a
+# compute node cannot be the primary filter: ts-input ACCEPTs tailnet traffic
+# as INPUT rule 1, so these rules only fire if an OpenVPN peer's packet
+# somehow reaches this host NOT via tailscale0 (which it should not).
+# Treat these rules as a tripwire against a gateway misconfiguration, not as
+# the enforcement layer. Scoped tight to {{ openvpn_client_subnet }}, not
+# 100.64.0.0/10, so a stray tailnet node cannot speak SIP by accident.
+- name: Allow OpenVPN subnet SIP signalling (defence in depth)
+  ufw:
+    rule: allow
+    src: "{{ openvpn_client_subnet }}"
+    port: "5060"
+    proto: "{{ item }}"
+    comment: "SIP — OpenVPN subnet (defence in depth; primary filter on tpe-px1)"
+  loop: [udp, tcp]
+  when: inventory_hostname in groups['compute']
+
+- name: Allow OpenVPN subnet RTP media (defence in depth)
+  ufw:
+    rule: allow
+    src: "{{ openvpn_client_subnet }}"
+    port: "16384:32768"
+    proto: udp
+    comment: "RTP — OpenVPN subnet (defence in depth; primary filter on tpe-px1)"
   when: inventory_hostname in groups['compute']
 
 - name: Enable UFW

@@ -1,0 +1,26 @@
+{{ ansible_managed | comment }}
+[Unit]
+Description=OpenVPN SIP filter — restrict OpenVPN subnet to FusionPBX SIP/RTP only
+Documentation=file:///etc/openvpn/server/{{ openvpn_server_name }}.conf
+# Boot order matters per Art 7 and Art 15: ts-forward is installed when
+# tailscaled starts and Docker's DOCKER-USER when dockerd starts. Our chain
+# must be inserted AFTER both so it ends up ahead of their ACCEPT jumps on
+# the subsequent `iptables -I FORWARD 1`. systemd ordering only enforces
+# start order, not iptables position — the `apply` subcommand's -I 1 is what
+# actually places it; this After= avoids a reorder race on boot.
+After=network-online.target tailscaled.service docker.service
+Wants=network-online.target
+# Not Requires= — we must survive tailscaled or docker being stopped. The
+# filter is still meaningful on its own.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/openvpn-sip-filter apply
+ExecStop=/usr/local/sbin/openvpn-sip-filter remove
+# Re-apply on reload (nothing calls us this way today, but it keeps the unit
+# honest for an operator running `systemctl reload openvpn-sip-filter`).
+ExecReload=/usr/local/sbin/openvpn-sip-filter apply
+
+[Install]
+WantedBy=multi-user.target

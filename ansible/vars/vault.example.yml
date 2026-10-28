@@ -110,3 +110,47 @@ vault_s3_worker_access_key_id: "AKIA..."
 vault_s3_worker_secret_access_key: "..."
 vault_s3_worker_region: "us-east-1"
 vault_s3_worker_bucket: "tpe-media-assets"
+
+# ── OpenVPN server (roles/openvpn_server) ──────────────────────────────────
+# Authenticated remote SIP endpoints onto 10.9.0.0/24. See
+# CONSTITUTION.md Art 6 amendment 2026-10-29 and
+# roles/openvpn_server/README.md § Bootstrap for the one-time easy-rsa
+# generation procedure. The role REFUSES to start if these are missing —
+# generating on the host would silently rotate the CA on a rebuild and
+# invalidate every client bundle without warning.
+#
+# Values are PEM strings with newlines preserved. Encode in YAML with `|`:
+#   vault_openvpn_ca_cert: |
+#     -----BEGIN CERTIFICATE-----
+#     MIIDS...
+#     -----END CERTIFICATE-----
+vault_openvpn_ca_cert: |
+  -----BEGIN CERTIFICATE-----
+  REPLACE_WITH_easy-rsa_pki_ca.crt
+  -----END CERTIFICATE-----
+
+vault_openvpn_server_cert: |
+  -----BEGIN CERTIFICATE-----
+  REPLACE_WITH_easy-rsa_pki_issued_server.crt
+  -----END CERTIFICATE-----
+
+vault_openvpn_server_key: |
+  -----BEGIN PRIVATE KEY-----
+  REPLACE_WITH_easy-rsa_pki_private_server.key
+  -----END PRIVATE KEY-----
+
+vault_openvpn_dh_params: |
+  -----BEGIN DH PARAMETERS-----
+  REPLACE_WITH_easy-rsa_pki_dh.pem
+  -----END DH PARAMETERS-----
+
+# OpenVPN static key — `openvpn --genkey secret ta.key`. Universal (used as
+# `tls-auth` on both ends today; promoted to `tls-crypt` once the T31P
+# firmware is confirmed to support it — see roles/openvpn_server/README.md).
+vault_openvpn_tls_auth_key: |
+  #
+  # 2048 bit OpenVPN static key
+  #
+  -----BEGIN OpenVPN Static key V1-----
+  REPLACE_WITH_openvpn_genkey_output
+  -----END OpenVPN Static key V1-----

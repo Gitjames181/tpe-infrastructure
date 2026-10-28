@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+{{ ansible_managed | comment }}
+# =============================================================================
+# openvpn-sip-filter — install the OPENVPN-SIP-FILTER chain and bolt it to the
+# top of FORWARD on tpe-px1.
+#
+# Why a dedicated chain, inserted at position 1 of FORWARD:
+#
+#   Tailscale's `ts-forward` jumps from FORWARD and terminates with
+#   `-j ACCEPT` for anything coming in on `tailscale0`. Docker's `DOCKER-USER`
+#   is also a terminating jump. A filter rule placed AFTER either is a no-op,
+#   which is exactly the trap Article 7 of CONSTITUTION.md warns about. The
+#   only safe place for OpenVPN subnet filtering is before both: FORWARD
+#   position 1.
+#
+# What it enforces: traffic from the OpenVPN subnet ({{ openvpn_subnet_cidr }})
+# going OUT via tailscale0 is accepted ONLY for the SIP + RTP ports on
+# {{ openvpn_sip_target_ip }}. Everything else from the OpenVPN subnet is
+# dropped.  Nothing on the tailnet (headscale UI, komodo, DNS, netdata, DB,
+# other hosts) is reachable from a connected phone.
+#
+# `apply` is idempotent — it flushes the OPENVPN-SIP-FILTER chain, repopulates
+# it, and ensures the FORWARD-position-1 jump is present exactly once.
+# `remove` is the reverse. The systemd unit calls `apply` on boot.
+# =============================================================================
+
+set -euo pipefail
+
+SUBNET='{{ openvpn_subnet_cidr }}'
+TARGET='{{ openvpn_sip_target_ip }}'
+SIP_PORT='{{ openvpn_sip_port }}'
+RTP_MIN='{{ openvpn_rtp_port_min }}'
+RTP_MAX='{{ openvpn_rtp_port_max }}'
+TAILSCALE_IF='tailscale0'
+
+ensure_chain() {
+  iptables -n -L OPENVPN-SIP-FILTER >/dev/null 2>&1 \
+    || iptables -N OPENVPN-SIP-FILTER
+}
+
+flush_chain() {
+  iptables -F OPENVPN-SIP-FILTER
+}
+
+populate_chain() {
+  # Allow the exact SIP + RTP tuples the Yealink needs.
+  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -o "$TAILSCALE_IF" \
+    -d "$TARGET" -p udp --dport "$SIP_PORT" -j ACCEPT \
+    -m comment --comment "SIP signalling to FusionPBX"
+  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -o "$TAILSCALE_IF" \
+    -d "$TARGET" -p tcp --dport "$SIP_PORT" -j ACCEPT \
+    -m comment --comment "SIP signalling (TCP) to FusionPBX"
+  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -o "$TAILSCALE_IF" \
+    -d "$TARGET" -p udp --dport "${RTP_MIN}:${RTP_MAX}" -j ACCEPT \
+    -m comment --comment "RTP media to FusionPBX"
+
+  # Return traffic for the above tuples.  Established flows are already
+  # covered by the catch-all `-m conntrack --ctstate ESTABLISHED,RELATED`
+  # that normally sits ahead of DOCKER-USER, but we add our own established
+  # match so this chain is self-sufficient regardless of what else lives in
+  # FORWARD.
+  iptables -A OPENVPN-SIP-FILTER \
+    -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
+    -m comment --comment "return traffic for allowed flows"
+
+  # Everything else from this subnet is dropped. Logged at a low rate so an
+  # abuse pattern is visible but a stray probe does not fill /var/log.
+  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" \
+    -m limit --limit 6/min --limit-burst 10 \
+    -j LOG --log-prefix "openvpn-sip-filter deny: " --log-level 6
+  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -j DROP
+
+  # Packets that are not from our subnet fall through to the next FORWARD
+  # rule — this chain only acts on OpenVPN clients.
+  iptables -A OPENVPN-SIP-FILTER -j RETURN
+}
+
+ensure_jump() {
+  # The jump to OPENVPN-SIP-FILTER must be rule 1 of FORWARD. If it is
+  # already there, do nothing. If it is anywhere else, remove it first then
+  # reinsert at position 1.
+  if iptables -S FORWARD | awk 'NR==2' | grep -qxF -- '-A FORWARD -j OPENVPN-SIP-FILTER'; then
+    return 0
+  fi
+  while iptables -C FORWARD -j OPENVPN-SIP-FILTER 2>/dev/null; do
+    iptables -D FORWARD -j OPENVPN-SIP-FILTER
+  done
+  iptables -I FORWARD 1 -j OPENVPN-SIP-FILTER
+}
+
+remove_jump() {
+  while iptables -C FORWARD -j OPENVPN-SIP-FILTER 2>/dev/null; do
+    iptables -D FORWARD -j OPENVPN-SIP-FILTER
+  done
+}
+
+case "${1:-apply}" in
+  apply)
+    ensure_chain
+    flush_chain
+    populate_chain
+    ensure_jump
+    ;;
+  remove)
+    remove_jump
+    if iptables -n -L OPENVPN-SIP-FILTER >/dev/null 2>&1; then
+      iptables -F OPENVPN-SIP-FILTER
+      iptables -X OPENVPN-SIP-FILTER
+    fi
+    ;;
+  status)
+    echo '== OPENVPN-SIP-FILTER =='
+    iptables -n -L OPENVPN-SIP-FILTER -v --line-numbers
+    echo
+    echo '== FORWARD head =='
+    iptables -S FORWARD | head -5
+    ;;
+  *)
+    echo "usage: $0 {apply|remove|status}" >&2
+    exit 2
+    ;;
+esac

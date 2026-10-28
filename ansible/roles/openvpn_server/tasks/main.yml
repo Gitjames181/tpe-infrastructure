@@ -1,0 +1,189 @@
+---
+# =============================================================================
+# ROLE: openvpn_server
+#
+# Design decisions worth stating once (see roles/openvpn_server/README.md and
+# CONSTITUTION.md Art 6 amendment 2026-10-29 for the full rationale):
+#
+#   - PKI is OUT of easy-rsa and in SOPS. The role REFUSES to start the server
+#     without CA/server/key/DH material in vault.yml. There is no fallback that
+#     generates on the host, because then a host rebuild rotates the CA and
+#     every client bundle is invalidated silently.
+#
+#   - The server is scoped to carry traffic to a single tailnet address and the
+#     SIP + RTP ports on it. Enforcement is iptables on this host, inserted at
+#     FORWARD position 1. Not UFW, not rmt1 — Article 7 is explicit about why
+#     the latter is a partial no-op.
+#
+#   - 1194/udp is opened by `roles/ufw`. If that role has not run yet this one
+#     will start the server bound to a port the host firewall is dropping;
+#     role order in `playbooks/tpe-px1.yml` places ufw first by design
+#     (Article 15).
+# =============================================================================
+
+- name: Fail if OpenVPN PKI material is missing from the vault
+  assert:
+    that:
+      - vault_openvpn_ca_cert is defined and vault_openvpn_ca_cert | length > 0
+      - vault_openvpn_server_cert is defined and vault_openvpn_server_cert | length > 0
+      - vault_openvpn_server_key is defined and vault_openvpn_server_key | length > 0
+      - vault_openvpn_dh_params is defined and vault_openvpn_dh_params | length > 0
+      - (not openvpn_tls_auth_enabled) or (vault_openvpn_tls_auth_key is defined and vault_openvpn_tls_auth_key | length > 0)
+    fail_msg: >-
+      Required OpenVPN secrets missing from vars/vault.yml. See
+      roles/openvpn_server/README.md § Bootstrap for how to generate them, then
+      load into SOPS. The role does NOT auto-generate on the host because then
+      a host rebuild rotates the CA and silently invalidates every client.
+
+- name: Install OpenVPN
+  apt:
+    name:
+      - openvpn
+      - iptables
+    state: present
+    update_cache: true
+
+- name: Create OpenVPN directories
+  file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ openvpn_dir }}/server", mode: "0750" }
+    - { path: "{{ openvpn_pki_dir }}", mode: "0700" }
+    - { path: "{{ openvpn_log_dir }}", mode: "0750" }
+
+- name: Write CA cert
+  copy:
+    dest: "{{ openvpn_pki_dir }}/ca.crt"
+    content: "{{ vault_openvpn_ca_cert }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart openvpn server
+  no_log: false   # Art 14: cert is not secret, do not hide
+
+- name: Write server cert
+  copy:
+    dest: "{{ openvpn_pki_dir }}/server.crt"
+    content: "{{ vault_openvpn_server_cert }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart openvpn server
+
+- name: Write server key
+  copy:
+    dest: "{{ openvpn_pki_dir }}/server.key"
+    content: "{{ vault_openvpn_server_key }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart openvpn server
+  no_log: true
+
+- name: Write DH params
+  copy:
+    dest: "{{ openvpn_pki_dir }}/dh.pem"
+    content: "{{ vault_openvpn_dh_params }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart openvpn server
+
+- name: Write tls-auth static key
+  copy:
+    dest: "{{ openvpn_pki_dir }}/ta.key"
+    content: "{{ vault_openvpn_tls_auth_key }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  when: openvpn_tls_auth_enabled
+  notify: Restart openvpn server
+  no_log: true
+
+- name: Deploy server config
+  template:
+    src: server.conf.j2
+    dest: "{{ openvpn_server_conf }}"
+    owner: root
+    group: root
+    mode: "0640"
+  notify: Restart openvpn server
+
+- name: Deploy openvpn-sip-filter iptables script
+  template:
+    src: openvpn-sip-filter.sh.j2
+    dest: /usr/local/sbin/openvpn-sip-filter
+    owner: root
+    group: root
+    mode: "0750"
+  notify: Reload openvpn-sip-filter chain
+
+- name: Deploy openvpn-sip-filter systemd unit
+  template:
+    src: openvpn-sip-filter.service.j2
+    dest: /etc/systemd/system/openvpn-sip-filter.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: openvpn_sip_filter_unit
+
+- name: Reload systemd after unit changes
+  systemd:
+    daemon_reload: true
+  when: openvpn_sip_filter_unit.changed
+
+- name: Enable and start openvpn-sip-filter (idempotent — applies iptables rules at boot)
+  systemd:
+    name: openvpn-sip-filter.service
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+
+- name: Enable and start openvpn server
+  systemd:
+    name: "openvpn-server@{{ openvpn_server_name }}.service"
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+
+# Idempotent verification — Art 13: the check must be able to fail while the
+# system is up. These are read-only probes.
+- name: Verify openvpn is listening on the expected port
+  wait_for:
+    port: "{{ openvpn_port }}"
+    host: "127.0.0.1"
+    timeout: 10
+    state: started
+  when: not ansible_check_mode
+  changed_when: false
+
+- name: Verify OPENVPN-SIP-FILTER chain exists
+  command: iptables -n -L OPENVPN-SIP-FILTER
+  register: openvpn_filter_chain_check
+  changed_when: false
+  when: not ansible_check_mode
+
+# Rule 1 of FORWARD must jump to OPENVPN-SIP-FILTER, else our filter sits after
+# ts-forward's -j ACCEPT (which terminates the chain) and the whole thing is
+# a no-op — exactly the Article 7 trap this role is designed to avoid.
+- name: Read current FORWARD chain
+  command: iptables -S FORWARD
+  register: openvpn_forward_rules
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Verify OPENVPN-SIP-FILTER is the first FORWARD rule
+  assert:
+    that:
+      - (openvpn_forward_rules.stdout_lines | length > 1)
+      - (openvpn_forward_rules.stdout_lines[1] == '-A FORWARD -j OPENVPN-SIP-FILTER')
+    fail_msg: >-
+      FORWARD rule 1 is not '-A FORWARD -j OPENVPN-SIP-FILTER'.
+      Something else is at position 1, which means our filter runs AFTER
+      ts-forward's ACCEPT and does not filter. Current head of FORWARD:
+      {{ openvpn_forward_rules.stdout_lines[:5] | join(' | ') }}
+  when: not ansible_check_mode
