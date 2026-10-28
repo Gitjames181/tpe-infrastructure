@@ -2,25 +2,31 @@
 [Unit]
 Description=OpenVPN SIP filter — restrict OpenVPN subnet to FusionPBX SIP/RTP only
 Documentation=file:///etc/openvpn/server/{{ openvpn_server_name }}.conf
-# Boot order matters per Art 7 and Art 15: ts-forward is installed when
-# tailscaled starts and Docker's DOCKER-USER when dockerd starts. Our chain
-# must be inserted AFTER both so it ends up ahead of their ACCEPT jumps on
-# the subsequent `iptables -I FORWARD 1`. systemd ordering only enforces
-# start order, not iptables position — the `apply` subcommand's -I 1 is what
-# actually places it; this After= avoids a reorder race on boot.
+# Both tailscaled and dockerd reinstall their custom chains and jumps on
+# restart (ts-input/ts-forward and DOCKER-USER/DOCKER-FORWARD). Our rules
+# must be reasserted at position 1 of INPUT and FORWARD after either of
+# them restarts, otherwise their newly-inserted chains leapfrog ours and
+# the filter becomes a no-op — exactly the Article 7 trap this role is
+# designed to avoid.
+#
+# `After=` orders our first-boot apply AFTER both are up (so our -I 1
+# lands on top of theirs). `PartOf=` makes systemd restart THIS unit
+# whenever tailscaled OR docker restart, which re-runs our apply and
+# reasserts position 1.
 After=network-online.target tailscaled.service docker.service
 Wants=network-online.target
-# Not Requires= — we must survive tailscaled or docker being stopped. The
-# filter is still meaningful on its own.
+PartOf=tailscaled.service docker.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/openvpn-sip-filter apply
 ExecStop=/usr/local/sbin/openvpn-sip-filter remove
-# Re-apply on reload (nothing calls us this way today, but it keeps the unit
-# honest for an operator running `systemctl reload openvpn-sip-filter`).
 ExecReload=/usr/local/sbin/openvpn-sip-filter apply
 
 [Install]
 WantedBy=multi-user.target
+# Also pull us into tailscaled's and docker's `Wants` set at enable time —
+# this is what completes the PartOf= contract. Without it, PartOf= alone
+# does not install the reverse dependency.
+WantedBy=tailscaled.service docker.service

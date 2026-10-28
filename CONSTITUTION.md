@@ -248,12 +248,15 @@ than extending the set by one UDP port on `tpe-px1`.
   impersonate the server). Server cert signed by a role-managed CA; CA material in SOPS
   ([Article 12](#article-12--secrets-live-in-sops-never-in-a-template-a-var-file-or-a-transcript)).
   No `auth-user-pass` — Yealink has no interactive input.
-- **`tls-crypt` is held, pending firmware confirmation on the installed T31P.** `tls-crypt` would
-  make unauthenticated probes see noise rather than an OpenVPN handshake, and is strictly stronger
-  than the older `tls-auth`. T31P firmwares prior to the OpenSSL-1.1 cutover do not support it, and
-  the role must not refuse to connect a working phone. Current behaviour: `tls-auth` with a
-  pre-shared `ta.key` on both ends (HMACs the control channel; universally supported). Upgrade path
-  to `tls-crypt` is documented in `roles/openvpn_server/README.md` and is a one-flag flip.
+- **`tls-crypt` is held, pending vendor documentation.** `tls-crypt` would make unauthenticated
+  probes see noise rather than an OpenVPN handshake, and is strictly stronger than the older
+  `tls-auth`. This repo does not ship a "firmware ≥ x.y" threshold because the mapping of a
+  Yealink firmware version to supported OpenVPN control-channel directives is not something this
+  repo can verify without the vendor's own documentation in hand. Current behaviour: `tls-auth`
+  with a pre-shared `ta.key` on both ends — HMACs the control channel; the behaviour this role
+  targets today is `tls-auth` against clients explicitly configured for it. Upgrade path to
+  `tls-crypt` is documented in `roles/openvpn_server/README.md` and is a one-flag flip, gated on
+  vendor documentation confirming the directive is accepted.
 - **Management socket is loopback-bound.** `management 127.0.0.1 7505` with
   `management-client-auth`; no world-reachable control plane.
 - **No `redirect-gateway`.** The server pushes `route 100.64.0.2 255.255.255.255` and nothing else;

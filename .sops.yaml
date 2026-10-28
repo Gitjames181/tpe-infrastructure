@@ -2,6 +2,7 @@ creation_rules:
   - path_regex: ansible/vars/vault\.yml$
     age: >-
       age1t5ccfp07h5puujsav36z38zh0urgx9r7kzt7e6qpg4vc50d72esqw6uu5d
-  - path_regex: secrets/openvpn/clients/.*\.ovpn\.enc$
-    age: >-
-      age1t5ccfp07h5puujsav36z38zh0urgx9r7kzt7e6qpg4vc50d72esqw6uu5d
+# OpenVPN client bundles are deliberately NOT committed, even SOPS-encrypted.
+# The CA on the operator workstation is the source of truth; a lost client
+# bundle is re-issued (with a different cert) rather than retrieved. See
+# roles/openvpn_server/README.md § Issuing a client.

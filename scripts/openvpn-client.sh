@@ -1,48 +1,72 @@
 #!/usr/bin/env bash
-# Usage: bash scripts/openvpn-client.sh <client-name>
+# Usage: bash scripts/openvpn-client.sh <client-name> [<output-dir>]
 #
 # Issues a client certificate against the OpenVPN CA for `<client-name>`,
-# assembles a Yealink-ready `.ovpn` bundle (SIP-T31P reads either a single
-# .ovpn or a tgz with ca.crt/client.crt/client.key/ta.key), and writes two
-# copies:
+# assembles the archive format Yealink firmware expects, and writes it to
+# `<output-dir>` (default: $HOME/tpe-openvpn-clients, OUTSIDE the repo).
 #
-#   out/<client-name>.ovpn            — unencrypted, for immediate delivery
-#   secrets/openvpn/clients/<name>.enc — SOPS-encrypted, repo-stored archive
+# Yealink firmware does not accept a bare `.ovpn`. It accepts a tar archive
+# with this exact layout (confirmed by Yealink's own
+# "Configuring OpenVPN Feature on Yealink IP Phones" tech note):
+#
+#   openvpn.tar
+#   ├── vpn.cnf              # the config, NOT named client.ovpn
+#   └── keys/
+#       ├── ca.crt
+#       ├── client.crt
+#       ├── client.key
+#       └── ta.key           # when tls-auth is in use
+#
+# vpn.cnf must reference `ca /yealink/config/openvpn/keys/ca.crt` etc. —
+# the firmware extracts the tar into that path and resolves relative paths
+# against the firmware's install dir, not the tar root. See
+# /yealink/config/openvpn/keys/ in Yealink's documentation.
+#
+# Directives chosen conservatively (no model-version claim):
+#   proto udp, cipher AES-256-CBC, auth SHA256, tls-auth key-direction 1,
+#   remote-cert-tls server, no comp-lzo (deprecated upstream, server-side
+#   mismatch would silently drop packets).
+#
+# The bundle is NOT written anywhere inside this repo and no copy is
+# SOPS-committed. Private-key material lives on the operator workstation
+# and is uploaded to the phone over HTTPS, then deleted. The CA private
+# key is NOT shipped in the bundle and is never deployed to tpe-px1.
 #
 # Preconditions:
-#   - You have the easy-rsa PKI directory from the OpenVPN bootstrap step
-#     (roles/openvpn_server/README.md § Bootstrap) at $EASYRSA_DIR.
-#   - You have the age key the vault was encrypted with (same key encrypts
-#     the client archive, so a re-issue is deterministic).
-#   - You have the CA key — this script signs a new client cert.
-#
-# This script runs ENTIRELY LOCALLY. It does NOT ssh into tpe-px1. The server
-# does not need to see client keys; only the client cert's public half ever
-# matters to the server, and the CA on the server is what validates it.
-#
-# After running:
-#   1. Upload out/<name>.ovpn to the Yealink's web UI at
-#      Network → OpenVPN → Upload OpenVPN Config File.
-#   2. Delete out/<name>.ovpn (private key material on local disk).
+#   - EASYRSA_DIR (default $HOME/tpe-openvpn-ca) holds the operator-side
+#     easy-rsa PKI from the role's bootstrap. CA private key stays here.
+#   - TA_KEY (default $EASYRSA_DIR/ta.key) is the OpenVPN static key.
+#   - SERVER_PUBLIC_IP + SERVER_PORT + SERVER_PROTO (defaults match the
+#     role's defaults).
 
 set -euo pipefail
 
 CLIENT="${1:-}"
+OUT_DIR="${2:-${TPE_OPENVPN_CLIENT_OUT:-$HOME/tpe-openvpn-clients}}"
+
 if [ -z "$CLIENT" ] || ! [[ "$CLIENT" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]]; then
-  echo "usage: $0 <client-name>   (letters/digits/dot/underscore/dash, 1-63)" >&2
+  echo "usage: $0 <client-name> [<output-dir>]" >&2
+  echo "       <client-name> is letters/digits/dot/underscore/dash, 1-63" >&2
   exit 2
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+case "$OUT_DIR" in
+  "$REPO_ROOT"|"$REPO_ROOT"/*)
+    echo "refusing to write bundle under the repo: $OUT_DIR" >&2
+    echo "bundles contain client private keys; keep them off Git." >&2
+    exit 2
+    ;;
+esac
+
 EASYRSA_DIR="${EASYRSA_DIR:-$HOME/tpe-openvpn-ca}"
 TA_KEY="${TA_KEY:-$EASYRSA_DIR/ta.key}"
 SERVER_PUBLIC_IP="${SERVER_PUBLIC_IP:-89.167.82.220}"
 SERVER_PORT="${SERVER_PORT:-1194}"
 SERVER_PROTO="${SERVER_PROTO:-udp}"
 
-OUT_DIR="$REPO_ROOT/out"
-SECRETS_DIR="$REPO_ROOT/secrets/openvpn/clients"
-mkdir -p "$OUT_DIR" "$SECRETS_DIR"
+mkdir -p "$OUT_DIR"
+umask 077
 
 if [ ! -f "$EASYRSA_DIR/easyrsa" ]; then
   echo "easy-rsa PKI not found at $EASYRSA_DIR" >&2
@@ -72,13 +96,25 @@ for f in "$CA_CRT" "$CLIENT_CRT" "$CLIENT_KEY" "$TA_KEY"; do
   [ -s "$f" ] || { echo "missing or empty: $f" >&2; exit 5; }
 done
 
-# Yealink SIP-T31P reads a single `.ovpn` with inline PEM, which is the
-# cleanest format — one file, no tar. Falls back to tgz when the firmware
-# does not inline. Produce both; let the operator pick.
-OVPN="$OUT_DIR/$CLIENT.ovpn"
-umask 077
-{
-  cat <<EOF
+STAGE="$(mktemp -d -t tpe-openvpn-client.XXXXXXXX)"
+trap 'rm -rf "$STAGE"' EXIT
+
+mkdir -p "$STAGE/keys"
+# File names are what Yealink's firmware looks for by convention.
+# Yealink's cert extensions are x509-serialized by OpenVPN at parse time,
+# so .crt vs .pem is immaterial — we use .crt to match Yealink's docs.
+cp "$CA_CRT"     "$STAGE/keys/ca.crt"
+cp "$CLIENT_CRT" "$STAGE/keys/client.crt"
+cp "$CLIENT_KEY" "$STAGE/keys/client.key"
+cp "$TA_KEY"     "$STAGE/keys/ta.key"
+chmod 600 "$STAGE/keys/client.key" "$STAGE/keys/ta.key"
+chmod 644 "$STAGE/keys/ca.crt" "$STAGE/keys/client.crt"
+
+cat > "$STAGE/vpn.cnf" <<EOF
+# vpn.cnf for Yealink SIP-T31P — issued $(date -u +%FT%TZ) for client '$CLIENT'.
+# Extracted by firmware into /yealink/config/openvpn/, so key paths
+# resolve against the install dir, not the archive root.
+
 client
 dev tun
 proto $SERVER_PROTO
@@ -87,41 +123,46 @@ resolv-retry infinite
 nobind
 persist-key
 persist-tun
+
+ca   /yealink/config/openvpn/keys/ca.crt
+cert /yealink/config/openvpn/keys/client.crt
+key  /yealink/config/openvpn/keys/client.key
+
 remote-cert-tls server
-cipher AES-256-GCM
-auth SHA256
+
+# Static-key control-channel auth. tls-crypt is NOT enabled — if the
+# installed firmware is confirmed by Yealink documentation to accept
+# the tls-crypt directive, swap this line and re-generate.
+tls-auth /yealink/config/openvpn/keys/ta.key 1
+
+# Transport ciphers — conservative choices with the broadest firmware
+# coverage. GCM / AEAD may or may not be supported; CBC+SHA256 is.
+cipher AES-256-CBC
+auth   SHA256
+
+# No comp-lzo — deprecated in OpenVPN 2.5 and the server does not negotiate
+# it. Enabling it client-side without the server agreeing silently drops
+# packets.
+
 verb 3
-
-<ca>
-$(cat "$CA_CRT")
-</ca>
-<cert>
-$(cat "$CLIENT_CRT")
-</cert>
-<key>
-$(cat "$CLIENT_KEY")
-</key>
-
-# tls-auth today — flip to tls-crypt once T31P firmware is confirmed
-# (see roles/openvpn_server/README.md § Upgrading to tls-crypt).
-key-direction 1
-<tls-auth>
-$(cat "$TA_KEY")
-</tls-auth>
 EOF
-} > "$OVPN"
+chmod 644 "$STAGE/vpn.cnf"
 
-# Encrypted archive copy for the repo. .enc is a SOPS-encrypted copy of the
-# same .ovpn. Age recipient reused from .sops.yaml so recovery = decrypt.
-if command -v sops >/dev/null 2>&1 && [ -f "$REPO_ROOT/.sops.yaml" ]; then
-  ENCRYPTED="$SECRETS_DIR/$CLIENT.ovpn.enc"
-  sops --encrypt --input-type binary --output-type binary "$OVPN" > "$ENCRYPTED"
-  echo "wrote: $ENCRYPTED  (encrypted)"
-else
-  echo "WARNING: sops not available or .sops.yaml missing — skipping encrypted archive." >&2
-fi
+# Build the tar deterministically — sorted, with no owner/group metadata.
+# The phone's firmware does not care but reproducible bundles are easier
+# to diff when revoking + reissuing.
+BUNDLE="$OUT_DIR/${CLIENT}-openvpn.tar"
+tar -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner \
+    --mtime=@0 -cf "$BUNDLE" vpn.cnf keys/
 
-echo "wrote: $OVPN  (plaintext — upload to the phone then delete)"
+chmod 600 "$BUNDLE"
+
 echo
-echo "Fingerprint for the record:"
-openssl x509 -in "$CLIENT_CRT" -noout -fingerprint -sha256
+echo "wrote: $BUNDLE"
+echo "       size:        $(stat -f %z "$BUNDLE" 2>/dev/null || stat -c %s "$BUNDLE") bytes"
+echo "       SHA256:      $(openssl dgst -sha256 "$BUNDLE" | awk '{print $NF}')"
+echo "       client cert: $(openssl x509 -in "$CLIENT_CRT" -noout -fingerprint -sha256 | awk -F= '{print $NF}')"
+echo
+echo "Upload at the phone's web UI → Network → OpenVPN → Upload OpenVPN"
+echo "Config Archive. Then delete this file:"
+echo "  rm $BUNDLE"

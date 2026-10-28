@@ -34,6 +34,9 @@
       roles/openvpn_server/README.md § Bootstrap for how to generate them, then
       load into SOPS. The role does NOT auto-generate on the host because then
       a host rebuild rotates the CA and silently invalidates every client.
+  # Suppress the assert's auto-dump of the condition expressions — those
+  # expand each `vault_openvpn_*` fact, which includes the private key.
+  no_log: true
 
 - name: Install OpenVPN
   apt:
@@ -63,7 +66,7 @@
     group: root
     mode: "0644"
   notify: Restart openvpn server
-  no_log: false   # Art 14: cert is not secret, do not hide
+  # Public PEM — safe to appear in --diff.
 
 - name: Write server cert
   copy:
@@ -73,6 +76,7 @@
     group: root
     mode: "0644"
   notify: Restart openvpn server
+  # Public PEM — safe to appear in --diff.
 
 - name: Write server key
   copy:
@@ -82,6 +86,9 @@
     group: root
     mode: "0600"
   notify: Restart openvpn server
+  # Private key — --diff of `copy` reads back and prints the full file. The
+  # `copy` module's own banner also includes `content` in its args dump when
+  # the task runs non-quiet. Hide both.
   no_log: true
 
 - name: Write DH params
@@ -92,6 +99,7 @@
     group: root
     mode: "0644"
   notify: Restart openvpn server
+  # DH parameters are server-side public primes, not secret.
 
 - name: Write tls-auth static key
   copy:
@@ -102,6 +110,7 @@
     mode: "0600"
   when: openvpn_tls_auth_enabled
   notify: Restart openvpn server
+  # Static shared secret — same rationale as server.key.
   no_log: true
 
 - name: Deploy server config
@@ -136,6 +145,9 @@
     daemon_reload: true
   when: openvpn_sip_filter_unit.changed
 
+# Ordering: start the filter BEFORE the OpenVPN daemon. Starting them the
+# other way around would leave a (brief, but real) window where peers could
+# connect to the daemon with no isolation in place.
 - name: Enable and start openvpn-sip-filter (idempotent — applies iptables rules at boot)
   systemd:
     name: openvpn-sip-filter.service
@@ -150,8 +162,7 @@
     state: started
   when: not ansible_check_mode
 
-# Idempotent verification — Art 13: the check must be able to fail while the
-# system is up. These are read-only probes.
+# Verification — read-only probes against the live state.
 - name: Verify openvpn is listening on the expected port
   wait_for:
     port: "{{ openvpn_port }}"
@@ -161,29 +172,53 @@
   when: not ansible_check_mode
   changed_when: false
 
-- name: Verify OPENVPN-SIP-FILTER chain exists
-  command: iptables -n -L OPENVPN-SIP-FILTER
-  register: openvpn_filter_chain_check
+- name: Verify OPENVPN-SIP-INPUT chain exists
+  command: iptables -n -L OPENVPN-SIP-INPUT
   changed_when: false
   when: not ansible_check_mode
 
-# Rule 1 of FORWARD must jump to OPENVPN-SIP-FILTER, else our filter sits after
-# ts-forward's -j ACCEPT (which terminates the chain) and the whole thing is
-# a no-op — exactly the Article 7 trap this role is designed to avoid.
+- name: Verify OPENVPN-SIP-FORWARD chain exists
+  command: iptables -n -L OPENVPN-SIP-FORWARD
+  changed_when: false
+  when: not ansible_check_mode
+
+# Rule 1 of each parent chain must jump to our filter — else ts-input or
+# ts-forward's ACCEPT terminates the chain before we see the packet, and the
+# filter becomes a no-op. See CONSTITUTION.md Article 7.
+- name: Read current INPUT chain
+  command: iptables -S INPUT
+  register: openvpn_input_rules
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Read current FORWARD chain
   command: iptables -S FORWARD
   register: openvpn_forward_rules
   changed_when: false
   when: not ansible_check_mode
 
-- name: Verify OPENVPN-SIP-FILTER is the first FORWARD rule
+- name: Verify OPENVPN-SIP-INPUT is the first INPUT rule
+  assert:
+    that:
+      - (openvpn_input_rules.stdout_lines | length > 1)
+      - (openvpn_input_rules.stdout_lines[1] == '-A INPUT -j OPENVPN-SIP-INPUT')
+    fail_msg: >-
+      INPUT rule 1 is not '-A INPUT -j OPENVPN-SIP-INPUT'. Something else
+      sits at position 1 — likely ts-input, meaning tailscaled restarted
+      after openvpn-sip-filter and the PartOf= contract did not re-fire
+      the apply. Investigate `systemctl status openvpn-sip-filter` and
+      `journalctl -u openvpn-sip-filter`. Head of INPUT:
+      {{ openvpn_input_rules.stdout_lines[:5] | join(' | ') }}
+  when: not ansible_check_mode
+
+- name: Verify OPENVPN-SIP-FORWARD is the first FORWARD rule
   assert:
     that:
       - (openvpn_forward_rules.stdout_lines | length > 1)
-      - (openvpn_forward_rules.stdout_lines[1] == '-A FORWARD -j OPENVPN-SIP-FILTER')
+      - (openvpn_forward_rules.stdout_lines[1] == '-A FORWARD -j OPENVPN-SIP-FORWARD')
     fail_msg: >-
-      FORWARD rule 1 is not '-A FORWARD -j OPENVPN-SIP-FILTER'.
-      Something else is at position 1, which means our filter runs AFTER
-      ts-forward's ACCEPT and does not filter. Current head of FORWARD:
+      FORWARD rule 1 is not '-A FORWARD -j OPENVPN-SIP-FORWARD'. See the
+      INPUT assertion above for the usual cause (tailscaled or dockerd
+      restarted and leapfrogged us). Head of FORWARD:
       {{ openvpn_forward_rules.stdout_lines[:5] | join(' | ') }}
   when: not ansible_check_mode

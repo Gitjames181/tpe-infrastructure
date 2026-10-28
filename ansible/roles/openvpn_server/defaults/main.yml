@@ -35,12 +35,17 @@ openvpn_rtp_port_max: 32768
 openvpn_pushed_routes:
   - "{{ openvpn_sip_target_ip }} 255.255.255.255"
 
-# Transport ciphers. GCM data channel; SHA256 HMAC on the (now redundant)
-# control-channel auth. `tls-crypt` is a one-flag upgrade from `tls-auth` once
-# the T31P firmware is confirmed to support it (OpenSSL 1.1-era).
-openvpn_cipher: AES-256-GCM
+# Transport ciphers. CBC rather than GCM, deliberately: Yealink firmware's
+# OpenVPN implementation is not documented to negotiate AEAD ciphers, and a
+# server/client cipher mismatch silently drops packets at the data channel.
+# CBC+SHA256 is the broadest-compatibility pair. If every connecting client's
+# documentation confirms AES-256-GCM, swap this to GCM and re-issue bundles.
+openvpn_cipher: AES-256-CBC
 openvpn_auth: SHA256
-openvpn_tls_crypt_enabled: false   # see roles/openvpn_server/README.md
+# tls-crypt is NOT enabled. The upgrade requires client firmware that is
+# documented by its vendor to accept the `tls-crypt` directive — do not flip
+# on an OpenVPN-version guess. See roles/openvpn_server/README.md.
+openvpn_tls_crypt_enabled: false
 openvpn_tls_auth_enabled: true
 
 # Management socket for the openvpn-client bundle script to query status. Bound

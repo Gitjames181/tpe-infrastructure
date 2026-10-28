@@ -1,27 +1,35 @@
 #!/usr/bin/env bash
 {{ ansible_managed | comment }}
 # =============================================================================
-# openvpn-sip-filter — install the OPENVPN-SIP-FILTER chain and bolt it to the
-# top of FORWARD on tpe-px1.
+# openvpn-sip-filter — isolate the OpenVPN client subnet.
 #
-# Why a dedicated chain, inserted at position 1 of FORWARD:
+# Two chains, both bolted to the top of the filter table on tpe-px1:
 #
-#   Tailscale's `ts-forward` jumps from FORWARD and terminates with
-#   `-j ACCEPT` for anything coming in on `tailscale0`. Docker's `DOCKER-USER`
-#   is also a terminating jump. A filter rule placed AFTER either is a no-op,
-#   which is exactly the trap Article 7 of CONSTITUTION.md warns about. The
-#   only safe place for OpenVPN subnet filtering is before both: FORWARD
-#   position 1.
+#   OPENVPN-SIP-INPUT    — jumped from INPUT position 1, filters packets
+#                          destined for THIS HOST that arrived on tun+.
+#                          Everything is dropped except what the OpenVPN
+#                          control plane itself needs (1194/udp on the
+#                          server reaches INPUT from eth0, not tun+ — this
+#                          chain is about peers' post-tunnel reach into
+#                          tpe-px1 directly, e.g. 10.9.0.1 on the server
+#                          endpoint of the tunnel).
 #
-# What it enforces: traffic from the OpenVPN subnet ({{ openvpn_subnet_cidr }})
-# going OUT via tailscale0 is accepted ONLY for the SIP + RTP ports on
-# {{ openvpn_sip_target_ip }}. Everything else from the OpenVPN subnet is
-# dropped.  Nothing on the tailnet (headscale UI, komodo, DNS, netdata, DB,
-# other hosts) is reachable from a connected phone.
+#   OPENVPN-SIP-FORWARD  — jumped from FORWARD position 1, filters packets
+#                          being forwarded between tun+ and tailscale0.
+#                          ONLY the FusionPBX SIP + RTP tuples on
+#                          {{ openvpn_sip_target_ip }} are accepted.
 #
-# `apply` is idempotent — it flushes the OPENVPN-SIP-FILTER chain, repopulates
-# it, and ensures the FORWARD-position-1 jump is present exactly once.
-# `remove` is the reverse. The systemd unit calls `apply` on boot.
+# Why not UFW? Three answers:
+#   1. ufw manages INPUT/FORWARD policy and ordering with its own custom
+#      chains. ts-input is INSERTED at position 1 of INPUT by tailscaled on
+#      every start — a UFW rule to filter tun+ ends up after that ACCEPT.
+#   2. Likewise, ts-forward's -j ACCEPT terminates the FORWARD chain before
+#      ufw-before-forward or DOCKER-USER. The ONLY safe place for OpenVPN
+#      subnet filtering is INPUT position 1 / FORWARD position 1 — i.e.
+#      before Tailscale's own jumps. (CONSTITUTION.md Art 7.)
+#   3. Tailscale and Docker both reinstall their chains on restart, which
+#      is why this script is called by a systemd unit `BindsTo=` /
+#      `PartOf=` tailscaled + docker — any restart reasserts our position.
 # =============================================================================
 
 set -euo pipefail
@@ -34,86 +42,137 @@ RTP_MAX='{{ openvpn_rtp_port_max }}'
 TAILSCALE_IF='tailscale0'
 
 ensure_chain() {
-  iptables -n -L OPENVPN-SIP-FILTER >/dev/null 2>&1 \
-    || iptables -N OPENVPN-SIP-FILTER
+  local chain="$1"
+  iptables -n -L "$chain" >/dev/null 2>&1 || iptables -N "$chain"
 }
 
 flush_chain() {
-  iptables -F OPENVPN-SIP-FILTER
+  iptables -F "$1"
 }
 
-populate_chain() {
-  # Allow the exact SIP + RTP tuples the Yealink needs.
-  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -o "$TAILSCALE_IF" \
+populate_forward_chain() {
+  # Allow the exact SIP + RTP tuples the phone needs — nothing else.
+  iptables -A OPENVPN-SIP-FORWARD -s "$SUBNET" -o "$TAILSCALE_IF" \
     -d "$TARGET" -p udp --dport "$SIP_PORT" -j ACCEPT \
     -m comment --comment "SIP signalling to FusionPBX"
-  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -o "$TAILSCALE_IF" \
+  iptables -A OPENVPN-SIP-FORWARD -s "$SUBNET" -o "$TAILSCALE_IF" \
     -d "$TARGET" -p tcp --dport "$SIP_PORT" -j ACCEPT \
     -m comment --comment "SIP signalling (TCP) to FusionPBX"
-  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -o "$TAILSCALE_IF" \
+  iptables -A OPENVPN-SIP-FORWARD -s "$SUBNET" -o "$TAILSCALE_IF" \
     -d "$TARGET" -p udp --dport "${RTP_MIN}:${RTP_MAX}" -j ACCEPT \
     -m comment --comment "RTP media to FusionPBX"
 
-  # Return traffic for the above tuples.  Established flows are already
-  # covered by the catch-all `-m conntrack --ctstate ESTABLISHED,RELATED`
-  # that normally sits ahead of DOCKER-USER, but we add our own established
-  # match so this chain is self-sufficient regardless of what else lives in
-  # FORWARD.
-  iptables -A OPENVPN-SIP-FILTER \
+  # Return traffic for the above flows.
+  iptables -A OPENVPN-SIP-FORWARD \
     -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
     -m comment --comment "return traffic for allowed flows"
 
-  # Everything else from this subnet is dropped. Logged at a low rate so an
-  # abuse pattern is visible but a stray probe does not fill /var/log.
-  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" \
+  # Rate-limited log of OpenVPN-subnet denies.
+  iptables -A OPENVPN-SIP-FORWARD -s "$SUBNET" \
     -m limit --limit 6/min --limit-burst 10 \
-    -j LOG --log-prefix "openvpn-sip-filter deny: " --log-level 6
-  iptables -A OPENVPN-SIP-FILTER -s "$SUBNET" -j DROP
+    -j LOG --log-prefix "openvpn-sip-fwd deny: " --log-level 6
+  iptables -A OPENVPN-SIP-FORWARD -s "$SUBNET" -j DROP
 
-  # Packets that are not from our subnet fall through to the next FORWARD
-  # rule — this chain only acts on OpenVPN clients.
-  iptables -A OPENVPN-SIP-FILTER -j RETURN
+  # Not from our subnet — fall through to the rest of FORWARD.
+  iptables -A OPENVPN-SIP-FORWARD -j RETURN
+}
+
+populate_input_chain() {
+  # ICMP echo from an OpenVPN peer to the tunnel endpoint is a diagnostic
+  # convenience — the connected phone's own `ping 10.9.0.1` is the quickest
+  # proof the tunnel is up. Narrowly: echo-request only, rate-limited.
+  iptables -A OPENVPN-SIP-INPUT -i tun+ -s "$SUBNET" \
+    -p icmp --icmp-type echo-request \
+    -m limit --limit 10/sec --limit-burst 20 -j ACCEPT \
+    -m comment --comment "ICMP ping to tunnel endpoint — diagnostic"
+
+  # Return traffic for anything the OpenVPN server itself initiated outward
+  # on tun+ (none today — this is prophylactic).
+  iptables -A OPENVPN-SIP-INPUT -i tun+ \
+    -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
+    -m comment --comment "return traffic for server-initiated flows"
+
+  # Rate-limited log of attempts to reach tpe-px1 itself from inside the
+  # tunnel. A phone trying 22/443/19999/53/8085 would appear here — those
+  # are the services we specifically do NOT expose to the OpenVPN subnet.
+  iptables -A OPENVPN-SIP-INPUT -i tun+ -s "$SUBNET" \
+    -m limit --limit 6/min --limit-burst 10 \
+    -j LOG --log-prefix "openvpn-sip-in deny: " --log-level 6
+  iptables -A OPENVPN-SIP-INPUT -i tun+ -s "$SUBNET" -j DROP
+
+  # Packets not on tun+ fall through to the normal INPUT chain. In
+  # particular, 1194/udp from the public interface (eth0) arrives via
+  # INPUT, is handled by ufw's existing allow rule, and OpenVPN's own
+  # socket accepts it — nothing in THIS chain should see it.
+  iptables -A OPENVPN-SIP-INPUT -j RETURN
 }
 
 ensure_jump() {
-  # The jump to OPENVPN-SIP-FILTER must be rule 1 of FORWARD. If it is
-  # already there, do nothing. If it is anywhere else, remove it first then
-  # reinsert at position 1.
-  if iptables -S FORWARD | awk 'NR==2' | grep -qxF -- '-A FORWARD -j OPENVPN-SIP-FILTER'; then
+  # Jump must be rule 1 of the parent chain. If it is already there, do
+  # nothing. If it is elsewhere, remove and reinsert at position 1.
+  local parent="$1"       # INPUT | FORWARD
+  local child="$2"        # OPENVPN-SIP-INPUT | OPENVPN-SIP-FORWARD
+  local want="-A $parent -j $child"
+
+  # `iptables -S` lists -P on line 1, then -A rules in order. First -A is
+  # line 2 — that is "position 1" of the chain's actual rules.
+  local first
+  first="$(iptables -S "$parent" | awk 'NR==2 {print; exit}')"
+  if [ "$first" = "$want" ]; then
     return 0
   fi
-  while iptables -C FORWARD -j OPENVPN-SIP-FILTER 2>/dev/null; do
-    iptables -D FORWARD -j OPENVPN-SIP-FILTER
+
+  while iptables -C "$parent" -j "$child" 2>/dev/null; do
+    iptables -D "$parent" -j "$child"
   done
-  iptables -I FORWARD 1 -j OPENVPN-SIP-FILTER
+  iptables -I "$parent" 1 -j "$child"
 }
 
 remove_jump() {
-  while iptables -C FORWARD -j OPENVPN-SIP-FILTER 2>/dev/null; do
-    iptables -D FORWARD -j OPENVPN-SIP-FILTER
+  local parent="$1"
+  local child="$2"
+  while iptables -C "$parent" -j "$child" 2>/dev/null; do
+    iptables -D "$parent" -j "$child"
   done
+}
+
+destroy_chain() {
+  local chain="$1"
+  if iptables -n -L "$chain" >/dev/null 2>&1; then
+    iptables -F "$chain"
+    iptables -X "$chain"
+  fi
 }
 
 case "${1:-apply}" in
   apply)
-    ensure_chain
-    flush_chain
-    populate_chain
-    ensure_jump
+    ensure_chain OPENVPN-SIP-INPUT
+    flush_chain  OPENVPN-SIP-INPUT
+    populate_input_chain
+
+    ensure_chain OPENVPN-SIP-FORWARD
+    flush_chain  OPENVPN-SIP-FORWARD
+    populate_forward_chain
+
+    ensure_jump INPUT   OPENVPN-SIP-INPUT
+    ensure_jump FORWARD OPENVPN-SIP-FORWARD
     ;;
   remove)
-    remove_jump
-    if iptables -n -L OPENVPN-SIP-FILTER >/dev/null 2>&1; then
-      iptables -F OPENVPN-SIP-FILTER
-      iptables -X OPENVPN-SIP-FILTER
-    fi
+    remove_jump INPUT   OPENVPN-SIP-INPUT
+    remove_jump FORWARD OPENVPN-SIP-FORWARD
+    destroy_chain OPENVPN-SIP-INPUT
+    destroy_chain OPENVPN-SIP-FORWARD
     ;;
   status)
-    echo '== OPENVPN-SIP-FILTER =='
-    iptables -n -L OPENVPN-SIP-FILTER -v --line-numbers
-    echo
+    for chain in OPENVPN-SIP-INPUT OPENVPN-SIP-FORWARD; do
+      echo "== $chain =="
+      iptables -n -L "$chain" -v --line-numbers 2>&1
+      echo
+    done
+    echo '== INPUT head =='
+    iptables -S INPUT | head -3
     echo '== FORWARD head =='
-    iptables -S FORWARD | head -5
+    iptables -S FORWARD | head -3
     ;;
   *)
     echo "usage: $0 {apply|remove|status}" >&2
