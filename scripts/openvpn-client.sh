@@ -68,24 +68,28 @@ SERVER_PROTO="${SERVER_PROTO:-udp}"
 mkdir -p "$OUT_DIR"
 umask 077
 
-if [ ! -f "$EASYRSA_DIR/easyrsa" ]; then
-  echo "easy-rsa PKI not found at $EASYRSA_DIR" >&2
-  echo "Set EASYRSA_DIR or run the bootstrap in roles/openvpn_server/README.md first." >&2
+PKI="$EASYRSA_DIR/pki"
+if [ ! -f "$PKI/ca.crt" ] || [ ! -f "$PKI/private/ca.key" ]; then
+  echo "easy-rsa CA not found under $EASYRSA_DIR/pki/" >&2
+  echo "Expected files: ca.crt and private/ca.key." >&2
+  echo "Run the bootstrap in roles/openvpn_server/README.md § Bootstrap first." >&2
   exit 3
 fi
-
-PKI="$EASYRSA_DIR/pki"
+if ! command -v easyrsa >/dev/null 2>&1; then
+  echo "easyrsa not on \$PATH. Install it (brew install easy-rsa / apt install easy-rsa)." >&2
+  exit 3
+fi
 if [ -f "$PKI/issued/$CLIENT.crt" ]; then
   echo "A client cert for '$CLIENT' already exists." >&2
-  echo "Revoke the old one first:  (cd $EASYRSA_DIR && ./easyrsa revoke $CLIENT)" >&2
+  echo "Revoke the old one first:  (cd $EASYRSA_DIR && easyrsa --pki-dir=$EASYRSA_DIR/pki --vars=$EASYRSA_DIR/vars revoke $CLIENT)" >&2
   echo "...or pass a different name." >&2
   exit 4
 fi
 
 (
   cd "$EASYRSA_DIR"
-  ./easyrsa --batch gen-req "$CLIENT" nopass
-  ./easyrsa --batch sign-req client "$CLIENT"
+  easyrsa --pki-dir="$PKI" --vars="$EASYRSA_DIR/vars" --batch gen-req "$CLIENT" nopass
+  easyrsa --pki-dir="$PKI" --vars="$EASYRSA_DIR/vars" --batch sign-req client "$CLIENT"
 )
 
 CA_CRT="$PKI/ca.crt"
@@ -148,12 +152,18 @@ verb 3
 EOF
 chmod 644 "$STAGE/vpn.cnf"
 
-# Build the tar deterministically — sorted, with no owner/group metadata.
-# The phone's firmware does not care but reproducible bundles are easier
-# to diff when revoking + reissuing.
+# Build the tar. GNU tar supports --sort / --owner / --mtime for reproducible
+# output; BSD tar (macOS default) does not. Use GNU tar when available —
+# `gtar` on macOS via `brew install gnu-tar`, system tar on Linux — and
+# otherwise fall back to a plain tar.
 BUNDLE="$OUT_DIR/${CLIENT}-openvpn.tar"
-tar -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner \
+if command -v gtar >/dev/null 2>&1; then TAR=gtar; else TAR=tar; fi
+if "$TAR" --help 2>&1 | grep -q -- '--sort'; then
+  "$TAR" -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner \
     --mtime=@0 -cf "$BUNDLE" vpn.cnf keys/
+else
+  "$TAR" -C "$STAGE" -cf "$BUNDLE" vpn.cnf keys/
+fi
 
 chmod 600 "$BUNDLE"
 

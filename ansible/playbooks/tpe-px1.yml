@@ -22,7 +22,7 @@
 
   roles:
     - common
-    - ufw
+    - { role: ufw, tags: [ufw] }
     - fail2ban
     - crowdsec
     - netdata

@@ -162,15 +162,19 @@
     state: started
   when: not ansible_check_mode
 
-# Verification — read-only probes against the live state.
-- name: Verify openvpn is listening on the expected port
-  wait_for:
-    port: "{{ openvpn_port }}"
-    host: "127.0.0.1"
-    timeout: 10
-    state: started
-  when: not ansible_check_mode
+# Verification — read-only probes against the live state. `wait_for` does TCP
+# connects, which is useless against a UDP listener (always times out),
+# so verify via `ss -lun` instead. The server binds 0.0.0.0 by default
+# because the OpenVPN config has no `local` directive — the external
+# `local 100.64.0.2` posture does not apply here; this listener is on
+# the public interface by design.
+- name: Verify openvpn is bound to 1194/udp
+  # `ss -lun` lists UDP listeners; Local Address:Port is the fourth field
+  # (not fifth — the header reads "Local Address:Port" as one). Match the
+  # port with ":<port>" bounded by whitespace to tolerate v4/v6 forms.
+  shell: ss -lun | grep -qE ':{{ openvpn_port }}[[:space:]]'
   changed_when: false
+  when: not ansible_check_mode
 
 - name: Verify OPENVPN-SIP-INPUT chain exists
   command: iptables -n -L OPENVPN-SIP-INPUT
