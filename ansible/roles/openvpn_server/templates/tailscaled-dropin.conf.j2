@@ -1,0 +1,23 @@
+{{ ansible_managed | comment }}
+# Drop-in: re-apply the OpenVPN SIP filter after tailscaled starts/restarts.
+#
+# tailscaled installs its own ts-input / ts-forward jumps at INPUT/FORWARD
+# position 1 on every start. Our OPENVPN-SIP-{INPUT,FORWARD} chains must sit
+# ahead of those (Article 7); if tailscaled starts after our filter was
+# applied, its new rules leapfrog ours and the filter becomes a no-op.
+#
+# tailscaled inserts those chains ASYNCHRONOUSLY, after it reports ready.
+# A single ExecStartPost at tailscaled start is therefore insufficient —
+# we re-apply synchronously (so there is no window during tailscaled's
+# own early init), and then schedule two deferred re-applies (3s, 10s)
+# via transient one-shots to catch tailscaled's post-ready chain
+# installation. `systemd-run --on-active=` schedules without blocking
+# tailscaled's "started" state.
+#
+# `openvpn-sip-filter apply` is idempotent and takes <50ms. All three
+# ExecStartPost lines use `-` prefix so a failure here does not block
+# tailscaled; the next ansible deploy repairs it.
+[Service]
+ExecStartPost=-/usr/local/sbin/openvpn-sip-filter apply
+ExecStartPost=-/bin/systemd-run --quiet --unit=openvpn-sip-filter-refire-3s --on-active=3s /usr/local/sbin/openvpn-sip-filter apply
+ExecStartPost=-/bin/systemd-run --quiet --unit=openvpn-sip-filter-refire-10s --on-active=10s /usr/local/sbin/openvpn-sip-filter apply

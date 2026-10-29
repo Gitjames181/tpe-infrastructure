@@ -195,10 +195,51 @@
     mode: "0644"
   register: openvpn_sip_filter_unit
 
-- name: Reload systemd after unit changes
+# Re-apply our filter after tailscaled starts/restarts. `PartOf=` on our own
+# unit only propagates stop, not start — so when tailscaled restarts,
+# openvpn-sip-filter is torn down (ExecStop runs) and never re-started.
+# This drop-in puts the apply on tailscaled's own ExecStartPost, which fires
+# on every start/restart of tailscaled.
+- name: Install tailscaled drop-in to re-apply our filter on tailscaled restart
+  file:
+    path: /etc/systemd/system/tailscaled.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy tailscaled drop-in
+  template:
+    src: tailscaled-dropin.conf.j2
+    dest: /etc/systemd/system/tailscaled.service.d/openvpn-sip-filter.conf
+    owner: root
+    group: root
+    mode: "0644"
+  register: openvpn_tailscaled_dropin
+
+# Same reasoning for dockerd — a restart re-inserts DOCKER-USER / DOCKER-FORWARD
+# and may leapfrog our FORWARD rule-1 jump.
+- name: Install dockerd drop-in with the same ExecStartPost hook
+  file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy dockerd drop-in
+  template:
+    src: tailscaled-dropin.conf.j2
+    dest: /etc/systemd/system/docker.service.d/openvpn-sip-filter.conf
+    owner: root
+    group: root
+    mode: "0644"
+  register: openvpn_dockerd_dropin
+
+- name: Reload systemd after unit or drop-in changes
   systemd:
     daemon_reload: true
-  when: openvpn_sip_filter_unit.changed
+  when: openvpn_sip_filter_unit.changed or openvpn_tailscaled_dropin.changed or openvpn_dockerd_dropin.changed
 
 # Ordering: start the filter BEFORE the OpenVPN daemon. Starting them the
 # other way around would leave a (brief, but real) window where peers could
