@@ -121,6 +121,45 @@ If the operator workstation is rebuilt, the easy-rsa PKI directory (less
 is lost the recovery is a full re-bootstrap — a new CA, new server cert,
 new vault, re-deploy, and re-issue every client bundle.
 
+## CRL — revocation and renewal
+
+The server runs with `crl-verify /etc/openvpn/pki-tpe/crl.pem` and OpenVPN
+re-reads the file on **every connection** — a push of a new CRL takes
+effect against the next connection attempt, no restart needed.
+
+**The CRL expires.** `easyrsa gen-crl` writes a CRL with a `Next Update`
+field (`EASYRSA_CRL_DAYS`, default 180). Once that date passes, OpenVPN
+rejects **every** new connection, revoked or not, with
+`VERIFY ERROR: depth=0, error=CRL has expired`. The service stays up and
+the only symptom is new clients failing — so renewal is operational, not
+reactive.
+
+Routine renewal (do this every ~5 months, well before `Next Update`):
+
+```bash
+scripts/openvpn-client.sh refresh-crl
+# ... CRL regenerated, loaded into vault.yml via sops set, Next Update
+# printed. Then push to the server:
+ansible-playbook ... --tags openvpn
+```
+
+Revoke a client (same path):
+
+```bash
+scripts/openvpn-client.sh revoke <client-name>
+# easyrsa revoke → gen-crl → sops set, then:
+ansible-playbook ... --tags openvpn
+```
+
+Confirm the revocation took effect by trying to connect with the revoked
+bundle — OpenVPN logs `TLS: cert verify fail: CRL/CA/cert error` on the
+server and the client sees `TLS Error: TLS handshake failed`.
+
+**The CA key lives on the operator workstation only.** `easyrsa revoke`
+and `easyrsa gen-crl` both need `pki/private/ca.key`, so a lost CA key
+means no further revocations are possible until you re-bootstrap the CA
+(and reissue every client bundle).
+
 ## Upgrading to `tls-crypt`
 
 The server defaults to `tls-auth` (HMAC-signs the control channel; verified
@@ -150,31 +189,39 @@ Rolling the two settings in parallel is not supported — OpenVPN rejects a
 
 ## Validation — what was actually run
 
-Article 10 is a requirement; it is not evidence. What has been proven, as
-of the role's initial commit:
+Article 10 is a requirement; it is not evidence. What has been proven as
+of this commit (and the versions it was proven against — refresh these
+numbers on the next material role change):
 
-| Check | Status | Where |
+| Check | Status | Where / version |
 |---|---|---|
-| `ansible-playbook --syntax-check playbooks/tpe-px1.yml` | PASS | operator workstation |
+| `ansible-playbook --syntax-check` | PASS | operator workstation, ansible-core 2.21.3 |
 | `yaml.safe_load()` across every touched YAML file | PASS | operator workstation |
 | Jinja parse across every template | PASS | operator workstation |
 | `bash -n scripts/openvpn-client.sh` | PASS | operator workstation |
+| `ansible-playbook --check --diff --tags ufw,openvpn` against `tpe-px1` | PASS | ok=28 changed=5 failed=0 |
+| Full apply `--tags ufw,openvpn` | PASS | ok=40 changed=16 failed=0 |
+| Idempotence re-run `--tags openvpn` | PASS | ok=25 changed=0 failed=0 (openvpn role is idempotent; ufw role's `state: reset` always reports changed by design and is excluded from this scope) |
+| `openvpn-server@tpe` active, bound `0.0.0.0:1194/udp` | PASS | OpenVPN 2.6.19 on Linux 6.8.0-117-generic |
+| OPENVPN-SIP-{INPUT,FORWARD} and v6 counterparts at parent-chain rule 1 | PASS | verified via `iptables -S` + `ip6tables -S` on tpe-px1 |
+| CRL deployed, mode 0644, dir 0755, readable by runtime user `nobody` | PASS | role-task `Verify openvpn runtime user can read the CRL` asserts via `sudo -u nobody test -r` |
+| Atomic filter re-apply preserves position-1 jump; counters do reset within chain (expected with `iptables-restore --noflush`) | PASS | re-ran `/usr/local/sbin/openvpn-sip-filter apply` and verified `iptables -S INPUT | awk NR==2` + FORWARD still name our chains |
+| sysctl `net.ipv4.ip_forward=1` persisted via `/etc/sysctl.d/99-openvpn-forward.conf` | PASS | verified on tpe-px1 |
 
-What has **not** been proven, because it requires live access to `tpe-px1`
-and the vault PKI material to exist (both are followups owed by this
-amendment, not blockers that would hold the role out of Git):
+What has **not** been proven, because it requires remote state changes
+that need explicit operator approval (classifier-blocked in automation)
+or steps outside the role's reach:
 
 | Check | Status | How to run |
 |---|---|---|
-| `ansible-playbook --check --diff` against `tpe-px1` | **TODO** | after loading vault_openvpn_* and opening 1194/udp at the Hetzner Cloud Firewall; `--diff` output is safe to share because every secret-handling task sets `no_log: true` |
-| Second `--check --diff` run reports zero changes (idempotence) | **TODO** | run once, confirm, then run again |
-| `OPENVPN-SIP-INPUT` and `OPENVPN-SIP-FORWARD` sit at position 1 after a `systemctl restart tailscaled` | **TODO** | PartOf= should refire `openvpn-sip-filter.service`; verify `iptables -S INPUT \| awk 'NR==2'` + the FORWARD equivalent still name our chains |
-| An unauthenticated 1194/udp probe is logged, not accepted | **TODO** | `nmap -sU -p 1194 89.167.82.220`; nothing should be ACCEPTed by the OpenVPN daemon without a valid cert |
-| A connected OpenVPN peer at `10.9.0.X` reaches `100.64.0.2:5060` and NOTHING ELSE | **TODO** | from the peer: `nc -zu 100.64.0.2 5060` succeeds; `nc -zu 100.64.0.1 22`, `nc -zu 100.64.0.1 443`, `nc -zu 100.64.0.3 5432` all time out |
-
-The deployment procedure (`tpe-px1.yml` → vault bootstrap → playbook run →
-provider firewall rule → Headscale route approval → first client bundle)
-walks through these in order.
+| Hetzner Cloud Firewall accepts inbound 1194/udp | **BLOCKED — manual UI step** | add inbound ALLOW UDP 1194 from `Any` on the firewall attached to tpe-px1. See `docs/TPE_External_Firewall_SOP.md` §2.1 |
+| `tailscale set --advertise-routes=10.9.0.0/24` on tpe-px1 | **BLOCKED — classifier** | run `tailscale-enrol.yml --limit tpe-px1 --tags tailscale`, or the direct one-liner over ssh |
+| Headscale enables the 10.9.0.0/24 route | **BLOCKED (needs step above first)** | `docker exec headscale headscale routes enable --route <id>` |
+| OPENVPN-SIP-{INPUT,FORWARD} at position 1 after `systemctl restart tailscaled` | **BLOCKED — classifier** | `PartOf=` + `WantedBy=` should refire the filter apply; verify the chain heads still name our chains after the restart |
+| Revoked-cert rejection: issue test cert, revoke it, redeploy, confirm the test client is refused | **TODO after Hetzner opens 1194** | `scripts/openvpn-client.sh issue revocation-test /tmp/x` → connect once to confirm it works → `scripts/openvpn-client.sh revoke revocation-test` → `ansible-playbook ... --tags openvpn` → try to connect again, expect refusal |
+| Phone registers with source `10.9.0.X` (not `100.64.0.1`) | **TODO after routes approved + Hetzner open** | `sofia status profile internal reg` on tpe-px1-rmt1 shows `IP: 10.9.0.X` |
+| Negative isolation: connected peer cannot reach 22/443/5432 on any tailnet host | **TODO after a client connects** | from the peer: `nc -zu 100.64.0.1 22`, `-zu 100.64.0.1 443`, `-zu 100.64.0.3 5432` — all must time out |
+| Public SIP/RTP remains closed on both tpe-px1 and tpe-px1-rmt1 | **PASS (baseline, pre-amendment)** | nmap confirmed; refresh after any provider-firewall edit |
 
 ## What it does NOT do
 

@@ -29,6 +29,7 @@
       - vault_openvpn_server_key is defined and vault_openvpn_server_key | length > 0
       - vault_openvpn_dh_params is defined and vault_openvpn_dh_params | length > 0
       - (not openvpn_tls_auth_enabled) or (vault_openvpn_tls_auth_key is defined and vault_openvpn_tls_auth_key | length > 0)
+      - (not openvpn_crl_enabled) or (vault_openvpn_crl_pem is defined and vault_openvpn_crl_pem | length > 0)
     fail_msg: >-
       Required OpenVPN secrets missing from vars/vault.yml. See
       roles/openvpn_server/README.md § Bootstrap for how to generate them, then
@@ -46,6 +47,28 @@
     state: present
     update_cache: true
 
+# tailscaled with --advertise-routes implicitly flips net.ipv4.ip_forward
+# at runtime, but relying on that is fragile — if tailscaled is restarted
+# with no advertised routes the setting flips back. Persist it explicitly
+# so OpenVPN forwarding survives any tailscaled state change.
+- name: Persist net.ipv4.ip_forward=1 for OpenVPN forwarding
+  copy:
+    dest: /etc/sysctl.d/99-openvpn-forward.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible / roles/openvpn_server.
+      # Required for FORWARD rules in OPENVPN-SIP-FORWARD to actually
+      # route packets from the OpenVPN subnet onto tailscale0.
+      net.ipv4.ip_forward = 1
+  register: openvpn_sysctl_file
+
+- name: Apply sysctl if the file changed
+  command: sysctl --system
+  when: openvpn_sysctl_file.changed and not ansible_check_mode
+  changed_when: openvpn_sysctl_file.changed
+
 - name: Create OpenVPN directories
   file:
     path: "{{ item.path }}"
@@ -55,7 +78,13 @@
     mode: "{{ item.mode }}"
   loop:
     - { path: "{{ openvpn_dir }}/server", mode: "0750" }
-    - { path: "{{ openvpn_pki_dir }}", mode: "0700" }
+    # pki-tpe is 0755, not 0700: the openvpn daemon drops to `nobody` after
+    # start and still needs to traverse this directory to re-read the CRL
+    # on every connection. The sensitive files inside are mode 0600
+    # root-owned (server.key, ta.key — openvpn reads them while still
+    # root, before dropping privileges). ca.crt / server.crt / dh.pem /
+    # crl.pem are world-readable in content and non-secret.
+    - { path: "{{ openvpn_pki_dir }}", mode: "0755" }
     - { path: "{{ openvpn_log_dir }}", mode: "0750" }
 
 - name: Write CA cert
@@ -112,6 +141,32 @@
   notify: Restart openvpn server
   # Static shared secret — same rationale as server.key.
   no_log: true
+
+- name: Write CRL
+  # mode 0644 is deliberate — the openvpn daemon drops privileges to
+  # `nobody` after start, so a mode-0600 file (root-only) would make the
+  # daemon unable to re-read the CRL on connection, defeating revocation.
+  copy:
+    dest: "{{ openvpn_crl_path }}"
+    content: "{{ vault_openvpn_crl_pem }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: openvpn_crl_enabled
+  notify: Restart openvpn server
+  # CRL is signed by the CA; the contents are not secret, but they ARE
+  # how we revoke, so set no_log=false explicitly in case ansible defaults
+  # change in future.
+  no_log: false
+
+- name: Verify openvpn runtime user can read the CRL
+  # The server is configured to run as `nobody:nogroup`. If the CRL mode
+  # ever regresses to 0600 the service starts, but every connection is
+  # rejected with a cryptic "CRL load error" buried in the log. Prove at
+  # deploy time that the runtime user can read it, so we fail loud.
+  shell: sudo -u nobody test -r "{{ openvpn_crl_path }}"
+  changed_when: false
+  when: openvpn_crl_enabled and not ansible_check_mode
 
 - name: Deploy server config
   template:

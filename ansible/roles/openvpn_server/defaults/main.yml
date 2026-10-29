@@ -48,6 +48,19 @@ openvpn_auth: SHA256
 openvpn_tls_crypt_enabled: false
 openvpn_tls_auth_enabled: true
 
+# Certificate revocation. `crl-verify` makes OpenVPN load crl.pem on every
+# connection; revoked clients are rejected at TLS. The file is written in
+# mode 0644 because the server drops to `nobody` and must still read it
+# after the drop (not just at startup).
+#
+# WARNING. OpenVPN rejects ALL NEW CONNECTIONS once the CRL's Next Update
+# field is in the past. The default easy-rsa EASYRSA_CRL_DAYS is 180, so
+# the CRL expires half-yearly even if no client has been revoked. Renewal
+# is operational, documented in roles/openvpn_server/README.md § CRL
+# renewal.
+openvpn_crl_enabled: true
+openvpn_crl_path: "{{ openvpn_pki_dir }}/crl.pem"
+
 # Management socket for the openvpn-client bundle script to query status. Bound
 # to loopback only.
 openvpn_management_host: 127.0.0.1

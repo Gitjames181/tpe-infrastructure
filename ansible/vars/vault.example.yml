@@ -154,3 +154,13 @@ vault_openvpn_tls_auth_key: |
   -----BEGIN OpenVPN Static key V1-----
   REPLACE_WITH_openvpn_genkey_output
   -----END OpenVPN Static key V1-----
+
+# CRL — Certificate Revocation List. OpenVPN rejects a client whose cert's
+# serial appears here. `easyrsa gen-crl` writes pki/crl.pem; load it the
+# same way as the certificates. See roles/openvpn_server/README.md §
+# CRL renewal — this file EXPIRES (default 180 days) and once expired
+# OpenVPN rejects ALL connections.
+vault_openvpn_crl_pem: |
+  -----BEGIN X509 CRL-----
+  REPLACE_WITH_easy-rsa_pki_crl.pem
+  -----END X509 CRL-----

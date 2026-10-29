@@ -19,6 +19,14 @@ cert {{ openvpn_pki_dir }}/server.crt
 key  {{ openvpn_pki_dir }}/server.key
 dh   {{ openvpn_pki_dir }}/dh.pem
 
+{% if openvpn_crl_enabled %}
+# Certificate revocation. OpenVPN re-reads this file on every connect, so
+# `scripts/openvpn-client.sh --revoke <name>` + redeploy is enough to lock
+# a stolen cert out. The CRL expires (default 180 days with easy-rsa) and
+# an expired CRL rejects ALL connections — see README § CRL renewal.
+crl-verify {{ openvpn_crl_path }}
+{% endif %}
+
 # Mutual x509 — the server verifies the client holds a cert signed by our CA
 # AND the client verifies the server likewise. remote-cert-tls client here
 # makes clients that lack TLS Web Client extensions fail-closed; the client
