@@ -98,6 +98,7 @@ graph TB
     subgraph Internet["Public Internet"]
         Admin["Administrator\n(local machine)"]
         Public["Public HTTPS\nthrillingpursuit.org"]
+        Phone["Remote SIP phones\n(Yealink / softphones)"]
     end
 
     subgraph VPN["WireGuard VPN — 100.64.0.0/10"]
@@ -107,6 +108,7 @@ graph TB
             Komodo["Komodo Core\nContainer Management\n:9120"]
             Technitium["Technitium DNS\nInternal DNS\n:53 / :5380"]
             NginxPX1["nginx\nIngress / Proxy"]
+            OpenVPN["OpenVPN\nconcentrator\n:1194/udp\nSIP endpoints → 10.9.0.0/24"]
         end
 
         subgraph PX1RMT["tpe-px1-rmt1 — Compute (100.64.0.2)"]
@@ -130,6 +132,8 @@ graph TB
 
     Admin -->|"tailscale up\n--login-server"| Headscale
     Admin -->|"HTTPS :443"| Public
+    Phone -.->|"UDP :1194\nx509 + CRL"| OpenVPN
+    OpenVPN -->|"iptables OPENVPN-SIP-FORWARD\n→ 100.64.0.2:5060 + RTP only"| PX1RMT
     Public --> NginxPX1
     NginxPX1 -->|"proxy"| Headscale
     NginxPX1 -->|"proxy"| Authentik
@@ -149,6 +153,9 @@ graph TB
 
 #### Headscale (tpe-px1)
 Self-hosted WireGuard VPN control plane. Manages node registration, key exchange, and IP assignment for all servers and client machines. Exposes the login endpoint at `headscale.thrillingpursuit.org` — the only infrastructure endpoint that must remain publicly accessible. Every administrator joins via this server before gaining access to any internal service.
+
+#### OpenVPN (tpe-px1)
+Second tunnel listener on the public interface — `1194/udp`, added 2026-10-29 under Article 6 amendment and opened at the Hetzner Cloud Firewall 2026-10-30. Carries endpoints that cannot run a Tailscale client (desk phones — Yealink, Grandstream, Polycom) onto a dedicated `10.9.0.0/24` subnet. Mutual x509 + `tls-auth`; `crl-verify` is live and enforcement is proven (see `ansible/roles/openvpn_server/README.md` § Validation). An iptables filter chain at FORWARD/INPUT rule 1 restricts peers to `100.64.0.2:5060` + RTP range only — nothing else on the tailnet is reachable from a connected phone. The CA private key never leaves the operator workstation; the server only holds the public CA cert, its own server cert/key, DH, `ta.key`, and the current CRL. Managed by `ansible/roles/openvpn_server`.
 
 #### Tailscale (all nodes)
 WireGuard VPN client on each server. Connects to Headscale at startup and maintains an encrypted tunnel to every other node. Enables direct server-to-server communication over VPN IPs (`100.64.x.x`) regardless of physical network topology.
@@ -555,6 +562,7 @@ docker exec headscale headscale nodes delete --identifier <ID>
 | Service | Internal URL | Public URL | Purpose | Auth | VPN Required |
 |---|---|---|---|---|---|
 | **Headscale** | `headscale.tpe` | `headscale.thrillingpursuit.org` | VPN control plane | Headscale credentials | No (is the VPN) |
+| **OpenVPN** | — | `89.167.82.220:1194/udp` | Authenticated remote SIP endpoints onto `10.9.0.0/24` | mutual x509 (CA on operator workstation) + `tls-auth` + CRL | No (is a tunnel) |
 | **Authentik** | `authentik.tpe` | `authentik-aux.thrillingpursuit.org` | Identity provider / SSO | Authentik admin | No (public) / Yes (internal) |
 | **Komodo Core** | `komodo.tpe` | — | Container orchestration | Komodo credentials | Yes |
 | **Technitium DNS** | `dns.tpe` | — | Internal DNS admin | `vault_technitium_admin_password` | Yes |
@@ -1316,12 +1324,35 @@ Access to any internal resource requires two independent authentication factors:
 
 | Layer | Range | Accessible to |
 |---|---|---|
-| Public internet | `0.0.0.0/0` | SSH, HTTP, HTTPS, WireGuard only |
+| Public internet | `0.0.0.0/0` | SSH, HTTP, HTTPS, WireGuard (41641/udp), **OpenVPN (1194/udp — tpe-px1 only; see §13 → OpenVPN concentrator)** |
+| OpenVPN peer subnet | `10.9.0.0/24` | Only `100.64.0.2:5060` + RTP range on `tpe-px1-rmt1` — enforced by `OPENVPN-SIP-{INPUT,FORWARD}` iptables chains at FORWARD/INPUT rule 1 on `tpe-px1` |
 | Hetzner private network | `10.0.1.0/24` | All traffic (inter-datacenter) |
 | VPN mesh | `100.64.0.0/10` | All service ports |
 | Docker bridge networks | `192.168.x.x/24` | Container-to-container only |
 
 Docker is configured with `default-address-pools: [{base: 192.168.0.0/16, size: 24}]` to prevent Docker allocating IPs that conflict with private network ranges.
+
+### OpenVPN concentrator
+
+The `openvpn_server` role on `tpe-px1` carries remote endpoints that cannot be Tailscale peers
+(desk phones, mainly) onto the tailnet. See `ansible/roles/openvpn_server/README.md` for
+the full contract. Three facts to know in a security review:
+
+- **Public port.** `1194/udp` on `tpe-px1` (`89.167.82.220`) only. Added to the Article 6
+  closed-port set via a 2026-10-29 amendment; opened at the Hetzner Cloud Firewall on
+  2026-10-30. See [`docs/TPE_External_Firewall_SOP.md`](docs/TPE_External_Firewall_SOP.md).
+- **Authentication.** Mutual x509 (both ends `remote-cert-tls`); the CA private key lives on the
+  operator workstation only, never on `tpe-px1`. `tls-auth` on the control channel. `crl-verify`
+  with `crl.pem` deployed from SOPS; `scripts/openvpn-client.sh revoke <name>` + `refresh-crl`
+  + an ansible rerun pushes new revocations within one deploy. The CRL expires every ~180 days —
+  renew with `refresh-crl` before Next Update or ALL new connections stop.
+- **Peer isolation.** Clients land on `10.9.0.0/24`. The gateway inserts
+  `OPENVPN-SIP-{INPUT,FORWARD}` iptables chains (plus v6 blackhole chains) at parent-chain
+  rule 1 of INPUT and FORWARD, ahead of Tailscale's `ts-input` / `ts-forward` ACCEPT jumps —
+  Article 7 of `CONSTITUTION.md` is the reason position 1 is load-bearing. The chains allow
+  only `100.64.0.2:{5060/udp, 5060/tcp, 16384-32768/udp}` from `-i tun+ -s 10.9.0.0/24` and
+  drop everything else, including client-to-client. Server pushes a `/32` route to the SIP
+  destination — no `redirect-gateway`.
 
 ### Secrets Management
 

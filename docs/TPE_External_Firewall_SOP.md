@@ -100,14 +100,35 @@ appear at the provider layer. **SIP (5060) and the RTP range (16384:32768) are t
 remote endpoints reach them by tunnelling onto the OpenVPN subnet first — the 1194/udp row above
 is the ONLY row that carries SIP traffic, and it carries it encrypted.
 
-**1194/udp was added 2026-10-29** under `CONSTITUTION.md` Article 6 amendment, for authenticated
-remote SIP endpoints (initial driver: a Yealink SIP-T31P registering as a FusionPBX extension from
-outside the tailnet; the T31P has no Tailscale client, but it does have an OpenVPN client in
-firmware). Clients land on `10.9.0.0/24`, which is itself scoped by an iptables chain
-(`OPENVPN-SIP-FILTER`, installed by `ansible/roles/openvpn_server`) that only permits SIP + RTP
-traffic to `100.64.0.2`. The provider firewall rule is the FIRST gate — the OS layer's ufw
-`1194/udp` is the second, and `OPENVPN-SIP-FILTER` is the third — all three must be in place or
-the service is unreachable.
+**1194/udp was added 2026-10-29** (role + ufw + CONSTITUTION.md Article 6 amendment) and the
+**Hetzner Cloud Firewall rule was opened on 2026-10-30** — the service is live. Driver: a
+Yealink SIP-T31P registering as a FusionPBX extension from outside the tailnet; the T31P has no
+Tailscale client, but it does have an OpenVPN client in firmware. Clients land on `10.9.0.0/24`,
+which is itself scoped by two iptables chains (`OPENVPN-SIP-INPUT` + `OPENVPN-SIP-FORWARD`,
+installed by `ansible/roles/openvpn_server`) that permit SIP (5060) + RTP (16384:32768) to
+`100.64.0.2` and drop everything else. The provider firewall rule is the FIRST gate — the OS
+layer's ufw `1194/udp` is the second, and `OPENVPN-SIP-{INPUT,FORWARD}` are the third — all
+three must be in place or the service is unreachable.
+
+**Verified live from an external client 2026-10-30** (not a tailnet peer; test ran from an
+Alpine container on an operator workstation with the host's tailscale0 route explicitly
+blackholed inside the container net namespace):
+
+- Raw UDP probes land on tpe-px1 eth0 per `tcpdump -i eth0 'udp port 1194'`.
+- Authenticated connect completes (TLSv1.3 TLS_AES_256_GCM_SHA384, mutual x509 verify, server
+  push limited to `route 100.64.0.2 255.255.255.255,route-gateway 10.9.0.1,topology subnet,
+  ifconfig 10.9.0.2 255.255.255.0,cipher AES-256-GCM`).
+- Positive probe `100.64.0.2:5060/udp open sip`.
+- Negative probes to `100.64.0.1:{22,443,53,19999}` and `100.64.0.3:5432` have no route
+  (`/32` is the only push, longer-prefix match wins over the simulated blackhole for 100.64.0.2
+  only). Probes to `100.64.0.2:{22,443,8080}/tcp` and `9999/udp` return `filtered` — the SYN
+  reaches `OPENVPN-SIP-FORWARD` on tpe-px1 and is dropped silently.
+- Revocation enforcement works: three disposable certs now in the CRL;
+  server log carries `CRL: loaded 1 CRLs` + `VERIFY ERROR: depth=0, error=certificate revoked:
+  CN=…, serial=…` + `Sent fatal SSL alert: certificate revoked`.
+
+See `ansible/roles/openvpn_server/README.md` § *Validation* for the complete evidence table
+including commands run and dates.
 
 ### Outbound
 
@@ -313,7 +334,7 @@ v6 address too where one exists; the v6 surface has diverged from the v4 surface
 | **Direction** | **Proto** | **Port** | **Source / Dest** | **Keep?** |
 | --- | --- | --- | --- | --- |
 | INBOUND | UDP | 41641 | Any | Yes — Tailscale |
-| INBOUND | UDP | 1194 | Any | Yes — OpenVPN (added 2026-10-29) |
+| INBOUND | UDP | 1194 | Any | Yes — OpenVPN (added 2026-10-29 at ufw / CONSTITUTION.md; Hetzner Cloud Firewall opened 2026-10-30; verified live) |
 | INBOUND | TCP | 80 | Any | Yes — ACME http-01 + redirect |
 | INBOUND | TCP | 443 | Any | Yes — public ingress + Headscale enrollment |
 | INBOUND | ICMP | — | Any | Yes |
