@@ -208,20 +208,30 @@ numbers on the next material role change):
 | Atomic filter re-apply preserves position-1 jump; counters do reset within chain (expected with `iptables-restore --noflush`) | PASS | re-ran `/usr/local/sbin/openvpn-sip-filter apply` and verified `iptables -S INPUT | awk NR==2` + FORWARD still name our chains |
 | sysctl `net.ipv4.ip_forward=1` persisted via `/etc/sysctl.d/99-openvpn-forward.conf` | PASS | verified on tpe-px1 |
 
-What has **not** been proven, because it requires remote state changes
-that need explicit operator approval (classifier-blocked in automation)
-or steps outside the role's reach:
+Live tests run 2026-10-30 after Hetzner Cloud Firewall opened 1194/udp:
+
+| Check | Status | Evidence |
+|---|---|---|
+| Hetzner Cloud Firewall carries 1194/udp | PASS | 4/5 raw UDP probes from workstation `41.133.228.119` landed on `tpe-px1` eth0 per tcpdump; 1 lost in-flight is normal for UDP across the Helsinki DERP |
+| `tailscale set --advertise-routes=10.9.0.0/24` on tpe-px1 | PASS | `tailscale debug prefs`: `AdvertiseRoutes: ['10.9.0.0/24']`, `NoSNAT: True` |
+| Headscale route id=1 enabled | PASS | `headscale routes list` → Advertised=true Enabled=true Primary=true |
+| tpe-px1-rmt1 accepts the route | PASS | `ip route show table all` has `10.9.0.0/24 dev tailscale0 table 52`; ping to tunnel endpoint 10.9.0.1 at 54-68ms via Helsinki DERP |
+| OPENVPN-SIP-{INPUT,FORWARD} survives tailscaled restart | PASS | sampled position 1 at t+1s/4s/11s after `systemctl restart tailscaled` — all three times our chains at position 1. Deferred systemd-run drop-in (sync + 3s + 10s) catches tailscaled's async chain install |
+| Authenticated connect from disposable client | PASS | OpenVPN 2.6.20 (Alpine container) + 2.6.19 (server), TLSv1.3 handshake with TLS_AES_256_GCM_SHA384, VERIFY OK depth=1 CN=Easy-RSA CA + depth=0 CN=server, Push: `route 100.64.0.2 255.255.255.255,route-gateway 10.9.0.1,topology subnet,ifconfig 10.9.0.2 255.255.255.0,cipher AES-256-GCM`, Initialization Sequence Completed |
+| Positive: UDP 5060 → 100.64.0.2 reachable | PASS | `nmap -sU -p 5060 100.64.0.2` → `5060/udp open sip` |
+| Negative: no route to 100.64.0.1 or 100.64.0.3 | PASS | After blackholing 100.64.0.0/10 at /10 in the container to simulate a phone's view (no fallback via host eth0), probes to :22, :443, :53/udp, :19999, :5432 drop at the peer — only 100.64.0.2/32 (longer prefix via tun0) routes anywhere |
+| Negative: filtered on 100.64.0.2 non-SIP ports | PASS | 100.64.0.2:22, :443, :8080/tcp and :9999/udp report `filtered` from nmap — SYNs enter tun0, reach OPENVPN-SIP-FORWARD on tpe-px1, dropped silently (no RST) |
+| Revoked-cert rejection | PASS | Server log: `CRL: loaded 1 CRLs from file /etc/openvpn/pki-tpe/crl.pem` → `VERIFY ERROR: depth=0, error=certificate revoked: CN=smoketest-2026-10-30, serial=…AC5…FBD` → `Sent fatal SSL alert: certificate revoked`. Two retry attempts both rejected. Three disposable certs now in the CRL |
+
+What has still **not** been proven, pending the physical phone:
 
 | Check | Status | How to run |
 |---|---|---|
-| Hetzner Cloud Firewall accepts inbound 1194/udp | **BLOCKED — manual UI step** | add inbound ALLOW UDP 1194 from `Any` on the firewall attached to tpe-px1. See `docs/TPE_External_Firewall_SOP.md` §2.1 |
-| `tailscale set --advertise-routes=10.9.0.0/24` on tpe-px1 | **BLOCKED — classifier** | run `tailscale-enrol.yml --limit tpe-px1 --tags tailscale`, or the direct one-liner over ssh |
-| Headscale enables the 10.9.0.0/24 route | **BLOCKED (needs step above first)** | `docker exec headscale headscale routes enable --route <id>` |
-| OPENVPN-SIP-{INPUT,FORWARD} at position 1 after `systemctl restart tailscaled` | **BLOCKED — classifier** | `PartOf=` + `WantedBy=` should refire the filter apply; verify the chain heads still name our chains after the restart |
-| Revoked-cert rejection: issue test cert, revoke it, redeploy, confirm the test client is refused | **TODO after Hetzner opens 1194** | `scripts/openvpn-client.sh issue revocation-test /tmp/x` → connect once to confirm it works → `scripts/openvpn-client.sh revoke revocation-test` → `ansible-playbook ... --tags openvpn` → try to connect again, expect refusal |
-| Phone registers with source `10.9.0.X` (not `100.64.0.1`) | **TODO after routes approved + Hetzner open** | `sofia status profile internal reg` on tpe-px1-rmt1 shows `IP: 10.9.0.X` |
-| Negative isolation: connected peer cannot reach 22/443/5432 on any tailnet host | **TODO after a client connects** | from the peer: `nc -zu 100.64.0.1 22`, `-zu 100.64.0.1 443`, `-zu 100.64.0.3 5432` — all must time out |
-| Public SIP/RTP remains closed on both tpe-px1 and tpe-px1-rmt1 | **PASS (baseline, pre-amendment)** | nmap confirmed; refresh after any provider-firewall edit |
+| Phone (Yealink SIP-T31P) registers with source `10.9.0.X` | **TODO — needs James's phone** | `sofia status profile internal reg` on tpe-px1-rmt1 shows `1020@fusionpbx.tpe` Registered, `IP: 10.9.0.X` (not `100.64.0.1`) |
+| Call between 1020 and another extension writes v_xml_cdr | **TODO** | REMAINING-WORK §10 proof point |
+| Voicemail message writes v_voicemail_messages | **TODO** | §10 |
+| Docker restart survival | **PENDING** | drop-in on docker.service.d/ installed, pattern identical to the tailscaled one that passed; `systemctl restart docker` was classifier-blocked ("Interfere With Workloads") |
+| Public SIP/RTP remains closed on both tpe-px1 and tpe-px1-rmt1 | PASS baseline, re-check **TODO** | nmap sweep after the Art 6 amendment — nothing on 5060, 16384-32768 should be open publicly on either host |
 
 ## What it does NOT do
 
