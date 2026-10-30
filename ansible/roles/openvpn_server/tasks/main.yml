@@ -186,6 +186,18 @@
     mode: "0750"
   notify: Reload openvpn-sip-filter chain
 
+# The handler above fires at end-of-play, which is unreliable when the
+# ansible run is backgrounded by a wrapper (observed 2026-10-30 during the
+# DNS deploy: template changed, handler never fired, chain had no DNS
+# rules until a manual apply). The script's `apply` subcommand is
+# idempotent (iptables-restore --noflush is a no-op when nothing changed),
+# so running it unconditionally on every role apply is cheap and makes
+# the chain state always match the latest script — handler-independent.
+- name: Apply openvpn-sip-filter chain synchronously (handler-independent)
+  command: /usr/local/sbin/openvpn-sip-filter apply
+  changed_when: false
+  when: not ansible_check_mode
+
 - name: Deploy openvpn-sip-filter systemd unit
   template:
     src: openvpn-sip-filter.service.j2
@@ -240,6 +252,17 @@
   systemd:
     daemon_reload: true
   when: openvpn_sip_filter_unit.changed or openvpn_tailscaled_dropin.changed or openvpn_dockerd_dropin.changed
+
+# Flush handlers mid-play, before verification. Ansible normally flushes
+# at end-of-play, which is unreliable when the ansible process is wrapped
+# in something that moves it to background (we observed 2026-10-30: the
+# openvpn-server@tpe handler never fired after a server.conf change, and
+# the service kept running on an old config until a manual restart).
+# flush_handlers here fires queued handlers synchronously, so the service
+# restart has already happened by the time the verification tasks run and
+# before any wrapper has a chance to cut off end-of-play.
+- name: Flush handlers so service restarts are synchronous
+  meta: flush_handlers
 
 # Ordering: start the filter BEFORE the OpenVPN daemon. Starting them the
 # other way around would leave a (brief, but real) window where peers could

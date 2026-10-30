@@ -51,6 +51,8 @@ TARGET='{{ openvpn_sip_target_ip }}'
 SIP_PORT='{{ openvpn_sip_port }}'
 RTP_MIN='{{ openvpn_rtp_port_min }}'
 RTP_MAX='{{ openvpn_rtp_port_max }}'
+DNS_TARGET='{{ openvpn_dns_target_ip }}'
+DNS_PORT='{{ openvpn_dns_port }}'
 TAILSCALE_IF='tailscale0'
 VPN_IF='tun+'
 
@@ -64,6 +66,8 @@ v4_rules_blob() {
 :OPENVPN-SIP-INPUT -
 :OPENVPN-SIP-FORWARD -
 -A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -p icmp --icmp-type echo-request -m limit --limit 10/sec --limit-burst 20 -j ACCEPT -m comment --comment "ICMP ping to tunnel endpoint (diagnostic)"
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -d ${DNS_TARGET} -p udp --dport ${DNS_PORT} -j ACCEPT -m comment --comment "DNS from OpenVPN subnet to Technitium"
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -d ${DNS_TARGET} -p tcp --dport ${DNS_PORT} -j ACCEPT -m comment --comment "DNS (TCP) from OpenVPN subnet"
 -A OPENVPN-SIP-INPUT -i ${VPN_IF} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT -m comment --comment "return traffic for server-initiated flows"
 -A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "openvpn-sip-in deny: " --log-level 6
 -A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -j DROP

@@ -30,10 +30,25 @@ openvpn_sip_port: 5060
 openvpn_rtp_port_min: 16384
 openvpn_rtp_port_max: 32768
 
-# Pushed to clients. A /32 route to the PBX, nothing else — client default
-# gateway is NOT redirected.
+# Internal DNS resolver. Phones that configure 100.64.0.1 as their static DNS
+# server need two things: (a) a /32 route so the packet lands in the tunnel,
+# (b) OPENVPN-SIP-INPUT ACCEPT for 53/udp+tcp. Without BOTH, DNS queries
+# never leave the phone's LAN interface and `fusionpbx.tpe` fails to resolve.
+# Resolver access scope is narrow — Technitium's authoritative .tpe zone;
+# recursion ACL is unchanged (default allow for local networks only — this
+# gives the phone its SIP realm resolution without opening recursion to the
+# OpenVPN subnet).
+openvpn_dns_target_ip: 100.64.0.1
+openvpn_dns_port: 53
+
+# Pushed to clients. /32 routes to the PBX and the DNS resolver, nothing
+# else — the client's default gateway is NOT redirected. Yealink firmware
+# does not reliably honour pushed `dhcp-option DNS`; the operational contract
+# is "configure the phone's static DNS to 100.64.0.1 manually" (see
+# support/ADD-IP-PHONE.md § Step 4).
 openvpn_pushed_routes:
   - "{{ openvpn_sip_target_ip }} 255.255.255.255"
+  - "{{ openvpn_dns_target_ip }} 255.255.255.255"
 
 # Transport ciphers. CBC rather than GCM, deliberately: Yealink firmware's
 # OpenVPN implementation is not documented to negotiate AEAD ciphers, and a
