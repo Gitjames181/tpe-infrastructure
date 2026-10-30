@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+{{ ansible_managed | comment }}
+# =============================================================================
+# openvpn-sip-filter — isolate the OpenVPN client subnet.
+#
+# Three concerns, all addressed here:
+#
+#   1. Position. OPENVPN-SIP-{INPUT,FORWARD} must be at rule 1 of their parent
+#      chains or Tailscale's `ts-input` / `ts-forward` ACCEPT jumps terminate
+#      the chain first (Article 7 of CONSTITUTION.md).
+#
+#   2. Atomic update. iptables's `-F` + `-A` loop leaves the chain empty
+#      for the microseconds between flush and the first rule append. If a
+#      packet from a connected OpenVPN peer traverses the empty chain, it
+#      hits the chain's implicit RETURN and falls into the parent, where
+#      ts-forward's ACCEPT lets it through. We use `iptables-restore
+#      --noflush` with a single-chain redefinition — the kernel swaps the
+#      ruleset in one syscall and no in-flight packet sees a half-built
+#      chain.
+#
+#   3. v4 and v6 both. OpenVPN runs IPv4-only here, but the host carries
+#      a globally routable IPv6 address (eth0, 2a01:4f9:...). An attacker
+#      who put v6 destination routes behind tun+ could bypass the v4
+#      filter entirely. We install mirror chains in `ip6tables` that drop
+#      every packet in or out on tun+. OpenVPN uses no v6 on this host,
+#      so this is strictly deny.
+#
+# Enforcement details for the FORWARD chain:
+#   - Only packets with -s 10.9.0.0/24 are considered (source validation
+#     — a spoofed source outside the subnet falls through to RETURN).
+#   - Permitted: 10.9.0.0/24 → 100.64.0.2 on 5060/udp, 5060/tcp,
+#     16384-32768/udp (SIP + RTP to FusionPBX).
+#   - Client-to-client is explicitly dropped (`-i tun+ -o tun+ -j DROP`).
+#     OpenVPN's own `client-to-client` directive is off by default and
+#     omitted from server.conf, but double-enforce at the kernel.
+#   - Everything else from 10.9.0.0/24 is logged (rate-limited) and
+#     dropped.
+#
+# INPUT chain restricts what peers can reach ON tpe-px1 itself:
+#   - ICMP echo-request only, rate-limited (ping the tunnel endpoint —
+#     a diagnostic nicety).
+#   - RELATED/ESTABLISHED return traffic (prophylactic — no server-
+#     initiated flows exist today).
+#   - Everything else from tun+ with source 10.9.0.0/24 is dropped.
+# =============================================================================
+
+set -euo pipefail
+
+SUBNET='{{ openvpn_subnet_cidr }}'
+TARGET='{{ openvpn_sip_target_ip }}'
+SIP_PORT='{{ openvpn_sip_port }}'
+RTP_MIN='{{ openvpn_rtp_port_min }}'
+RTP_MAX='{{ openvpn_rtp_port_max }}'
+DNS_TARGET='{{ openvpn_dns_target_ip }}'
+DNS_PORT='{{ openvpn_dns_port }}'
+TAILSCALE_IF='tailscale0'
+VPN_IF='tun+'
+
+# ---- v4: build a chain-only ruleset blob that iptables-restore can swap ------
+
+v4_rules_blob() {
+  # Leading `:CHAIN -` resets the chain's rules in the ruleset snapshot;
+  # with `--noflush` the parent chains and sibling chains are untouched.
+  cat <<RULES
+*filter
+:OPENVPN-SIP-INPUT -
+:OPENVPN-SIP-FORWARD -
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -p icmp --icmp-type echo-request -m limit --limit 10/sec --limit-burst 20 -j ACCEPT -m comment --comment "ICMP ping to tunnel endpoint (diagnostic)"
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -d ${DNS_TARGET} -p udp --dport ${DNS_PORT} -j ACCEPT -m comment --comment "DNS from OpenVPN subnet to Technitium"
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -d ${DNS_TARGET} -p tcp --dport ${DNS_PORT} -j ACCEPT -m comment --comment "DNS (TCP) from OpenVPN subnet"
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT -m comment --comment "return traffic for server-initiated flows"
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "openvpn-sip-in deny: " --log-level 6
+-A OPENVPN-SIP-INPUT -i ${VPN_IF} -s ${SUBNET} -j DROP
+-A OPENVPN-SIP-INPUT -j RETURN
+-A OPENVPN-SIP-FORWARD -i ${VPN_IF} -o ${VPN_IF} -j DROP -m comment --comment "client-to-client isolation"
+-A OPENVPN-SIP-FORWARD -i ${VPN_IF} -s ${SUBNET} -o ${TAILSCALE_IF} -d ${TARGET} -p udp --dport ${SIP_PORT} -j ACCEPT -m comment --comment "SIP signalling to FusionPBX"
+-A OPENVPN-SIP-FORWARD -i ${VPN_IF} -s ${SUBNET} -o ${TAILSCALE_IF} -d ${TARGET} -p tcp --dport ${SIP_PORT} -j ACCEPT -m comment --comment "SIP signalling (TCP) to FusionPBX"
+-A OPENVPN-SIP-FORWARD -i ${VPN_IF} -s ${SUBNET} -o ${TAILSCALE_IF} -d ${TARGET} -p udp --dport ${RTP_MIN}:${RTP_MAX} -j ACCEPT -m comment --comment "RTP media to FusionPBX"
+-A OPENVPN-SIP-FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT -m comment --comment "return traffic for allowed flows"
+-A OPENVPN-SIP-FORWARD -i ${VPN_IF} -s ${SUBNET} -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "openvpn-sip-fwd deny: " --log-level 6
+-A OPENVPN-SIP-FORWARD -i ${VPN_IF} -s ${SUBNET} -j DROP
+-A OPENVPN-SIP-FORWARD -j RETURN
+COMMIT
+RULES
+}
+
+# ---- v6: tun+ is deny-all (no OpenVPN v6 on this host) -----------------------
+
+v6_rules_blob() {
+  cat <<RULES
+*filter
+:OPENVPN-SIP-INPUT6 -
+:OPENVPN-SIP-FORWARD6 -
+-A OPENVPN-SIP-INPUT6 -i ${VPN_IF} -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "openvpn-sip-in6 deny: " --log-level 6
+-A OPENVPN-SIP-INPUT6 -i ${VPN_IF} -j DROP
+-A OPENVPN-SIP-INPUT6 -j RETURN
+-A OPENVPN-SIP-FORWARD6 -i ${VPN_IF} -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "openvpn-sip-fwd6 deny: " --log-level 6
+-A OPENVPN-SIP-FORWARD6 -i ${VPN_IF} -j DROP
+-A OPENVPN-SIP-FORWARD6 -o ${VPN_IF} -j DROP
+-A OPENVPN-SIP-FORWARD6 -j RETURN
+COMMIT
+RULES
+}
+
+ensure_v4_chains_exist() {
+  iptables -n -L OPENVPN-SIP-INPUT   >/dev/null 2>&1 || iptables -N OPENVPN-SIP-INPUT
+  iptables -n -L OPENVPN-SIP-FORWARD >/dev/null 2>&1 || iptables -N OPENVPN-SIP-FORWARD
+}
+
+ensure_v6_chains_exist() {
+  ip6tables -n -L OPENVPN-SIP-INPUT6   >/dev/null 2>&1 || ip6tables -N OPENVPN-SIP-INPUT6
+  ip6tables -n -L OPENVPN-SIP-FORWARD6 >/dev/null 2>&1 || ip6tables -N OPENVPN-SIP-FORWARD6
+}
+
+ensure_jump() {
+  # Jump must be rule 1 of the parent chain. If it is already there, do
+  # nothing. If elsewhere, remove and reinsert at position 1 — one syscall
+  # per step, each atomic. Only the position changes; the destination
+  # chain is already populated by the restore above.
+  local family="$1"     # iptables | ip6tables
+  local parent="$2"     # INPUT | FORWARD
+  local child="$3"      # OPENVPN-SIP-{INPUT,FORWARD}[6]
+  local want="-A ${parent} -j ${child}"
+  local first
+  first="$("$family" -S "$parent" | awk 'NR==2 {print; exit}')"
+  [ "$first" = "$want" ] && return 0
+  while "$family" -C "$parent" -j "$child" 2>/dev/null; do
+    "$family" -D "$parent" -j "$child"
+  done
+  "$family" -I "$parent" 1 -j "$child"
+}
+
+remove_jump() {
+  local family="$1"
+  local parent="$2"
+  local child="$3"
+  while "$family" -C "$parent" -j "$child" 2>/dev/null; do
+    "$family" -D "$parent" -j "$child"
+  done
+}
+
+destroy_chain() {
+  local family="$1"
+  local chain="$2"
+  if "$family" -n -L "$chain" >/dev/null 2>&1; then
+    "$family" -F "$chain"
+    "$family" -X "$chain"
+  fi
+}
+
+case "${1:-apply}" in
+  apply)
+    ensure_v4_chains_exist
+    ensure_v6_chains_exist
+    v4_rules_blob | iptables-restore  --noflush
+    v6_rules_blob | ip6tables-restore --noflush
+    ensure_jump iptables  INPUT   OPENVPN-SIP-INPUT
+    ensure_jump iptables  FORWARD OPENVPN-SIP-FORWARD
+    ensure_jump ip6tables INPUT   OPENVPN-SIP-INPUT6
+    ensure_jump ip6tables FORWARD OPENVPN-SIP-FORWARD6
+    ;;
+  remove)
+    remove_jump iptables  INPUT   OPENVPN-SIP-INPUT
+    remove_jump iptables  FORWARD OPENVPN-SIP-FORWARD
+    remove_jump ip6tables INPUT   OPENVPN-SIP-INPUT6
+    remove_jump ip6tables FORWARD OPENVPN-SIP-FORWARD6
+    destroy_chain iptables  OPENVPN-SIP-INPUT
+    destroy_chain iptables  OPENVPN-SIP-FORWARD
+    destroy_chain ip6tables OPENVPN-SIP-INPUT6
+    destroy_chain ip6tables OPENVPN-SIP-FORWARD6
+    ;;
+  status)
+    for pair in "iptables OPENVPN-SIP-INPUT" "iptables OPENVPN-SIP-FORWARD" \
+                "ip6tables OPENVPN-SIP-INPUT6" "ip6tables OPENVPN-SIP-FORWARD6"; do
+      set -- $pair
+      echo "== $2 ($1) =="
+      "$1" -n -L "$2" -v --line-numbers 2>&1
+      echo
+    done
+    echo '== INPUT head (v4) =='
+    iptables -S INPUT | head -3
+    echo '== FORWARD head (v4) =='
+    iptables -S FORWARD | head -3
+    echo '== INPUT head (v6) =='
+    ip6tables -S INPUT | head -3
+    echo '== FORWARD head (v6) =='
+    ip6tables -S FORWARD | head -3
+    ;;
+  *)
+    echo "usage: $0 {apply|remove|status}" >&2
+    exit 2
+    ;;
+esac

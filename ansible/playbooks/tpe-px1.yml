@@ -22,12 +22,19 @@
 
   roles:
     - common
-    - ufw
+    - { role: ufw, tags: [ufw] }
     - fail2ban
     - crowdsec
     - netdata
     - docker
     - headscale
+    # Needs ufw (opens 1194/udp) and docker (so docker.service exists before
+    # openvpn-sip-filter.service's After= clause). Must land before any role
+    # that advertises a tailnet route — the FORWARD position-1 jump this role
+    # installs filters OpenVPN peers out of the tailnet before any other
+    # tenant can see them. See roles/openvpn_server/README.md and
+    # CONSTITUTION.md Art 6 amendment 2026-10-29.
+    - { role: openvpn_server, tags: [openvpn_server, openvpn, remote_sip] }
     - { role: authentik, tags: [authentik] }
     - { role: custom_nginx, tags: [custom_nginx] }
     - { role: technitium_dns, tags: [technitium_dns, dns] }

@@ -32,4 +32,4 @@
     # VPN-independent resolver is in place first.
     - role: dns_client
       tags: [dns_client, dns]
-    - tailscale
+    - { role: tailscale, tags: [tailscale] }

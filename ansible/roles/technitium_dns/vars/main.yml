@@ -27,6 +27,12 @@ technitium_dns_records:
   # tpe-agent is Ansible's own (roles/tpe_agent), not control stack.
   - { name: tpe-agent,       ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   - { name: netdata,         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # FusionPBX tenant realm. The host nginx vhost binds 100.64.0.2:443 and the
+  # SIP profile binds 100.64.0.2:5060, so the record points at the compute
+  # host's tailnet IP. Remote SIP endpoints resolve this through the OpenVPN
+  # concentrator's pushed /32 to 100.64.0.1 (Technitium) + OPENVPN-SIP-INPUT
+  # DNS allow — see roles/openvpn_server.
+  - { name: fusionpbx,       ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # handbook is the governance stack (tpe-governance repo, Material for MkDocs).
   - { name: handbook,        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # Operator-admin apps and their tenant wildcards. The wildcard records are

@@ -185,6 +185,7 @@ public interface are:
 | 41641/udp | Tailscale WireGuard — required for the VPN to form at all | all |
 | 80/tcp | ACME challenge and redirect to HTTPS | **`groups['control']` only** |
 | 443/tcp | all public application ingress, via nginx | **`groups['control']` only** |
+| 1194/udp | OpenVPN — authenticated remote SIP endpoints onto `10.9.0.0/24` | **`groups['control']` only** |
 
 Everything else is scoped to `src: 100.64.0.0/10` — Technitium's 53/udp+tcp, Netdata's
 19999. Adding a service means adding an nginx `.tpe` vhost, **not** opening a port.
@@ -221,6 +222,50 @@ the other. Prefer a loopback or VPN bind over a CIDR-scoped rule whenever the se
 in the role is deleted on the next run. Adding a rule by hand on a host is therefore not a
 workaround with a cost later — it is a change with an expiry date. See
 [V-10](#v-10--the-ufw-role-would-have-deleted-the-telephony-estates-firewall-rules).
+
+**Amendment 2026-10-29 — OpenVPN on tpe-px1 (Article 0).** The closed set now carries `1194/udp` on
+`groups['control']`, for authenticated remote SIP endpoints (initial driver: a Yealink SIP-T31P
+registering as a FusionPBX extension across the public internet, where the stack is otherwise
+tailnet-only and the T31P does not run a Tailscale client). Rationale: terminating anywhere else
+would stand up a second public ingress and violate the "sole public ingress" property more severely
+than extending the set by one UDP port on `tpe-px1`.
+
+- **Accepted in exchange.** 41641/udp is no longer the only public tunnel listener. The other four
+  rows of the table are unchanged — public SIP (5060/udp+tcp) and RTP (16384:32768/udp) stay closed
+  on *every* host; the OpenVPN concentrator does not expose SIP or RTP, it carries them from the
+  client to `100.64.0.2` across the tailnet.
+- **Enforcement is at the OpenVPN gateway, not at rmt1's UFW.** OpenVPN clients land on
+  `10.9.0.0/24`, and `roles/openvpn_server` installs an `OPENVPN-SIP-FILTER` iptables chain inserted
+  at FORWARD position 1 on `tpe-px1`. That chain allows `tun+ -o tailscale0` only for
+  `100.64.0.2:5060/udp`, `100.64.0.2:5060/tcp` and `100.64.0.2:16384-32768/udp`, and drops the rest.
+  Placement before Tailscale's `ts-forward` ACCEPT and before `DOCKER-USER` is deliberate — those
+  jump targets terminate the chain and would make a filter rule anywhere else a no-op, per
+  [Article 7](#article-7--never-rely-on-ufw-to-filter-tailnet-traffic-to-containers). **Do not state
+  rmt1's UFW as the primary isolation layer**; the rmt1 rule for `10.9.0.0/24` is defence in depth
+  for the host-port path that FreeSWITCH (`network_mode: host`) exposes, nothing more.
+- **Authentication.** x509 only, mutual: `tls-server`/`tls-client`, `remote-cert-tls client` on the
+  server, `remote-cert-tls server` on the client (so a stolen client cert cannot be used to
+  impersonate the server). Server cert signed by a role-managed CA; CA material in SOPS
+  ([Article 12](#article-12--secrets-live-in-sops-never-in-a-template-a-var-file-or-a-transcript)).
+  No `auth-user-pass` — Yealink has no interactive input.
+- **`tls-crypt` is held, pending vendor documentation.** `tls-crypt` would make unauthenticated
+  probes see noise rather than an OpenVPN handshake, and is strictly stronger than the older
+  `tls-auth`. This repo does not ship a "firmware ≥ x.y" threshold because the mapping of a
+  Yealink firmware version to supported OpenVPN control-channel directives is not something this
+  repo can verify without the vendor's own documentation in hand. Current behaviour: `tls-auth`
+  with a pre-shared `ta.key` on both ends — HMACs the control channel; the behaviour this role
+  targets today is `tls-auth` against clients explicitly configured for it. Upgrade path to
+  `tls-crypt` is documented in `roles/openvpn_server/README.md` and is a one-flag flip, gated on
+  vendor documentation confirming the directive is accepted.
+- **Management socket is loopback-bound.** `management 127.0.0.1 7505` with
+  `management-client-auth`; no world-reachable control plane.
+- **No `redirect-gateway`.** The server pushes `route 100.64.0.2 255.255.255.255` and nothing else;
+  the client's default route is untouched. Keeps the overlay narrowly scoped to the PBX.
+
+Still owed by this amendment: `tpe-px1`'s provider firewall (Hetzner Cloud Firewall) must be opened
+to 1194/udp. That is manual provider-layer state per
+[`docs/TPE_External_Firewall_SOP.md`](docs/TPE_External_Firewall_SOP.md), not codified anywhere —
+the SOP has a new row for this port.
 
 ### Article 7 — Never rely on ufw to filter tailnet traffic to containers
 

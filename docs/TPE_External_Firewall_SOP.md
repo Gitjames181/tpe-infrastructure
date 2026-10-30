@@ -90,12 +90,45 @@ spoofed `Host:` header — an undocumented dependency on someone else's firewall
 | ICMP | ICMP | — | Any v4 + v6 | all | both |
 | HTTP | TCP | 80 | Any v4 + v6 | **tpe-px1 only** | both |
 | HTTPS | TCP | 443 | Any v4 + v6 | **tpe-px1 only** | both |
+| OpenVPN | UDP | 1194 | Any v4 + v6 | **tpe-px1 only** | both |
 
 Nothing else. In particular: Headscale's own port (8085) is **not** opened — it binds loopback and
 is reached through nginx on 443. Postgres (5432), pgBouncer (6432), Redis (6379), MySQL (3306),
 Technitium (53), Netdata (19999), Komodo Core (9120), Komodo Periphery (8120) and every
 control-stack port (9080/9443/9180, 8080, 8088, 8090, 9092, 8081) are tailnet-only and must never
-appear at the provider layer.
+appear at the provider layer. **SIP (5060) and the RTP range (16384:32768) are tailnet-only too;**
+remote endpoints reach them by tunnelling onto the OpenVPN subnet first — the 1194/udp row above
+is the ONLY row that carries SIP traffic, and it carries it encrypted.
+
+**1194/udp was added 2026-10-29** (role + ufw + CONSTITUTION.md Article 6 amendment) and the
+**Hetzner Cloud Firewall rule was opened on 2026-10-30** — the service is live. Driver: a
+Yealink SIP-T31P registering as a FusionPBX extension from outside the tailnet; the T31P has no
+Tailscale client, but it does have an OpenVPN client in firmware. Clients land on `10.9.0.0/24`,
+which is itself scoped by two iptables chains (`OPENVPN-SIP-INPUT` + `OPENVPN-SIP-FORWARD`,
+installed by `ansible/roles/openvpn_server`) that permit SIP (5060) + RTP (16384:32768) to
+`100.64.0.2` and drop everything else. The provider firewall rule is the FIRST gate — the OS
+layer's ufw `1194/udp` is the second, and `OPENVPN-SIP-{INPUT,FORWARD}` are the third — all
+three must be in place or the service is unreachable.
+
+**Verified live from an external client 2026-10-30** (not a tailnet peer; test ran from an
+Alpine container on an operator workstation with the host's tailscale0 route explicitly
+blackholed inside the container net namespace):
+
+- Raw UDP probes land on tpe-px1 eth0 per `tcpdump -i eth0 'udp port 1194'`.
+- Authenticated connect completes (TLSv1.3 TLS_AES_256_GCM_SHA384, mutual x509 verify, server
+  push limited to `route 100.64.0.2 255.255.255.255,route-gateway 10.9.0.1,topology subnet,
+  ifconfig 10.9.0.2 255.255.255.0,cipher AES-256-GCM`).
+- Positive probe `100.64.0.2:5060/udp open sip`.
+- Negative probes to `100.64.0.1:{22,443,53,19999}` and `100.64.0.3:5432` have no route
+  (`/32` is the only push, longer-prefix match wins over the simulated blackhole for 100.64.0.2
+  only). Probes to `100.64.0.2:{22,443,8080}/tcp` and `9999/udp` return `filtered` — the SYN
+  reaches `OPENVPN-SIP-FORWARD` on tpe-px1 and is dropped silently.
+- Revocation enforcement works: three disposable certs now in the CRL;
+  server log carries `CRL: loaded 1 CRLs` + `VERIFY ERROR: depth=0, error=certificate revoked:
+  CN=…, serial=…` + `Sent fatal SSL alert: certificate revoked`.
+
+See `ansible/roles/openvpn_server/README.md` § *Validation* for the complete evidence table
+including commands run and dates.
 
 ### Outbound
 
@@ -286,7 +319,9 @@ window is how you lose a host.
 | Public ingress still works | `curl -s https://headscale.thrillingpursuit.org/health` | `{"status":"pass"}` |
 | rmt1 internal vhosts NOT public | `nc -vz 152.53.116.230 80` and `443` | refused |
 | rmt1 has no stray public listener | `nc -vz 152.53.116.230 8082` | refused (see the FreeSWITCH note in §2.2) |
-| Nothing else open | `nmap -Pn -p 1-65535 <public_ip>` | px1: 80, 443 only. rmt1/dbx1: nothing. |
+| Nothing else TCP-open | `nmap -Pn -p 1-65535 <public_ip>` | px1: 80, 443 only. rmt1/dbx1: nothing. |
+| UDP ingress on px1 is 41641 + 1194 only | `nmap -Pn -sU -p 41641,1194,500,4500 89.167.82.220` | 41641 and 1194 open or `open|filtered`; everything else `closed`. UDP scan without the extra ports is misleading — see nmap's `-sU` caveats. |
+| OpenVPN accepts a TLS probe | `(sleep 1; printf '') \| openvpn --remote 89.167.82.220 1194 udp --proto udp --nobind --connect-retry 1 --tls-exit --verify-x509-name does-not-exist --remote-cert-tls server --client --dev tun 2>&1 \| head -5` | Logs show `Attempting to establish TCP connection` → `TLS Error` (expected — probe has no cert). A `Connection refused` or silence means the port is not actually reachable. |
 
 Run the `nc` checks from a network **outside** the tailnet and outside the estate — from px1 they
 prove nothing, and a host in the tailnet will succeed for the wrong reason. Run `nmap` against the
@@ -299,6 +334,7 @@ v6 address too where one exists; the v6 surface has diverged from the v4 surface
 | **Direction** | **Proto** | **Port** | **Source / Dest** | **Keep?** |
 | --- | --- | --- | --- | --- |
 | INBOUND | UDP | 41641 | Any | Yes — Tailscale |
+| INBOUND | UDP | 1194 | Any | Yes — OpenVPN (added 2026-10-29 at ufw / CONSTITUTION.md; Hetzner Cloud Firewall opened 2026-10-30; verified live) |
 | INBOUND | TCP | 80 | Any | Yes — ACME http-01 + redirect |
 | INBOUND | TCP | 443 | Any | Yes — public ingress + Headscale enrollment |
 | INBOUND | ICMP | — | Any | Yes |

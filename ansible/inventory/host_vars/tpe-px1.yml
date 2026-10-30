@@ -1,6 +1,19 @@
 ---
 vpn_ip: "100.64.0.1"
 
+# Tailscale subnet routes this host advertises. Picked up by
+# roles/tailscale/tasks/main.yml when non-empty; defaults to [] elsewhere so
+# every other host remains an endpoint, not a router.
+#
+# 10.9.0.0/24 is the OpenVPN client subnet (CONSTITUTION.md Art 6 amendment
+# 2026-10-29). Advertising it here is HALF the plumbing: the OTHER half is a
+# one-shot `headscale routes enable --route <id>` after the first run; see
+# roles/openvpn_server/README.md and docs/TPE_External_Firewall_SOP.md.
+# `--snat-subnet-routes=false` on this host preserves client IPs through the
+# forward — rmt1 sees the OpenVPN peer address, not 100.64.0.1.
+tailscale_advertise_routes:
+  - "{{ openvpn_client_subnet }}"
+
 # Remote package source for the custom nginx build.
 # Set this to your internet-hosted .deb URL (GitHub Releases, S3, R2, etc.).
 custom_nginx_package_url: "https://raw.githubusercontent.com/Gitjames181/tpe-nginx-artefact/master/nginx-modsecurity-quic_1.0.0_amd64.deb"
