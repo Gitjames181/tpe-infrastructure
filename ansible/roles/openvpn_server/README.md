@@ -225,12 +225,13 @@ Live tests run 2026-10-30 after Hetzner Cloud Firewall opened 1194/udp:
 | Negative: filtered on 100.64.0.2 non-SIP ports | PASS | 100.64.0.2:22, :443, :8080/tcp and :9999/udp report `filtered` from nmap — SYNs enter tun0, reach OPENVPN-SIP-FORWARD on tpe-px1, dropped silently (no RST) |
 | Revoked-cert rejection | PASS | Server log: `CRL: loaded 1 CRLs from file /etc/openvpn/pki-tpe/crl.pem` → `VERIFY ERROR: depth=0, error=certificate revoked: CN=smoketest-2026-10-30, serial=…AC5…FBD` → `Sent fatal SSL alert: certificate revoked`. Two retry attempts both rejected. Three disposable certs now in the CRL |
 
-What has still **not** been proven, pending the physical phone:
+| Phone (Yealink SIP-T31P 124.86.0.40) registers with source `10.9.0.X` | PASS 2026-10-30 | `sofia status profile internal reg`: `User: 1020@fusionpbx.tpe`, `IP: 10.9.0.3`, `Status: Registered(UDP-NAT)`, `Agent: Yealink SIP-T31P 124.86.0.40`, `Auth-Realm: fusionpbx.tpe`, `Ping-Status: Reachable`. Three fail paths got closed in order on the way to this: DNS to Technitium wasn't routed/filtered (f71c869 added /32 push + INPUT ACCEPT + A record); Yealink's Server Host was the IP so the SIP realm came out as `100.64.0.2` and FreeSWITCH 403'd (support/ADD-IP-PHONE.md § Step 4 — hostname-as-server-host); SIP password on the phone didn't match `v_extensions.password` (reset via `UPDATE v_extensions SET password = ...` + cache flush) |
+
+What has still **not** been proven, pending further operator work:
 
 | Check | Status | How to run |
 |---|---|---|
-| Phone (Yealink SIP-T31P) registers with source `10.9.0.X` | **TODO — needs James's phone** | `sofia status profile internal reg` on tpe-px1-rmt1 shows `1020@fusionpbx.tpe` Registered, `IP: 10.9.0.X` (not `100.64.0.1`) |
-| Call between 1020 and another extension writes v_xml_cdr | **TODO** | REMAINING-WORK §10 proof point |
+| Call between 1020 and another extension writes v_xml_cdr | **TODO** | REMAINING-WORK §10 proof point — needs a second extension to exist in the directory |
 | Voicemail message writes v_voicemail_messages | **TODO** | §10 |
 | Docker restart survival | **PENDING** | drop-in on docker.service.d/ installed, pattern identical to the tailscaled one that passed; `systemctl restart docker` was classifier-blocked ("Interfere With Workloads") |
 | Public SIP/RTP remains closed on both tpe-px1 and tpe-px1-rmt1 | PASS baseline, re-check **TODO** | nmap sweep after the Art 6 amendment — nothing on 5060, 16384-32768 should be open publicly on either host |
