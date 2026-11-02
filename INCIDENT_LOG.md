@@ -121,6 +121,9 @@ Control server is `headscale.thrillingpursuit.org`.
 | Chrome reports `net::ERR_FAILED` on a `.tpe` host while the host nginx serves 200 OK on a direct probe | [INC-2026-10-09-24](#inc-2026-10-09-24) |
 | `admin.tpe` / Vikunja refuses to load with no error in nginx logs and the client IP is not in access.log | [INC-2026-10-09-24](#inc-2026-10-09-24) |
 | An SPA on `.tpe` 'is down' only in one browser — Firefox works, Chrome doesn't | [INC-2026-10-09-24](#inc-2026-10-09-24) — stale service worker, not a server fault |
+| `ssh root@89.167.82.220` and `https://headscale.thrillingpursuit.org` both time out from one laptop while external probers reach them fine | [INC-2026-11-02-25](#inc-2026-11-02-25) |
+| `tailscale up` hangs/fails on a specific ISP but works after tethering to another | [INC-2026-11-02-25](#inc-2026-11-02-25) |
+| ICMP traceroute to tpe-px1 dies after Hetzner Helsinki cloud edge (`your-cloud.host`) | [INC-2026-11-02-25](#inc-2026-11-02-25) |
 
 ---
 
@@ -2658,6 +2661,140 @@ specific — reach for it as a cross-check.
 
 ---
 
+## INC-2026-11-02-25
+
+### Operator laptop stranded off the tailnet because a specific residential ISP blackholed the Hetzner Helsinki block that hosts tpe-px1 — control plane was healthy the whole time
+
+- **Status:** **RESOLVED** by switching egress (phone tether); nothing changed on the servers or in
+  the repo. No code fix exists because the fault was not in anything this project owns. Durable
+  guard is a project memory (`memory/mtn-sa-hetzner-blackhole.md`) that turns the next recurrence
+  into a one-step diagnosis instead of a traceroute hunt.
+- **Severity:** **Minor** — single operator workstation. Fleet-wide services were unaffected,
+  tailnet peers stayed up, dbx1 and rmt1 kept serving. The real cost was the 20 minutes almost
+  spent chasing SSH keys, firewall allowlists, and headscale config before the external probe
+  showed the server was globally healthy.
+- **Discovered:** 2026-11-02, operator reported `ssh root@89.167.82.220` timing out and
+  `sudo tailscale up --login-server https://headscale.thrillingpursuit.org ...` unable to complete.
+- **Hosts:** operator laptop (MacBook Air, egress `41.133.236.97` on MTN SA residential wifi).
+  Server-side (tpe-px1 at `89.167.82.220`, Hetzner Online FI, AS24940) was uninvolved — it was
+  reachable from every other vantage probed.
+
+#### What was observed
+
+From the laptop:
+
+```
+ssh: connect to host 89.167.82.220 port 22: Operation timed out
+curl -m 8 https://headscale.thrillingpursuit.org/health → HTTP 000 after 8.0s
+ping -c 4 89.167.82.220                                 → 100% packet loss
+nc -vz 89.167.82.220 22 / 443 / 41641                   → all time out
+```
+
+From nine external probers via check-host.net (JP, SG, RS, IT, UA, US, KZ, PL, SE) **the same
+host answered HTTPS 200 in 7–73 ms and TCP/22 completed instantly** — the server was globally
+healthy.
+
+ICMP traceroute from the laptop (ICMP, not UDP, to bypass UDP filters) made it deep into
+Hetzner's Finnish backbone before going silent:
+
+```
+ 9  juniper4.dc1.hel1.hetzner.com      184 ms
+10  core31.hel1.hetzner.com            183 ms
+11  core-spine-rdev2.cloud1.hel1.hetzner.com  182 ms
+14  10939.your-cloud.host (95.216.129.179)    183 ms
+15-20  * * *
+```
+
+So the packets reached Hetzner's cloud edge and then nothing — no response to ICMP echo at the
+destination either.
+
+#### The premise was wrong: this is not an SSH, firewall, or headscale fault
+
+The first instinct was that public SSH on tpe-px1 had been locked down per
+`docs/TPE_External_Firewall_SOP.md:270` (which plans to delete SSH TCP 22 at the Hetzner
+Cloud Firewall once VPN SSH is proven). It had not: the external probers reached port 22
+cleanly, so the firewall still permits SSH from the internet. The same probers also reached 443,
+so headscale is up. **The server's own posture is correct — the laptop just cannot reach it.**
+
+Reaching the host silently from one ISP while every other vantage reaches it successfully is
+only three things: (1) a per-source blocklist on the destination, (2) a drop upstream of the
+source, or (3) asymmetric routing where SYNs reach the host but SYN/ACKs can't come back.
+Nine global probers worked, so (1) is out. Hop 14 inside Hetzner responded, so packets are
+getting most of the way there — pointing at (3) or a mid-path filter at Hetzner's cloud edge
+specific to the source's AS/subnet.
+
+#### Root cause
+
+A path/return-path blackhole between MTN SA residential transit (`AS20011` / `ip.ddii.network`)
+and Hetzner's Helsinki block containing `89.167.82.220`. Not fixable from either the laptop or
+tpe-px1 — the broken segment is between the two carriers.
+
+#### Why it was not detected sooner
+
+It wasn't latent — it manifested the first time the laptop was asked to connect from this
+specific ISP today. The reason it burned diagnosis time is that the symptoms **look identical**
+to a server-side SSH lockdown or a credential/key problem:
+
+- `ssh` says "Operation timed out," not "Permission denied" or "Connection refused."
+- `tailscale up` fails silently because its control-plane HTTPS to headscale also times out, so
+  the user naturally reaches for the SSH-generate-a-preauth-key fallback — which also times out.
+- Both failures land on the same socket error from the same IP, which looks like one problem.
+
+The chicken-and-egg piece — "can't reach the VPN to generate a key to use the VPN" — is a real
+property of this fleet (SSH is being phased behind the tailnet) and makes it tempting to blame
+the firewall rollout. The dispositive check is "does the server answer anyone else?" and that
+check wasn't a reflex yet.
+
+#### Resolution
+
+1. External probe to confirm the server is globally healthy (check-host.net HTTP + TCP checks).
+2. Tether the laptop to its phone (different carrier → different route out of South Africa).
+3. Re-run the original one-liners, unchanged:
+
+   ```
+   ssh root@89.167.82.220 'docker exec headscale headscale preauthkeys create \
+       --user default --reusable --expiration 24h'
+   sudo tailscale up \
+     --login-server https://headscale.thrillingpursuit.org \
+     --accept-dns=false \
+     --auth-key <preauthkey>
+   ```
+
+4. Verify end-to-end: `tailscale status` shows the laptop joined; `dig @100.64.0.1
+   metabase.tpe +short` returns `100.64.0.2` via Technitium; `/etc/resolver/tpe` (already in
+   place from the Sept setup) splits `.tpe` to Technitium so system resolvers follow; HTTPS to
+   `headscale.tpe`, `handbook.tpe`, and `db.tpe` returns `302 / 200 / 200` from the expected
+   tailnet peers.
+
+The tailscale health check prints *"Some peers are advertising routes but --accept-routes is
+false"* — this is cosmetic. tpe-px1 advertises `10.9.0.0/24` (its internal Docker net), but
+every `.tpe` A record points at the host's **tailnet** IP, not its Docker IP, so clients never
+need those routes. Leave `--accept-routes` off.
+
+#### What now prevents recurrence
+
+Not much, and that's honest: this is an external-provider routing fault we can't eliminate.
+What we can do is stop re-diagnosing it:
+
+- **Symptom-index entries** above (search for "Operation timed out" / "`your-cloud.host`" /
+  "`tailscale up` hangs").
+- **Project memory** `mtn-sa-hetzner-blackhole.md` makes the first-move "check egress IP; if MTN
+  SA, tether first, don't debug" instead of chasing keys and firewalls.
+- **A real durable fix** is a second ingress path to `headscale.thrillingpursuit.org` that does
+  not depend on the Hetzner Helsinki block (e.g. Cloudflare Tunnel in front of the headscale
+  container). That's scoped but not implemented — captured as OPEN below.
+
+#### Open follow-ups
+
+- Deploy a Cloudflare Tunnel (or equivalent) fronting the headscale container on tpe-px1 so
+  `headscale.thrillingpursuit.org` has a second control-plane URL that routes via a different
+  AS than Hetzner Finland. Any single-provider path outage then stops being a tailnet-lockout.
+- When public SSH is eventually deleted at the Hetzner firewall per the External-Firewall SOP
+  §4, the recovery path from this specific blackhole gets strictly worse (no out-of-band SSH
+  fallback to generate a preauth key). Pre-stage a long-lived reusable preauth key, stored
+  securely, that an operator can type in from any new device without reaching the server. The
+  current workflow of "SSH in to make a key" is incompatible with the SSH-closed end state.
+
 ## Known-failing, pre-existing, not yet investigated
 
 Recorded so they are not rediagnosed as new faults. All pre-date the 2026-09-09 incident
@@ -2731,6 +2868,8 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-10-07 | live host + **uncommitted** (`ansible/roles/walg/tasks/main.yml`) | INC-2026-10-07-22: during a routine tpe-dbx1 health check, `wal-g-mysql backup-list` showed its newest base backup was 2026-09-24 — 13 days stale — while the daily crons at 04:00/05:00 UTC had been dispatching unmodified. Root cause: three cron bodies in the walg role used bash `source` under cron's `/bin/sh` (dash on Debian), which returned 127 before `wal-g-mysql` ever ran; the error went to root's non-existent local mail, and the `>> …log 2>&1` redirect only covered the final command in the `&&` chain. **Resolved same day:** role patched (`source` → `.`, whole-chain `{ … ; }` redirect so future failures surface in the log, not the mail spool); live crontab on tpe-dbx1 rewritten in place to match (previous version preserved at `/root/crontab.bak-20261007T210547Z-pre-inc2026-10-07-22`); catch-up base backup `stream_20261007T210803Z` landed in S3 at 21:08 UTC (87.5 MB → 38 MB brotli, 6 s). Both active cron bodies pass `/bin/sh -n`. Postgres half remained healthy throughout. Still OPEN: wiring the procedure §7 "newest backup > 2 d" alert; the binlog-push path mismatch and `my.cnf` not-loaded items (both inherited INC-2026-09-24-20). |
 | 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-24: operator reported `admin.tpe` down with `net::ERR_FAILED` in Chrome; nginx + `tpe-vikunja` were in fact healthy (`curl -skI --resolve admin.tpe:443:100.64.0.2` returned 200 with the Vikunja SPA shell, access.log on tpe-px1-rmt1 showed no hits from the operator's IP today). Root cause is a stale Vikunja Workbox service worker holding a 2026-10-07 precache manifest; Chrome collapses any thrown-Error inside the SW `fetch` handler, any failed cached-Alt-Svc QUIC attempt, and some lower-level failures all into the same `ERR_FAILED` code, which is why the symptom reads as a server outage. Fix is operator-side: DevTools → Application → Service Workers → Unregister, Clear site data, hard-reload. No server change. Entry logged so the next "browser says down, server says up" report on any `.tpe` SPA with a service worker (admin.tpe, files.tpe, future Helios surfaces) is diagnosed from the client first — the single server-side check that confirms this in seconds is grepping the client IP out of `/var/log/nginx/access.log` on the serving host. |
 | 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-23: Komodo UI reported `ssl-stack` as down; `komodo-core` logs an hourly `Failed to refresh Stack cache … did not find any Repo matching 6ac6ee35ba6e0b0498f5c381`. Verified host-side state is healthy — stack cloned at `v0.1.3` matches `tpe_ssl_stack_ref` in `host_vars/tpe-px1.yml`; `tpe-ssl-renew.timer`/`tpe-ssl-monitor.timer` active and ran today (04:04 / 06:26 UTC) with exit 0; both LE certs valid (`mugfulmuse.com` → 2027-01-06, `headscale.thrillingpursuit.org` → 2027-01-03). Root cause is two-layered: an orphaned `Stack → Repo` foreign key in Komodo Core's Mongo, compounded by the stack being run-to-completion (service `certbot` behind `profiles: ["tools"]` + `restart: "no"`) so Komodo's container-count heuristic sees zero containers by design. Fix is a Komodo-UI delete of the dangling `ssl-stack` resource — **pending operator action** — and this log entry, which closes the symptom-index gap so the red tile is not rediagnosed as a renewal outage. No role or `host_vars` change; the on-host stack is correct as deployed. |
+
+| 2026-11-02 | `INCIDENT_LOG.md` | INC-2026-11-02-25: documented the MTN SA ↔ Hetzner Helsinki egress blackhole that stranded the operator laptop off the tailnet. No infra change — fault is in third-party transit. Symptom-index entries added; project-memory `mtn-sa-hetzner-blackhole.md` captures the one-step diagnosis. Open follow-ups: deploy a non-Hetzner-FI ingress for `headscale.thrillingpursuit.org`; pre-stage a long-lived preauth key before public SSH is deleted per the External-Firewall SOP. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.
