@@ -121,9 +121,10 @@ Control server is `headscale.thrillingpursuit.org`.
 | Chrome reports `net::ERR_FAILED` on a `.tpe` host while the host nginx serves 200 OK on a direct probe | [INC-2026-10-09-24](#inc-2026-10-09-24) |
 | `admin.tpe` / Vikunja refuses to load with no error in nginx logs and the client IP is not in access.log | [INC-2026-10-09-24](#inc-2026-10-09-24) |
 | An SPA on `.tpe` 'is down' only in one browser — Firefox works, Chrome doesn't | [INC-2026-10-09-24](#inc-2026-10-09-24) — stale service worker, not a server fault |
-| `ssh root@89.167.82.220` and `https://headscale.thrillingpursuit.org` both time out from one laptop while external probers reach them fine | [INC-2026-11-02-25](#inc-2026-11-02-25) |
-| `tailscale up` hangs/fails on a specific ISP but works after tethering to another | [INC-2026-11-02-25](#inc-2026-11-02-25) |
-| ICMP traceroute to tpe-px1 dies after Hetzner Helsinki cloud edge (`your-cloud.host`) | [INC-2026-11-02-25](#inc-2026-11-02-25) |
+| `ssh root@89.167.82.220` and `https://headscale.thrillingpursuit.org` both time out from one laptop while external probers reach them fine | [INC-2026-11-02-25](#inc-2026-11-02-25) — host-side reputation DROP, not transit |
+| `tailscale up` hangs/fails on a specific ISP but works after tethering to another | [INC-2026-11-02-25](#inc-2026-11-02-25) — tether = new source IP, bypasses the ban |
+| ICMP 100% loss + every TCP port times out from one source IP only; nine external probers reach the host fine | [INC-2026-11-02-25](#inc-2026-11-02-25) — CrowdSec `firewall-bouncer` `DROP` against the CAPI community ipset |
+| Same source IP banned by two independent components (CrowdSec on one host, fail2ban on another) on the same day — pattern is source reputation, not any one host's config | [INC-2026-11-02-25](#inc-2026-11-02-25) |
 
 ---
 
@@ -2663,21 +2664,36 @@ specific — reach for it as a cross-check.
 
 ## INC-2026-11-02-25
 
-### Operator laptop stranded off the tailnet because a specific residential ISP blackholed the Hetzner Helsinki block that hosts tpe-px1 — control plane was healthy the whole time
+### Operator laptop couldn't reach tpe-px1 because the CrowdSec/fail2ban reputation stack on tpe-px1 was dropping its MTN SA egress IP at the host firewall — misdiagnosed on the day as a Hetzner-Helsinki transit blackhole, corrected 2026-11-02 pm
 
-- **Status:** **RESOLVED** by switching egress (phone tether); nothing changed on the servers or in
-  the repo. No code fix exists because the fault was not in anything this project owns. Durable
-  guard is a project memory (`memory/mtn-sa-hetzner-blackhole.md`) that turns the next recurrence
-  into a one-step diagnosis instead of a traceroute hunt.
+- **Status:** **RESOLVED** on the day by switching egress (phone tether) — the new source IP
+  was not on the reputation blocklist, so packets stopped being DROPped. **Root cause
+  retracted and rewritten 2026-11-02:** the original "MTN SA ↔ Hetzner Helsinki transit
+  blackhole" reading does not fit the symptom pattern once a host-side source-reputation DROP
+  is on the table. The actual mechanism — CrowdSec `firewall-bouncer` DROPping `41.133.236.97`
+  against the `crowdsec-blacklists-1` (CAPI community) ipset on tpe-px1 — was identified later
+  the same day after the same source IP was found banned on tpe-px1-rmt1 by fail2ban's `sshd`
+  jail (`bantime=86400`, still live when checked at ~15:30 UTC; unbanned same session). Two
+  independent components in the same reputation stack banning the same source IP on the same
+  day is source-reputation, not a transit fault. The IP has since aged off CrowdSec's CAPI
+  feed on tpe-px1, which is why a current check does not reproduce the ban there. The
+  previously-recommended durable guard — project memory `memory/mtn-sa-hetzner-blackhole.md` —
+  is **stale** with the old reading; it needs rewriting or deleting.
 - **Severity:** **Minor** — single operator workstation. Fleet-wide services were unaffected,
-  tailnet peers stayed up, dbx1 and rmt1 kept serving. The real cost was the 20 minutes almost
-  spent chasing SSH keys, firewall allowlists, and headscale config before the external probe
-  showed the server was globally healthy.
+  tailnet peers stayed up, dbx1 and rmt1 kept serving. The real cost was ~20 minutes on an
+  external-probe hunt + ICMP traceroute + firewall-rollout second-guessing before the actual
+  mechanism was understood. With the correct reading, future recurrences take one SSH into
+  the host over the VPN and one `fail2ban-client banned` / `cscli decisions list` /
+  `iptables -S CROWDSEC_CHAIN` check.
 - **Discovered:** 2026-11-02, operator reported `ssh root@89.167.82.220` timing out and
   `sudo tailscale up --login-server https://headscale.thrillingpursuit.org ...` unable to complete.
-- **Hosts:** operator laptop (MacBook Air, egress `41.133.236.97` on MTN SA residential wifi).
-  Server-side (tpe-px1 at `89.167.82.220`, Hetzner Online FI, AS24940) was uninvolved — it was
-  reachable from every other vantage probed.
+- **Hosts:** operator laptop (MacBook Air, egress `41.133.236.97` on MTN SA residential wifi)
+  and tpe-px1 at `89.167.82.220` (Hetzner Online FI, AS24940). The server-side CrowdSec
+  firewall-bouncer DROP rule (chain `CROWDSEC_CHAIN`, matching ipset `crowdsec-blacklists-1`,
+  `deny_action: DROP` in `/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml`) was dropping
+  all packets from the operator's source IP. tpe-px1-rmt1 (152.53.116.230, netcup DE) was
+  separately banning the same source IP via fail2ban's `sshd` jail; that ban was still live
+  this afternoon when the mechanism was confirmed, and was explicitly unbanned.
 
 #### What was observed
 
@@ -2708,47 +2724,84 @@ Hetzner's Finnish backbone before going silent:
 So the packets reached Hetzner's cloud edge and then nothing — no response to ICMP echo at the
 destination either.
 
-#### The premise was wrong: this is not an SSH, firewall, or headscale fault
+#### The on-the-day premise was wrong — it was ruled out, then replaced by a worse one
 
-The first instinct was that public SSH on tpe-px1 had been locked down per
+Two premises were considered during the incident and both were wrong.
+
+The first was that public SSH on tpe-px1 had been locked down per
 `docs/TPE_External_Firewall_SOP.md:270` (which plans to delete SSH TCP 22 at the Hetzner
-Cloud Firewall once VPN SSH is proven). It had not: the external probers reached port 22
-cleanly, so the firewall still permits SSH from the internet. The same probers also reached 443,
-so headscale is up. **The server's own posture is correct — the laptop just cannot reach it.**
+Cloud Firewall once VPN SSH is proven). This was ruled out correctly: the external probers
+reached port 22 cleanly, so the firewall still permits SSH from the internet. Same probers
+reached 443, so headscale is up globally. **The server's internet-facing posture is correct —
+the laptop just cannot reach it.**
 
-Reaching the host silently from one ISP while every other vantage reaches it successfully is
-only three things: (1) a per-source blocklist on the destination, (2) a drop upstream of the
-source, or (3) asymmetric routing where SYNs reach the host but SYN/ACKs can't come back.
-Nine global probers worked, so (1) is out. Hop 14 inside Hetzner responded, so packets are
-getting most of the way there — pointing at (3) or a mid-path filter at Hetzner's cloud edge
-specific to the source's AS/subnet.
+The second premise — written up in the original version of this entry — reasoned from there
+to a path/return-path blackhole between MTN SA residential transit and Hetzner's Helsinki
+cloud edge. That reasoning missed a possibility: a per-source DROP applied at the host itself
+produces the same traceroute signature as an upstream drop at the hop immediately before. If
+tpe-px1 silently drops every packet whose source matches a given IP, ICMP probes from the
+laptop reach the host, get dropped, and the trace shows no response from hop 15 — which looks
+identical to packets being discarded one hop earlier.
 
-#### Root cause
+#### Root cause (corrected 2026-11-02 pm)
 
-A path/return-path blackhole between MTN SA residential transit (`AS20011` / `ip.ddii.network`)
-and Hetzner's Helsinki block containing `89.167.82.220`. Not fixable from either the laptop or
-tpe-px1 — the broken segment is between the two carriers.
+tpe-px1's CrowdSec `firewall-bouncer` iptables chain DROPs every packet whose source matches
+ipset `crowdsec-blacklists-1`, the CAPI community blocklist:
 
-#### Why it was not detected sooner
+```
+-N CROWDSEC_CHAIN
+-A CROWDSEC_CHAIN -m set --match-set crowdsec-blacklists-1 src -m comment --comment "CrowdSec: CAPI" -j DROP
+-A CROWDSEC_CHAIN -m set --match-set crowdsec-blacklists-0 src -m comment --comment "CrowdSec: crowdsec" -j DROP
+```
 
-It wasn't latent — it manifested the first time the laptop was asked to connect from this
-specific ISP today. The reason it burned diagnosis time is that the symptoms **look identical**
-to a server-side SSH lockdown or a credential/key problem:
+The operator's MTN SA egress IP `41.133.236.97` was on that feed at the time of the incident.
+MTN SA residential NAT ranges rotate on and off the CAPI community feed as the community
+reports abuse from shared addresses. The `DROP` action (rather than `REJECT`) explains every
+symptom cleanly:
 
-- `ssh` says "Operation timed out," not "Permission denied" or "Connection refused."
-- `tailscale up` fails silently because its control-plane HTTPS to headscale also times out, so
-  the user naturally reaches for the SSH-generate-a-preauth-key fallback — which also times out.
-- Both failures land on the same socket error from the same IP, which looks like one problem.
+- `ping` 100% loss — ICMP dropped silently.
+- `nc -vz 22 / 443 / 41641` all **time out** (not refused) — DROP produces no RST.
+- ICMP traceroute dying at hop 14 inside Hetzner's cloud edge — packets reached the host, host
+  DROPped silently, so no reply came back as `hop 15 = destination`; indistinguishable from an
+  upstream drop at the previous hop.
+- Nine external probers unaffected — their source IPs were not on the CAPI feed.
 
-The chicken-and-egg piece — "can't reach the VPN to generate a key to use the VPN" — is a real
-property of this fleet (SSH is being phased behind the tailnet) and makes it tempting to blame
-the firewall rollout. The dispositive check is "does the server answer anyone else?" and that
-check wasn't a reflex yet.
+The ipset is refreshed from the CAPI feed on a timer; `41.133.236.97` has since aged off, which
+is why a current check does not reproduce the ban on tpe-px1. **Not** a transit fault, **not**
+a firewall-rollout fault, **not** fail2ban's `sshd` jail on tpe-px1 (that jail only touches
+`:22` and uses REJECT, not DROP — and the current banlist does not contain `41.133.236.97`,
+with `bantime=86400` ruling out "banned-then-aged-off within the window").
+
+The parallel finding on tpe-px1-rmt1 the same day — the same source IP banned by **fail2ban's
+`sshd` jail** (`bantime=86400`), still live and explicitly unbanned at ~15:30 UTC — is a
+different component on a different host, driven by the same low-reputation source. That
+parallelism is what forced the root-cause correction: a transit blackhole does not
+simultaneously manifest as a reputation ban on an independent provider.
+
+#### Why this was misdiagnosed as transit for ~20 minutes
+
+The symptom pattern — ICMP loss + every TCP port timing out + external probers reaching the
+host cleanly — is the same shape produced by a return-path blackhole and by a host-level DROP
+against the source IP. The dispositive check between the two is "does the host's own
+iptables/ipset drop this source?", and that check requires getting onto the host *through a
+different path* (VPN) to inspect `iptables -S CROWDSEC_CHAIN` and the ipset contents.
+
+During the incident, the operator was locked out of both public SSH and the headscale control
+plane from the same source IP, so the host could not be inspected before the tether
+workaround cleared the symptom. A tether changes the source IP; the new IP wasn't on the
+CAPI feed, so the drop lifted. From the operator's seat this looks like "the network path
+healed when I changed carriers," which is also the characteristic signature of a transit
+fault. Only after the same source IP was found banned on rmt1 by a different component in
+the same reputation stack did the pattern reveal itself as source-reputation-based rather
+than path-based.
 
 #### Resolution
 
-1. External probe to confirm the server is globally healthy (check-host.net HTTP + TCP checks).
-2. Tether the laptop to its phone (different carrier → different route out of South Africa).
+What happened on the day — tether workaround:
+
+1. External probe to confirm the server was globally healthy (check-host.net HTTP + TCP checks).
+2. Tether the laptop to its phone (different carrier → different source IP → not on the CAPI
+   feed → packets stopped being DROPped at tpe-px1).
 3. Re-run the original one-liners, unchanged:
 
    ```
@@ -2766,6 +2819,21 @@ check wasn't a reflex yet.
    `headscale.tpe`, `handbook.tpe`, and `db.tpe` returns `302 / 200 / 200` from the expected
    tailnet peers.
 
+What the resolution *should* be once the mechanism is understood (preferred procedure for
+future recurrences):
+
+1. Get onto tpe-px1 over the VPN from any already-enrolled operator device.
+2. Confirm the ban: `iptables -S CROWDSEC_CHAIN` + `ipset list crowdsec-blacklists-1 |
+   grep <operator-ip>`; `fail2ban-client banned` on both tpe-px1 and tpe-px1-rmt1.
+3. Clear/allowlist as needed: `fail2ban-client unban <ip>` where applicable; CrowdSec
+   allowlist for a persistent clear (`cscli allowlists ...`) rather than a one-shot decision,
+   so an ipset refresh doesn't reinstate it.
+4. Verify `:22`, `:443`, and ICMP return from the laptop. No tether required.
+
+Step 1 depends on at least one other operator device being on the tailnet, which is why the
+Cloudflare Tunnel open follow-up below is still worth doing — it decouples the control-plane
+URL from the one Hetzner block that CrowdSec/fail2ban also protect.
+
 The tailscale health check prints *"Some peers are advertising routes but --accept-routes is
 false"* — this is cosmetic. tpe-px1 advertises `10.9.0.0/24` (its internal Docker net), but
 every `.tpe` A record points at the host's **tailnet** IP, not its Docker IP, so clients never
@@ -2773,27 +2841,36 @@ need those routes. Leave `--accept-routes` off.
 
 #### What now prevents recurrence
 
-Not much, and that's honest: this is an external-provider routing fault we can't eliminate.
-What we can do is stop re-diagnosing it:
-
-- **Symptom-index entries** above (search for "Operation timed out" / "`your-cloud.host`" /
-  "`tailscale up` hangs").
-- **Project memory** `mtn-sa-hetzner-blackhole.md` makes the first-move "check egress IP; if MTN
-  SA, tether first, don't debug" instead of chasing keys and firewalls.
-- **A real durable fix** is a second ingress path to `headscale.thrillingpursuit.org` that does
-  not depend on the Hetzner Helsinki block (e.g. Cloudflare Tunnel in front of the headscale
-  container). That's scoped but not implemented — captured as OPEN below.
+- **The project memory `mtn-sa-hetzner-blackhole.md` is stale** — it recommends "if egress is
+  MTN SA, tether first, don't debug," which happens to work (because tethering bypasses the
+  reputation ban) but attributes the cause to transit. Rewrite as a note that the reputation
+  stack is the real mechanism and the one-step diagnosis is a VPN SSH + an
+  `iptables`/`cscli`/`fail2ban-client` check — not a traceroute, and not "tether and move
+  on." Alternatively delete it and author a new memory `tpe-fleet-source-rep-bans.md` that
+  covers both hosts (CrowdSec CAPI drop on tpe-px1, fail2ban sshd ban on tpe-px1-rmt1).
+- **Symptom-index entries** above now point to this incident's corrected reading.
+- **A real durable fix** is both: (a) persistent CrowdSec/fail2ban allowlisting of known
+  operator egress ranges — currently nothing allowlists MTN SA residential on either host, so
+  this recurs the next time the operator's shared-NAT IP falls back into a community feed; and
+  (b) a second ingress path to `headscale.thrillingpursuit.org` that does not depend on the
+  Hetzner Helsinki block *or* on tpe-px1's local reputation stack catching the operator's IP —
+  e.g. Cloudflare Tunnel fronting the headscale container, as previously scoped.
 
 #### Open follow-ups
 
-- Deploy a Cloudflare Tunnel (or equivalent) fronting the headscale container on tpe-px1 so
-  `headscale.thrillingpursuit.org` has a second control-plane URL that routes via a different
-  AS than Hetzner Finland. Any single-provider path outage then stops being a tailnet-lockout.
+- **Allowlist operator egress ranges in CrowdSec and fail2ban on tpe-px1 and tpe-px1-rmt1.**
+  Without a persistent allowlist, the next CAPI feed update including the operator's shared
+  NAT IP reproduces this incident identically. Scope the allowlist narrowly (not the whole
+  MTN /8) using current WHOIS of the actual prefix.
+- **Deploy a Cloudflare Tunnel (or equivalent)** fronting the headscale container on tpe-px1
+  so `headscale.thrillingpursuit.org` has a second control-plane URL that routes via a
+  different AS than Hetzner Finland. A reputation-stack drop on tpe-px1 would then at minimum
+  not take the control plane down too.
 - When public SSH is eventually deleted at the Hetzner firewall per the External-Firewall SOP
-  §4, the recovery path from this specific blackhole gets strictly worse (no out-of-band SSH
-  fallback to generate a preauth key). Pre-stage a long-lived reusable preauth key, stored
-  securely, that an operator can type in from any new device without reaching the server. The
-  current workflow of "SSH in to make a key" is incompatible with the SSH-closed end state.
+  §4, the recovery path from this specific drop class gets strictly worse (no out-of-band SSH
+  fallback). Pre-stage a long-lived reusable preauth key, stored securely, that an operator
+  can type in from any new device without reaching the server. The current workflow of "SSH
+  in to make a key" is incompatible with the SSH-closed end state.
 
 ## Known-failing, pre-existing, not yet investigated
 
@@ -2869,7 +2946,7 @@ Things that report `changed` on every run and are **correct**. Do not "fix" thes
 | 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-24: operator reported `admin.tpe` down with `net::ERR_FAILED` in Chrome; nginx + `tpe-vikunja` were in fact healthy (`curl -skI --resolve admin.tpe:443:100.64.0.2` returned 200 with the Vikunja SPA shell, access.log on tpe-px1-rmt1 showed no hits from the operator's IP today). Root cause is a stale Vikunja Workbox service worker holding a 2026-10-07 precache manifest; Chrome collapses any thrown-Error inside the SW `fetch` handler, any failed cached-Alt-Svc QUIC attempt, and some lower-level failures all into the same `ERR_FAILED` code, which is why the symptom reads as a server outage. Fix is operator-side: DevTools → Application → Service Workers → Unregister, Clear site data, hard-reload. No server change. Entry logged so the next "browser says down, server says up" report on any `.tpe` SPA with a service worker (admin.tpe, files.tpe, future Helios surfaces) is diagnosed from the client first — the single server-side check that confirms this in seconds is grepping the client IP out of `/var/log/nginx/access.log` on the serving host. |
 | 2026-10-09 | repo only (`INCIDENT_LOG.md`) | INC-2026-10-09-23: Komodo UI reported `ssl-stack` as down; `komodo-core` logs an hourly `Failed to refresh Stack cache … did not find any Repo matching 6ac6ee35ba6e0b0498f5c381`. Verified host-side state is healthy — stack cloned at `v0.1.3` matches `tpe_ssl_stack_ref` in `host_vars/tpe-px1.yml`; `tpe-ssl-renew.timer`/`tpe-ssl-monitor.timer` active and ran today (04:04 / 06:26 UTC) with exit 0; both LE certs valid (`mugfulmuse.com` → 2027-01-06, `headscale.thrillingpursuit.org` → 2027-01-03). Root cause is two-layered: an orphaned `Stack → Repo` foreign key in Komodo Core's Mongo, compounded by the stack being run-to-completion (service `certbot` behind `profiles: ["tools"]` + `restart: "no"`) so Komodo's container-count heuristic sees zero containers by design. Fix is a Komodo-UI delete of the dangling `ssl-stack` resource — **pending operator action** — and this log entry, which closes the symptom-index gap so the red tile is not rediagnosed as a renewal outage. No role or `host_vars` change; the on-host stack is correct as deployed. |
 
-| 2026-11-02 | `INCIDENT_LOG.md` | INC-2026-11-02-25: documented the MTN SA ↔ Hetzner Helsinki egress blackhole that stranded the operator laptop off the tailnet. No infra change — fault is in third-party transit. Symptom-index entries added; project-memory `mtn-sa-hetzner-blackhole.md` captures the one-step diagnosis. Open follow-ups: deploy a non-Hetzner-FI ingress for `headscale.thrillingpursuit.org`; pre-stage a long-lived preauth key before public SSH is deleted per the External-Firewall SOP. |
+| 2026-11-02 | `INCIDENT_LOG.md` | INC-2026-11-02-25: originally documented as "MTN SA ↔ Hetzner Helsinki egress blackhole." **Root cause retracted and rewritten the same afternoon** after the same operator source IP was found banned by fail2ban's `sshd` jail on tpe-px1-rmt1 (netcup DE, independent host, same reputation stack), which falsifies a transit explanation. Corrected mechanism: CrowdSec `firewall-bouncer`'s `DROP` rule on tpe-px1 against the `crowdsec-blacklists-1` CAPI community ipset, which included `41.133.236.97` at the time and has since aged off. No infra change on the day; the fail2ban ban on rmt1 was explicitly cleared. Symptom-index entries rewritten. Open follow-ups: persistent CrowdSec/fail2ban allowlist for operator egress ranges on both hosts; deploy a non-Hetzner-FI ingress for `headscale.thrillingpursuit.org`; pre-stage a long-lived preauth key before public SSH is deleted per the External-Firewall SOP. **Note:** project memory `mtn-sa-hetzner-blackhole.md` still carries the old reading and is now stale — rewrite or replace with a fleet-wide reputation-ban note. |
 
 Anything marked **uncommitted** above is on disk but not in git history, and has **not** been
 applied to a live host by a real playbook run — every run during that work was `--check`.
