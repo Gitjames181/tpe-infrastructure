@@ -1,0 +1,71 @@
+---
+# Container profile only. No OS hardening, kernel/driver install, Docker or systemd.
+# Inventory must contain ai_workers with the PUBLIC endpoint + mapped ansible_port.
+- name: Configure a TPE AI Vast container
+  hosts: ai_workers
+  become: false
+  gather_facts: false
+  vars:
+    _tpe_ai_source_model: "{{ tpe_ai_source_model | default('qwen3-coder:30b') }}"
+    _tpe_ai_context_length: "{{ tpe_ai_context_length | default(16384) }}"
+    _tpe_ai_expected_digest: "{{ tpe_ai_expected_digest | default('') }}"
+  pre_tasks:
+    - name: Confirm the selected runtime image is installed
+      ansible.builtin.stat:
+        path: /opt/tpe-ai/start.sh
+      register: _ai_image
+    - name: Reject an unprepared rental or the wrong playbook target
+      ansible.builtin.assert:
+        that:
+          - _ai_image.stat.exists
+          - "'cloud' not in (_tpe_ai_source_model | lower)"
+          - _tpe_ai_context_length | int >= 2048
+          - _tpe_ai_context_length | int <= 65536
+        fail_msg: Use the tpe-ai-stack Vast image with SSH launch mode before running this playbook.
+  tasks:
+    - name: Write the worker's non-secret model configuration
+      ansible.builtin.copy:
+        content: >-
+          {{ {'source_model': _tpe_ai_source_model, 'model_alias': 'tpe-code:latest',
+              'context_length': _tpe_ai_context_length | int,
+              'expected_digest': _tpe_ai_expected_digest} | to_nice_json }}
+        dest: /etc/tpe-ai/worker.json
+        mode: '0644'
+      register: _ai_config
+
+    - name: Inspect the process supervisor
+      ansible.builtin.command:
+        argv: [supervisorctl, -c, /opt/tpe-ai/supervisord.conf, pid]
+      register: _ai_supervisor
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Start the image's container-compatible process supervisor
+      ansible.builtin.command: /opt/tpe-ai/start.sh
+      when:
+        - not ansible_check_mode
+        - _ai_supervisor.rc != 0
+
+    - name: Restart Ollama after a model configuration change
+      ansible.builtin.command:
+        argv: [supervisorctl, -c, /opt/tpe-ai/supervisord.conf, restart, ollama]
+      when:
+        - not ansible_check_mode
+        - _ai_config.changed
+        - _ai_supervisor.rc == 0
+
+    - name: Reconcile the model alias after a configuration change
+      ansible.builtin.command:
+        argv: [supervisorctl, -c, /opt/tpe-ai/supervisord.conf, restart, bootstrap]
+      when:
+        - not ansible_check_mode
+        - _ai_config.changed
+        - _ai_supervisor.rc == 0
+
+    - name: Report the remaining live acceptance gates
+      ansible.builtin.debug:
+        msg: >-
+          Worker configuration is reconciled. Inspect bootstrap completion/model-lock.json,
+          then run the stack smoke test and a real coding task. A running supervisor
+          does not establish GPU residency, model readiness or coding quality.

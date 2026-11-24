@@ -26,3 +26,7 @@ vpn_ip: "100.64.0.2"
 # certbot_cloudflare_certs and certbot_cloudflare_api_token are therefore
 # intentionally NOT set here. The old `certbot_cloudflare` role is slated
 # for removal — see roles/tpe_ssl_stack/README.md §"Compatibility".
+
+# Private AI gateway is opt-in; see docs/TPE_AI_INFRASTRUCTURE_PLAN.md.
+# Enable only after the SOPS credentials, verified Vast SSH endpoint and TLS are ready.
+tpe_ai_enabled: false

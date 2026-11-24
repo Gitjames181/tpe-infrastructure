@@ -1,0 +1,148 @@
+---
+- name: Validate non-secret AI endpoint configuration
+  ansible.builtin.assert:
+    that:
+      - ansible_architecture in ['aarch64', 'arm64', 'x86_64', 'amd64']
+      - vpn_ip is defined
+      - tpe_ai_hostname is match('^[a-z0-9][a-z0-9.-]+$')
+      - tpe_ai_vast_ssh_host is match('^[a-zA-Z0-9][a-zA-Z0-9.:-]*$')
+      - tpe_ai_vast_ssh_user is match('^[a-zA-Z0-9_][a-zA-Z0-9_-]*$')
+      - tpe_ai_vast_ssh_port | int > 0
+      - tpe_ai_vast_ssh_port | int < 65536
+      - tpe_ai_gateway_port | int > 1024
+      - tpe_ai_gateway_port | int < 65536
+      - tpe_ai_vast_known_hosts | trim | length > 30
+    fail_msg: Set the mapped Vast SSH endpoint and verified known_hosts record before enabling AI.
+
+- name: Validate AI secret presence without exposing values
+  ansible.builtin.assert:
+    that:
+      - vault_tpe_ai_vast_ssh_private_key | default('') | length > 100
+      - vault_tpe_ai_api_tokens | default({}) | length > 0
+      - vault_tpe_ai_tls_certificate_pem | default('') | length > 100
+      - vault_tpe_ai_tls_private_key_pem | default('') | length > 100
+    fail_msg: Required AI credentials or dedicated TLS material are missing from the SOPS vault.
+  no_log: true
+
+- name: Validate token labels and URL-safe token values
+  ansible.builtin.assert:
+    that:
+      - item.key is match('^[a-z][a-z0-9_]{0,31}$')
+      - item.value is match('^[A-Za-z0-9_-]{32,128}$')
+    fail_msg: AI tokens require distinct caller labels and 32-128 URL-safe characters.
+  loop: "{{ vault_tpe_ai_api_tokens | dict2items }}"
+  no_log: true
+
+- name: Ensure API callers have distinct tokens
+  ansible.builtin.assert:
+    that:
+      - vault_tpe_ai_api_tokens.values() | list | unique | length == vault_tpe_ai_api_tokens | length
+  no_log: true
+
+- name: Create AI host configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - "{{ tpe_ai_config_dir }}"
+    - "{{ tpe_ai_config_dir }}/ssh"
+    - "{{ tpe_ai_config_dir }}/gateway"
+    - "{{ tpe_ai_tls_dir }}"
+
+- name: Deliver the dedicated Vast SSH key
+  ansible.builtin.copy:
+    content: "{{ vault_tpe_ai_vast_ssh_private_key | trim }}\n"
+    dest: "{{ tpe_ai_config_dir }}/ssh/id_ed25519"
+    owner: '10001'
+    group: '10001'
+    mode: '0600'
+  no_log: true
+  diff: false
+
+- name: Deliver verified SSH host keys
+  ansible.builtin.copy:
+    content: "{{ tpe_ai_vast_known_hosts | trim }}\n"
+    dest: "{{ tpe_ai_config_dir }}/ssh/known_hosts"
+    owner: '10001'
+    group: '10001'
+    mode: '0444'
+
+- name: Deliver gateway caller tokens
+  ansible.builtin.template:
+    src: tokens.conf.j2
+    dest: "{{ tpe_ai_config_dir }}/gateway/tokens.conf"
+    owner: '101'
+    group: '101'
+    mode: '0400'
+  no_log: true
+  diff: false
+
+- name: Write non-secret tunnel environment
+  ansible.builtin.template:
+    src: stack.env.j2
+    dest: "{{ tpe_ai_config_dir }}/stack.env"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Install dedicated AI TLS certificate
+  ansible.builtin.copy:
+    content: "{{ vault_tpe_ai_tls_certificate_pem }}"
+    dest: "{{ tpe_ai_tls_dir }}/ai.crt"
+    owner: root
+    group: root
+    mode: '0644'
+  no_log: true
+  diff: false
+  notify: Validate and reload AI ingress
+
+- name: Install dedicated AI TLS key
+  ansible.builtin.copy:
+    content: "{{ vault_tpe_ai_tls_private_key_pem }}"
+    dest: "{{ tpe_ai_tls_dir }}/ai.key"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+  diff: false
+  notify: Validate and reload AI ingress
+
+- name: Inspect the AI certificate names
+  ansible.builtin.command:
+    argv: [openssl, x509, -in, "{{ tpe_ai_tls_dir }}/ai.crt", -noout, -ext, subjectAltName]
+  register: _tpe_ai_san
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Require an exact AI DNS name in the certificate
+  ansible.builtin.assert:
+    that:
+      - _tpe_ai_san.stdout is search('DNS:' ~ (tpe_ai_hostname | regex_escape) ~ '(,| |$)')
+    fail_msg: The certificate must explicitly name the AI hostname; a bare wildcard .tpe is insufficient.
+  when: not ansible_check_mode
+
+- name: Require at least one day remaining on the AI certificate
+  ansible.builtin.command:
+    argv: [openssl, x509, -in, "{{ tpe_ai_tls_dir }}/ai.crt", -noout, -checkend, '86400']
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Install the private AI ingress
+  ansible.builtin.template:
+    src: ai.tpe.nginx.conf.j2
+    dest: /etc/nginx/conf.d/tpe-ai.conf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Validate and reload AI ingress
+
+- name: Explain the separate application deployment step
+  ansible.builtin.debug:
+    msg: >-
+      AI host configuration is prepared. Configure/deploy ai-stack in Komodo with
+      AI_CONFIG_DIR={{ tpe_ai_config_dir }} and AI_GATEWAY_PORT={{ tpe_ai_gateway_port }}.
+      Recreate both gateway and tunnel after credential or endpoint changes.
+      Trust the AI certificate issuer in each client; do not disable TLS verification.

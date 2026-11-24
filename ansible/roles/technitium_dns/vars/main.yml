@@ -49,3 +49,10 @@ technitium_dns_records:
   # Database (tpe-dbx1)
   - { name: db,        ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }
   - { name: redis,     ip: "{{ hostvars[groups['database'][0]]['vpn_ip'] }}" }
+
+# Ansible owns DNS; add AI only when its gateway host is explicitly enabled.
+technitium_dns_ai_records: >-
+  {{ [{'name': 'ai', 'ip': hostvars[groups['ai_gateways'][0]]['vpn_ip']}]
+     if ((groups['ai_gateways'] | default([]) | length > 0) and
+         (hostvars[groups['ai_gateways'][0]]['tpe_ai_enabled'] | default(false) | bool))
+     else [] }}

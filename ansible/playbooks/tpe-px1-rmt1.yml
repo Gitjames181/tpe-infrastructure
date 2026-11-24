@@ -55,6 +55,8 @@
     - role: tpe_agent
       tags: [tpe_agent]
     - komodo_periphery
+    - role: tpe_ai_host
+      tags: [tpe_ai]
     # Detects and proves this host's provider resolvers, then writes resolv.conf.
     # Critical here: netcup blackholes UDP/53 to third parties, which is what
     # locked this node out of its own VPN on 2026-09-09.

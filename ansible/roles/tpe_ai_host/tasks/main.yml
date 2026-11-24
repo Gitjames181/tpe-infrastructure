@@ -1,0 +1,4 @@
+---
+- name: Configure the opted-in AI gateway host
+  ansible.builtin.include_tasks: enabled.yml
+  when: tpe_ai_enabled | bool
