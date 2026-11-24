@@ -76,7 +76,7 @@
     status_code: [200]
   register: record_add
   failed_when: record_add.json.status != "ok"
-  loop: "{{ technitium_dns_records + (technitium_dns_ai_records | default([])) }}"
+  loop: "{{ technitium_dns_records }}"
   when: item.ip != "0.0.0.0"
 
 # NOTE: this role no longer writes /etc/resolv.conf on any host. That moved to
