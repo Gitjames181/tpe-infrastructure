@@ -50,6 +50,8 @@ class PolicyTests(unittest.TestCase):
         for dst, port in [("100.64.0.3", 5432), ("100.64.0.3", 3306), ("100.64.0.2", 8120), ("100.64.0.1", 22), ("100.64.0.5", 22)]:
             self.assertFalse(permitted(policy, "100.64.0.10", dst, port))
         self.assertTrue(permitted(policy, "100.64.0.10", "100.64.0.1", 53, "udp"))
+        self.assertTrue(permitted(policy, "100.64.0.10", "100.64.0.1", 53, "tcp"))
+        self.assertFalse(permitted(policy, "100.64.0.10", "100.64.0.1", 53, "icmp"))
         self.assertTrue(permitted(policy, "100.64.0.10", "100.64.0.2", 19999))
 
     def test_only_gateway_and_explicit_admins_can_ssh_to_worker(self):

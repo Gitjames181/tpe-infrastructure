@@ -61,7 +61,8 @@ def build(data):
         rules += [
             {"action": "accept", "src": sorted(set(item["admin_ips"] + [item["gateway_ip"]])),
              "dst": [f"{ip}:22" for ip in targets], "proto": "tcp"},
-            {"action": "accept", "src": targets, "dst": [f"{item['control_ip']}:53"]},
+            {"action": "accept", "src": targets, "dst": [f"{item['control_ip']}:53"], "proto": "udp"},
+            {"action": "accept", "src": targets, "dst": [f"{item['control_ip']}:53"], "proto": "tcp"},
             {"action": "accept", "src": targets, "dst": [f"{item['gateway_ip']}:19999"], "proto": "tcp"},
             {"action": "accept", "src": [item["gateway_ip"],item["control_ip"]],
              "dst": [f"{ip}:19999" for ip in targets], "proto": "tcp"},
