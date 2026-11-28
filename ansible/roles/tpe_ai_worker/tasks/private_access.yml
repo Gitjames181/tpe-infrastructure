@@ -112,9 +112,17 @@
     fail_msg: The current noninteractive controller key must be included in tpe_ai_admin_authorized_keys before closing public SSH.
 
 - name: Verify the gateway can reach the worker over Headscale
+  # Accept DERP-relayed pongs: hole-punched direct peering is not always
+  # available between gateway and worker (e.g. provider-level STUN filtering
+  # on a transit VPS). The reachability guarantee is what matters here; the
+  # performance delta is recorded separately in live-acceptance.
   ansible.builtin.command:
-    argv: [tailscale, ping, --c, '1', --timeout=10s, "{{ vpn_ip }}"]
+    argv: [tailscale, ping, --until-direct=false, --c, '3', --timeout=10s, "{{ vpn_ip }}"]
   delegate_to: "{{ tpe_ai_gateway_host }}"
+  register: _ai_gateway_reach
+  retries: 3
+  delay: 5
+  until: _ai_gateway_reach.rc == 0
   changed_when: false
   check_mode: false
 
