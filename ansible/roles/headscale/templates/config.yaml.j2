@@ -34,7 +34,14 @@ log:
   level: info
   format: text
 
+{% if _headscale_ai_policy.stat.exists | default(false) %}
+# Preserve the restricted policy across ordinary fleet reconciliations.
+policy:
+  mode: file
+  path: /etc/headscale/tpe-ai-acl.json
+{% else %}
 acls_path: ""
+{% endif %}
 
 dns:
   magic_dns: false

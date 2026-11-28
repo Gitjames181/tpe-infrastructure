@@ -1,0 +1,55 @@
+---
+# Native VM only: no Docker publication and no public SSH/application rule.
+# SSH is already VPN-bound before this profile runs. Headscale ACLs, not UFW,
+# restrict overlay peers because tailscaled's ACCEPT may precede UFW.
+- name: Reset the dedicated worker firewall
+  community.general.ufw:
+    state: reset
+
+- name: Enable IPv6 filtering as well as IPv4
+  ansible.builtin.lineinfile:
+    path: /etc/default/ufw
+    regexp: '^IPV6='
+    line: IPV6=yes
+
+- name: Set worker default policies
+  community.general.ufw:
+    direction: "{{ item.direction }}"
+    policy: "{{ item.policy }}"
+  loop:
+    - {direction: incoming, policy: deny}
+    - {direction: routed, policy: deny}
+    - {direction: outgoing, policy: allow}
+
+- name: Permit only encrypted VPN transport publicly
+  community.general.ufw:
+    rule: allow
+    port: '41641'
+    proto: udp
+    comment: Headscale WireGuard transport
+
+- name: Permit private SSH from the explicit gateway and administrators
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: tailscale0
+    src: "{{ item }}"
+    dest: "{{ vpn_ip }}"
+    port: '22'
+    proto: tcp
+  loop: "{{ (_ai_admin_ips + [_ai_gateway_ip]) | unique }}"
+
+- name: Permit private monitoring from the control and compute nodes
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: tailscale0
+    src: "{{ hostvars[item]['vpn_ip'] }}"
+    dest: "{{ vpn_ip }}"
+    port: '19999'
+    proto: tcp
+  loop: "{{ [tpe_ai_control_host, tpe_ai_gateway_host] | unique }}"
+
+- name: Enable the worker firewall
+  community.general.ufw:
+    state: enabled

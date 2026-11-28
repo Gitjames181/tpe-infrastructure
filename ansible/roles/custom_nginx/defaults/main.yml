@@ -34,6 +34,8 @@ custom_nginx_internal_cert_name: "tpe-internal"
 custom_nginx_internal_cert_san:
   - DNS:tpe.internal
   - DNS:*.tpe
+  - DNS:ai.tpe
+  - DNS:ai-api.tpe
   - DNS:authentik.tpe
   - DNS:db.tpe
   - DNS:design-api.tpe
@@ -98,3 +100,8 @@ custom_nginx_modsec_paranoia_level: 1
 # (per `SecAuditLogFormat JSON` below) and is cheap to tail / grep. The
 # log is 0640 root:adm so operators in adm can read without sudo.
 custom_nginx_modsec_audit_log: "/var/log/nginx/modsec_audit.log"
+
+# AI endpoints use the existing private nginx and TLS conventions on the compute host.
+custom_nginx_ai_enabled: false
+custom_nginx_ai_gateway_port: 11435
+custom_nginx_ai_webui_port: 11436

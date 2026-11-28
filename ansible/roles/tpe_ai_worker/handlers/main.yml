@@ -1,0 +1,24 @@
+---
+- name: Restart private AI SSH
+  ansible.builtin.systemd:
+    name: ssh
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Restart AI model service
+  ansible.builtin.systemd:
+    name: tpe-ai-ollama
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Reconcile AI model
+  ansible.builtin.systemd:
+    name: tpe-ai-model
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode

@@ -1,0 +1,26 @@
+# Ansible owns only this table. Never flush the host ruleset.
+# add + flush of this named table is applied atomically by nft -f.
+add table inet tpe_ai_stack
+flush table inet tpe_ai_stack
+table inet tpe_ai_stack {
+    chain forward {
+        type filter hook forward priority -200; policy accept;
+        iifname "br-tpe-ai-ssh" oifname "tailscale0" ip daddr {{ vpn_ip }} tcp dport 22 ct state { new, established } accept
+        iifname "tailscale0" oifname "br-tpe-ai-ssh" ip saddr {{ vpn_ip }} tcp sport 22 ct state established accept
+        iifname "tailscale0" oifname "br-tpe-ai-ssh" ct state related accept
+        iifname "br-tpe-ai-ssh" counter drop
+        oifname "br-tpe-ai-ssh" counter drop
+        # Only same-network application-to-gateway traffic; no routed escape.
+        iifname "br-tpe-ai-app" oifname "br-tpe-ai-app" accept
+        iifname "br-tpe-ai-app" counter drop
+        oifname "br-tpe-ai-app" counter drop
+    }
+    chain input {
+        type filter hook input priority -200; policy accept;
+        # Permit replies to the host's own loopback-published gateway connections.
+        iifname "br-tpe-ai-ssh" ct state { established, related } accept
+        iifname "br-tpe-ai-ssh" counter drop
+        iifname "br-tpe-ai-app" ct state { established, related } accept
+        iifname "br-tpe-ai-app" counter drop
+    }
+}

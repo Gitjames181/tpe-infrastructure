@@ -1,0 +1,75 @@
+---
+- name: Install the listener audit
+  ansible.builtin.copy:
+    src: audit_listeners.py
+    dest: /usr/local/sbin/tpe-ai-audit-listeners
+    mode: '0755'
+
+- name: Check actual listening sockets, not only firewall configuration
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/tpe-ai-audit-listeners, "{{ vpn_ip }}"]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Inspect the effective forwarding-account policy
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -T, -C, "user=tpe-ai-tunnel,addr={{ _ai_gateway_ip }},host={{ inventory_hostname }}"]
+  register: _ai_effective_ssh
+  changed_when: false
+  check_mode: false
+
+- name: Verify least-privilege forwarding is actually effective
+  ansible.builtin.assert:
+    that:
+      - "'allowtcpforwarding local' in _ai_effective_ssh.stdout_lines"
+      - "'permitopen 127.0.0.1:11434' in _ai_effective_ssh.stdout_lines"
+      - "'maxsessions 0' in _ai_effective_ssh.stdout_lines"
+      - "'passwordauthentication no' in _ai_effective_ssh.stdout_lines"
+      - "('listenaddress ' + vpn_ip + ':22') in _ai_effective_ssh.stdout_lines"
+  when: not ansible_check_mode
+
+- name: Prove the model can generate a response locally
+  ansible.builtin.uri:
+    url: http://127.0.0.1:11434/api/generate
+    method: POST
+    body_format: json
+    body:
+      model: tpe-code:latest
+      prompt: Reply with the word ready.
+      stream: false
+      keep_alive: 5m
+      options: {num_predict: 8, temperature: 0}
+    return_content: true
+    timeout: 600
+    status_code: 200
+  register: _ai_generation
+  when: not ansible_check_mode
+
+- name: Inspect actual GPU residency after inference
+  ansible.builtin.uri:
+    url: http://127.0.0.1:11434/api/ps
+    return_content: true
+    status_code: 200
+  register: _ai_loaded_models
+  when: not ansible_check_mode
+
+- name: Require completed inference and GPU residency
+  ansible.builtin.assert:
+    that:
+      - _ai_generation.json.done | bool
+      - _ai_generation.json.response | length > 0
+      - _ai_loaded_models.json.models | selectattr('name', 'equalto', 'tpe-code:latest') | list | length == 1
+      - (_ai_loaded_models.json.models | selectattr('name', 'equalto', 'tpe-code:latest') | first).size | int > 0
+      - (_ai_loaded_models.json.models | selectattr('name', 'equalto', 'tpe-code:latest') | first).size_vram | int >= (_ai_loaded_models.json.models | selectattr('name', 'equalto', 'tpe-code:latest') | first).size | int
+    fail_msg: The coding model did not finish or was not fully GPU-resident. Do not certify the worker on a CPU fallback.
+  when: not ansible_check_mode
+
+- name: Report verified host-side checks and the remaining external acceptance gates
+  ansible.builtin.debug:
+    msg:
+      - "Private worker: {{ vpn_ip }}:22; tunnel user: tpe-ai-tunnel."
+      - "Verified host-key record for Komodo: {{ vpn_ip }} {{ _ai_host_key.content | b64decode | trim }}"
+      - "Private inventory: {{ tpe_ai_inventory_output }}. Use this with inventory/hosts.yml on every subsequent run."
+      - "Host checks do not prove provider ingress is closed. Probe only this rental's assigned mapped ports from outside the tailnet, including IPv6 if assigned."
+      - "Still required: deployed-stack smoke test, unauthorized-peer tests and a worker reboot/stack recreation test."
+  when: not ansible_check_mode

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+attempt=0
+while [ "$attempt" -lt 40 ]; do
+    if /usr/bin/tailscale ip -4 2>/dev/null | /usr/bin/grep -Fxq '{{ vpn_ip }}'; then
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 2
+done
+echo 'Expected Headscale address is unavailable; refusing a public SSH fallback' >&2
+exit 1

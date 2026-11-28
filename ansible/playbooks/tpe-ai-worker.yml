@@ -1,113 +1,22 @@
 ---
-# =============================================================================
-# PLAYBOOK: tpe-ai-worker.yml
-# AI Inference Worker — Ollama runtime, model management, GPU inference
-# Connects via public IP (ansible_host in inventory). vpn_ip fact is used
-# only for config templates and firewall rules, not as the SSH target.
-#
-# Deployment: Runs on tpe-ai-stack Vast container image (pre-configured with
-# /opt/tpe-ai/start.sh, supervisord.conf, and GPU drivers). Ansible hardens
-# the OS, manages the supervisor, and reconciles model configuration.
-#
-# Usage:
-#   ansible-playbook playbooks/tpe-ai-worker.yml
-#   ansible-playbook playbooks/tpe-ai-worker.yml --extra-vars "tpe_ai_source_model=qwen3-coder:30b tpe_ai_context_length=32768"
-# =============================================================================
-
-- name: Configure TPE AI Worker — Ollama Inference Runtime
+# One playbook for bootstrap and private reconciliation of the Ubuntu KVM guest.
+# Bootstrap is explicit. Every task after enrollment uses a verified Headscale
+# SSH connection; the final SSH listener binds only that private address.
+- name: Provision the Headscale-only TPE AI worker
   hosts: ai_workers
   become: true
-  gather_facts: true
-
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
   vars:
-    _tpe_ai_source_model: "{{ tpe_ai_source_model | default('qwen3-coder:30b') }}"
-    _tpe_ai_context_length: "{{ tpe_ai_context_length | default(16384) }}"
-    _tpe_ai_expected_digest: "{{ tpe_ai_expected_digest | default('') }}"
-
+    ansible_host_key_checking: true
+    ansible_ssh_host_key_checking: true
+    ansible_ssh_args: -F /dev/null -o ControlMaster=no -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ServerAliveInterval=30
   pre_tasks:
-    - name: Load encrypted vault variables
+    - name: Load the fleet SOPS secrets for monitoring
       community.sops.load_vars:
         file: ../vars/vault.yml
+      no_log: true
       tags: always
-
-    - name: Confirm the selected runtime image is installed
-      ansible.builtin.stat:
-        path: /opt/tpe-ai/start.sh
-      register: _ai_image
-
-    - name: Reject an unprepared rental or the wrong playbook target
-      ansible.builtin.assert:
-        that:
-          - _ai_image.stat.exists
-          - "'cloud' not in (_tpe_ai_source_model | lower)"
-          - _tpe_ai_context_length | int >= 2048
-          - _tpe_ai_context_length | int <= 65536
-        fail_msg: Use the tpe-ai-stack Vast image with SSH launch mode before running this playbook.
-
   roles:
-    - common
-    - ufw
-    - fail2ban
-    - crowdsec
-    - netdata
-    - docker
-    - dns_client
-  tasks:
-    - name: Write the worker's non-secret model configuration
-      ansible.builtin.copy:
-        content: >-
-          {{ {'source_model': _tpe_ai_source_model, 'model_alias': 'tpe-code:latest',
-              'context_length': _tpe_ai_context_length | int,
-              'expected_digest': _tpe_ai_expected_digest} | to_nice_json }}
-        dest: /etc/tpe-ai/worker.json
-        mode: '0644'
-      register: _ai_config
-
-    - name: Inspect the process supervisor
-      ansible.builtin.command:
-        argv: [supervisorctl, -c, /opt/tpe-ai/supervisord.conf, pid]
-      register: _ai_supervisor
-      changed_when: false
-      failed_when: false
-      check_mode: false
-
-    - name: Start the image's container-compatible process supervisor
-      ansible.builtin.command: /opt/tpe-ai/start.sh
-      when:
-        - not ansible_check_mode
-        - _ai_supervisor.rc != 0
-
-    - name: Restart Ollama after a model configuration change
-      ansible.builtin.command:
-        argv: [supervisorctl, -c, /opt/tpe-ai/supervisord.conf, restart, ollama]
-      when:
-        - not ansible_check_mode
-        - _ai_config.changed
-        - _ai_supervisor.rc == 0
-
-    - name: Reconcile the model alias after a configuration change
-      ansible.builtin.command:
-        argv: [supervisorctl, -c, /opt/tpe-ai/supervisord.conf, restart, bootstrap]
-      when:
-        - not ansible_check_mode
-        - _ai_config.changed
-        - _ai_supervisor.rc == 0
-
-    - name: Report the remaining live acceptance gates
-      ansible.builtin.debug:
-        msg: >-
-          Worker configuration is reconciled. Inspect bootstrap completion/model-lock.json,
-          then run the stack smoke test and a real coding task. A running supervisor
-          does not establish GPU residency, model readiness or coding quality.
-
-  post_tasks:
-    - name: Lock down SSH — disable TCP forwarding after all file transfers complete
-      lineinfile:
-        path: /etc/ssh/sshd_config
-        regexp: '^AllowTcpForwarding'
-        line: 'AllowTcpForwarding no'
-        insertafter: 'X11Forwarding no'
-      notify: restart sshd
-
-    - name: Flush handlers
-      meta: flush_handlers
+    - tpe_ai_worker

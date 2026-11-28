@@ -119,6 +119,8 @@
     validate: /usr/sbin/sshd -t -f %s
   notify: restart sshd
   tags: [ssh]
+  # AI workers use a complete VPN-only policy after a verified private cutover.
+  when: "'ai_workers' not in group_names"
 
 - name: Configure swap
   block:
