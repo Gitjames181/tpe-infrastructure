@@ -1,3 +1,26 @@
+# Current disposition — 2026-11-28
+
+The historical audit below is retained as evidence. Its public-SSH/supervisord fix suggestions
+are superseded for the confirmed Ubuntu KVM rental by the owner's Headscale-only requirement.
+See [the current runbook](../../docs/tpe-ai-worker-runbook.md).
+
+| Finding | Implemented resolution | Live status |
+|---|---|---|
+| 1: forwarding denied | Dedicated VPN-source/key account; local forwarding only to loopback Ollama | Pending apply/probe |
+| 2–5: container versus VM roles | Verify real systemd/KVM/TUN/GPU first; use native services and appropriate fleet roles; no Docker inference | Pending guest validation |
+| 6: weak model-name check | Positive reviewed-model allowlist plus digest locking and cloud disabled | Local tests pass; GPU pending |
+| 7: context cap | Documented 24 GiB VRAM budget; live generation/GPU-residency gate | Pending live check |
+| 8–9: inventory drift | Explicit root bootstrap inventory; discovered private IP saved before lockdown; workers excluded from tpe_all | Pending enrollment |
+| 10: unused vault | SOPS supplies Netdata; enrollment uses a short-lived one-use key with secret-safe logs | Pending live apply |
+| 11: missing custom image | Install a pinned, checksummed native Ollama archive and reviewed helpers; no custom Vast image assertion | Pending apply |
+| 12: public SSH mapping | Confirmed bootstrap 80.81.54.20:41235; never used by the runtime stack | External-denial gate pending |
+| Additional: lateral access | Restricted server-side Headscale policy and preserved non-worker connectivity | Policy tests pass; live apply pending |
+| Additional: reboot/public exposure | VPN-only SSH boot guard, IPv4/IPv6 firewall and real listener audit | Reboot/external checks pending |
+
+This is implemented source, not a claim that the rental has already been hardened.
+
+---
+
 # tpe-ai-worker.yml — audit findings
 
 Date: 2026-11-27

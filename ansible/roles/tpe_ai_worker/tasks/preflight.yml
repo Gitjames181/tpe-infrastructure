@@ -1,0 +1,108 @@
+---
+- name: Validate the deployment contract before changing the worker
+  ansible.builtin.assert:
+    that:
+      - "'ai_workers' in group_names"
+      - tpe_ai_bootstrap | bool or ansible_host | tpe_headscale_ipv4
+      - tpe_ai_stack_revision is match('^[0-9a-f]{40}$')
+      - tpe_ai_source_model == 'qwen3-coder:30b'
+      - tpe_ai_context_length | int >= 2048
+      - tpe_ai_context_length | int <= 65536
+      - tpe_ai_expected_digest == '' or tpe_ai_expected_digest is match('^(sha256:)?[a-f0-9]{64}$')
+      - tpe_ai_ollama_version == '0.40.18'
+      - tpe_ai_tunnel_public_key | tpe_ssh_public_key
+      - tpe_ai_admin_authorized_keys | length > 0
+      - tpe_ai_admin_authorized_keys | map('tpe_ssh_public_key') | min
+      - tpe_ai_tunnel_public_key.split()[1] not in (tpe_ai_admin_authorized_keys | map('split') | map(attribute=1) | list)
+      - hostvars[tpe_ai_gateway_host]['vpn_ip'] | tpe_headscale_ipv4
+      - hostvars[tpe_ai_control_host]['vpn_ip'] | tpe_headscale_ipv4
+      - tpe_ai_admin_vpn_ips | reject('equalto', '') | list | length == tpe_ai_admin_vpn_ips | length
+      - tpe_ai_admin_vpn_ips | map('tpe_headscale_ipv4') | list | unique | difference([true]) | length == 0
+    fail_msg: >-
+      Supply a reviewed stack commit, separate valid Ed25519 admin/tunnel public keys,
+      and literal Headscale peer addresses. Public SSH is accepted only with the explicit
+      bootstrap inventory; ordinary runs must use the generated private inventory.
+
+- name: Inspect the controller's reviewed runtime source
+  ansible.builtin.command:
+    argv: [git, -C, "{{ tpe_ai_stack_source_dir }}", rev-parse, HEAD]
+  delegate_to: localhost
+  become: false
+  register: _ai_source_revision
+  changed_when: false
+  check_mode: false
+
+- name: Inspect uncommitted runtime changes
+  ansible.builtin.command:
+    argv: [git, -C, "{{ tpe_ai_stack_source_dir }}", status, --porcelain, --untracked-files=all]
+  delegate_to: localhost
+  become: false
+  register: _ai_source_dirty
+  changed_when: false
+  check_mode: false
+
+- name: Require the exact clean runtime checkout
+  ansible.builtin.assert:
+    that:
+      - _ai_source_revision.stdout | trim == tpe_ai_stack_revision
+      - _ai_source_dirty.stdout | trim == ''
+
+- name: Gather the worker's actual capabilities
+  ansible.builtin.setup:
+
+- name: Read PID 1 rather than inferring a VM from its image name
+  ansible.builtin.command: cat /proc/1/comm
+  register: _ai_pid1
+  changed_when: false
+  check_mode: false
+
+- name: Check the TUN device
+  ansible.builtin.stat:
+    path: /dev/net/tun
+  register: _ai_tun
+
+- name: Inspect GPU availability in this guest
+  ansible.builtin.command: nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits
+  register: _ai_gpu
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require a GPU-enabled Ubuntu VM with real systemd and TUN
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == 'Ubuntu'
+      - ansible_distribution_version in ['22.04', '24.04']
+      - ansible_virtualization_type in ['kvm', 'qemu']
+      - _ai_pid1.stdout | trim == 'systemd'
+      - _ai_tun.stat.ischr | default(false)
+      - ansible_architecture in tpe_ai_ollama_archives
+      - _ai_gpu.rc == 0
+      - _ai_gpu.stdout | length > 0
+    fail_msg: >-
+      This playbook manages the Ubuntu guest of the Vast KVM rental, not its outer
+      container or a Jupyter container. Verify the guest endpoint, GPU passthrough,
+      NVIDIA driver and /dev/net/tun first. No public-SSH fallback is installed.
+
+- name: Preserve bootstrap endpoint for the closing audit
+  ansible.builtin.set_fact:
+    _ai_original_host: "{{ ansible_host }}"
+    _ai_original_port: "{{ ansible_port | default(22) }}"
+
+- name: Inspect Docker availability without installing a daemon
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+  register: _ai_docker_binary
+
+- name: Inspect all Docker workloads including stopped containers
+  ansible.builtin.command: docker ps -aq
+  register: _ai_docker_workloads
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: _ai_docker_binary.stat.exists
+
+- name: Require a dedicated native worker with no Docker workloads
+  ansible.builtin.assert:
+    that: not _ai_docker_binary.stat.exists or (_ai_docker_workloads.rc == 0 and _ai_docker_workloads.stdout | trim == '')
+    fail_msg: Confirm Docker has no running or stopped containers before provisioning this native worker; Docker publication can bypass UFW. An unreachable daemon is not proof of an empty host.

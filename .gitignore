@@ -43,3 +43,10 @@ ansible/next-steps.txt
 
 # Scratch files
 join-network.text
+
+# Python verification output
+__pycache__/
+*.py[cod]
+
+# Generated private worker inventory and local rollout inputs
+.local/

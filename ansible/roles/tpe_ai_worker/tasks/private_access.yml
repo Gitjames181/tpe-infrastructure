@@ -1,0 +1,194 @@
+---
+- name: Read the worker's public SSH host key over the verified existing connection
+  ansible.builtin.slurp:
+    src: /etc/ssh/ssh_host_ed25519_key.pub
+  register: _ai_host_key
+
+- name: Pin the same host identity for the VPN endpoint on the controller
+  ansible.builtin.known_hosts:
+    name: "{{ vpn_ip }}"
+    key: "{{ vpn_ip }} {{ _ai_host_key.content | b64decode | trim }}"
+    path: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh/known_hosts"
+  delegate_to: localhost
+  become: false
+
+- name: Select the private endpoint for all remaining tasks
+  ansible.builtin.set_fact:
+    ansible_host: "{{ vpn_ip }}"
+    ansible_port: 22
+
+- name: Discard the bootstrap SSH connection
+  ansible.builtin.meta: reset_connection
+
+- name: Prove a new authenticated private connection before any lockdown
+  ansible.builtin.wait_for_connection:
+    timeout: 60
+    connect_timeout: 10
+  when: not ansible_check_mode
+
+- name: Read the authenticated controller peer address
+  ansible.builtin.shell: printf '%s\n' "$SSH_CONNECTION"
+  register: _ai_private_ssh_connection
+  changed_when: false
+  check_mode: false
+
+- name: Verify the controller reached the VPN interface
+  ansible.builtin.assert:
+    that:
+      - _ai_private_ssh_connection.stdout.split() | length == 4
+      - _ai_private_ssh_connection.stdout.split()[0] | tpe_headscale_ipv4
+      - _ai_private_ssh_connection.stdout.split()[2] == vpn_ip
+
+- name: Record allowed administrators and the gateway
+  ansible.builtin.set_fact:
+    _ai_admin_ips: "{{ (tpe_ai_admin_vpn_ips + [_ai_private_ssh_connection.stdout.split()[0], hostvars[tpe_ai_control_host]['vpn_ip']]) | unique | list }}"
+    _ai_gateway_ip: "{{ hostvars[tpe_ai_gateway_host]['vpn_ip'] }}"
+
+- name: Create the controller's private-inventory output directory
+  ansible.builtin.file:
+    path: "{{ tpe_ai_inventory_output | dirname }}"
+    state: directory
+    mode: '0700'
+  delegate_to: localhost
+  become: false
+
+- name: Save the private endpoint for subsequent deployments (no secrets)
+  ansible.builtin.copy:
+    dest: "{{ tpe_ai_inventory_output }}"
+    mode: '0600'
+    content: >-
+      {{ {'all': {'children': {'ai_workers': {'hosts': {inventory_hostname:
+          {'ansible_host': vpn_ip, 'ansible_port': 22, 'ansible_user': 'root',
+           'vpn_ip': vpn_ip, 'tpe_ai_bootstrap': false, 'tpe_ai_admin_vpn_ips': _ai_admin_ips}}}}}} | to_nice_yaml }}
+  delegate_to: localhost
+  become: false
+
+- name: Report the private recovery endpoint before changing SSH listeners
+  ansible.builtin.debug:
+    msg: "Verified private SSH at {{ vpn_ip }}:22. Recovery inventory: {{ tpe_ai_inventory_output }}"
+
+- name: Create the dedicated forwarding account
+  ansible.builtin.user:
+    name: tpe-ai-tunnel
+    system: true
+    create_home: false
+    shell: /usr/sbin/nologin
+    password_lock: true
+
+- name: Create the managed authorized-key directory
+  ansible.builtin.file:
+    path: /etc/ssh/authorized_keys
+    state: directory
+    mode: '0755'
+
+- name: Install explicit administrator keys
+  ansible.builtin.copy:
+    content: "{{ tpe_ai_admin_authorized_keys | map('trim') | join('\n') }}\n"
+    dest: /etc/ssh/authorized_keys/root
+    mode: '0600'
+
+- name: Install the forwarding-only key constrained to the gateway and Ollama
+  ansible.builtin.copy:
+    content: 'restrict,port-forwarding,from="{{ _ai_gateway_ip }}",permitopen="127.0.0.1:11434" {{ tpe_ai_tunnel_public_key | trim }}'
+    dest: /etc/ssh/authorized_keys/tpe-ai-tunnel
+    mode: '0644'
+
+- name: Confirm the controller key matches an installed administrator key
+  ansible.builtin.command:
+    argv: [ssh-keygen, -y, -P, '', -f, "{{ ansible_ssh_private_key_file | expanduser }}"]
+  delegate_to: localhost
+  become: false
+  register: _ai_controller_key
+  changed_when: false
+  check_mode: false
+  no_log: true
+  failed_when: false
+
+- name: Refuse a cutover that would remove the current controller identity
+  ansible.builtin.assert:
+    that:
+      - _ai_controller_key.rc == 0
+      - _ai_controller_key.stdout.split()[1] in (tpe_ai_admin_authorized_keys | map('split') | map(attribute=1) | list)
+    fail_msg: The current noninteractive controller key must be included in tpe_ai_admin_authorized_keys before closing public SSH.
+
+- name: Verify the gateway can reach the worker over Headscale
+  ansible.builtin.command:
+    argv: [tailscale, ping, --c, '1', --timeout=10s, "{{ vpn_ip }}"]
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  changed_when: false
+  check_mode: false
+
+- ansible.builtin.import_tasks: acl.yml
+
+- name: Create SSH boot-order override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/ssh.service.d
+    state: directory
+    mode: '0755'
+
+- name: Install VPN readiness guard
+  ansible.builtin.template:
+    src: wait-vpn.sh.j2
+    dest: /usr/local/sbin/tpe-ai-wait-vpn
+    mode: '0755'
+
+- name: Keep SSH private after reboot and retry while VPN is unavailable
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ssh.service.d/tpe-ai-vpn.conf
+    mode: '0644'
+    content: |
+      [Unit]
+      Wants=network-online.target tailscaled.service
+      After=network-online.target tailscaled.service
+      StartLimitIntervalSec=0
+      [Service]
+      ExecStartPre=/usr/local/sbin/tpe-ai-wait-vpn
+      Restart=on-failure
+      RestartSec=10
+      TimeoutStartSec=100
+  notify: Restart private AI SSH
+
+- name: Inspect SSH socket activation support
+  ansible.builtin.stat:
+    path: /lib/systemd/system/ssh.socket
+  register: _ai_ssh_socket
+
+- name: Disable socket activation that could reopen a wildcard SSH listener
+  ansible.builtin.systemd:
+    name: ssh.socket
+    state: stopped
+    enabled: false
+    masked: true
+  when: not ansible_check_mode and _ai_ssh_socket.stat.exists
+
+- name: Apply a complete SSH policy with no inherited Match blocks or drop-ins
+  ansible.builtin.template:
+    src: sshd_config.j2
+    dest: /etc/ssh/sshd_config
+    mode: '0600'
+    backup: true
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Restart private AI SSH
+
+- name: Activate private-only SSH
+  ansible.builtin.meta: flush_handlers
+
+- name: Force another fresh connection after closing the public listener
+  ansible.builtin.meta: reset_connection
+
+- name: Verify private administration survived the cutover
+  ansible.builtin.wait_for_connection:
+    timeout: 90
+  when: not ansible_check_mode
+
+- name: Stop legacy public application services if installed
+  ansible.builtin.service_facts:
+
+- name: Disable legacy services on this dedicated inference VM
+  ansible.builtin.systemd:
+    name: "{{ item }}.service"
+    state: stopped
+    enabled: false
+    masked: true
+  loop: "{{ tpe_ai_legacy_services }}"
+  when: (item + '.service') in ansible_facts.services

@@ -8,6 +8,11 @@
     - "{{ headscale_dir }}/config"
     - "{{ headscale_data_dir }}"
 
+- name: Detect the managed AI worker access policy
+  ansible.builtin.stat:
+    path: "{{ headscale_dir }}/config/tpe-ai-acl.json"
+  register: _headscale_ai_policy
+
 - name: Deploy headscale config
   template:
     src: config.yaml.j2

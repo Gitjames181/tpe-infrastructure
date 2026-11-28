@@ -1826,3 +1826,11 @@ When single-node compute capacity is exceeded:
 *This document is the canonical operational reference for the Thrilling Pursuit Enterprises Core Technology Platform. All infrastructure changes should be reflected here before being deployed to production.*
 
 *Platform verified: full stack deployment completed, all 16 health checks passed.*
+
+
+## Persistent AI worker
+
+The AI worker has a scoped Headscale-only production policy and an explicit first-bootstrap
+public connection. See [the rollout runbook](docs/tpe-ai-worker-runbook.md).
+Use `tpe-ai-worker.yml` for the Ubuntu KVM guest; it is excluded from `tpe_all`. The Komodo
+application stack stays on rmt1. Do not apply the older public-SSH container instructions.

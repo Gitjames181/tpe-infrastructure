@@ -1,0 +1,35 @@
+# Managed by tpe-ai-worker.yml. No wildcard, public address or Include directive.
+AddressFamily inet
+Port 22
+ListenAddress {{ vpn_ip }}
+HostKey /etc/ssh/ssh_host_ed25519_key
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+UsePAM yes
+AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+AllowUsers{% for ip in _ai_admin_ips %} root@{{ ip }}{% endfor %} tpe-ai-tunnel@{{ _ai_gateway_ip }}
+MaxAuthTries 3
+LoginGraceTime 30
+ClientAliveInterval 60
+ClientAliveCountMax 3
+LogLevel VERBOSE
+X11Forwarding no
+AllowAgentForwarding no
+PermitTunnel no
+GatewayPorts no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+PermitUserEnvironment no
+Subsystem sftp internal-sftp
+
+Match User tpe-ai-tunnel
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:11434
+    PermitListen none
+    PermitTTY no
+    MaxSessions 0
+    ForceCommand /usr/bin/false
+Match all

@@ -172,6 +172,65 @@
   notify: Reload custom nginx
   when: not ansible_check_mode
 
+- name: Verify the existing internal TLS certificate covers the AI endpoints
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - x509
+      - -in
+      - "{{ custom_nginx_internal_cert_dir }}/{{ custom_nginx_internal_cert_name }}.crt"
+      - -noout
+      - -checkhost
+      - "{{ item }}"
+  loop: [ai.tpe, ai-api.tpe]
+  register: _ai_cert_match
+  failed_when: _ai_cert_match.rc != 0 or 'does NOT match' in _ai_cert_match.stdout
+  changed_when: false
+  when:
+    - custom_nginx_ai_enabled
+    - inventory_hostname in groups['compute']
+    - not ansible_check_mode
+
+- name: Inspect the retired AI-only host gateway configuration
+  stat:
+    path: /etc/nginx/conf.d/ai-gateway.conf
+    checksum_algorithm: sha256
+  register: _ai_legacy_vhost
+  when:
+    - custom_nginx_ai_enabled
+    - inventory_hostname in groups['compute']
+
+- name: Refuse to remove an unrecognized AI host configuration
+  assert:
+    that: >-
+      not _ai_legacy_vhost.stat.exists or
+      _ai_legacy_vhost.stat.checksum | default('') == '4e8460957296258b0468ab103fe7b2eeb3d5de0b7398115247b67c8719c78885'
+    fail_msg: The old AI-only vhost has local changes. Review and retire its 11435 listener before enabling the Compose gateway; no unknown host configuration is removed automatically.
+  when:
+    - custom_nginx_ai_enabled
+    - inventory_hostname in groups['compute']
+
+- name: Preserve the recognized retired AI gateway outside the active nginx glob
+  copy:
+    src: /etc/nginx/conf.d/ai-gateway.conf
+    dest: /etc/nginx/conf.d/ai-gateway.conf.retired
+    remote_src: true
+    mode: '0600'
+  when:
+    - custom_nginx_ai_enabled
+    - inventory_hostname in groups['compute']
+    - _ai_legacy_vhost.stat.exists
+
+- name: Retire the obsolete AI-only listener so Compose can bind 11435
+  file:
+    path: /etc/nginx/conf.d/ai-gateway.conf
+    state: absent
+  when:
+    - custom_nginx_ai_enabled
+    - inventory_hostname in groups['compute']
+    - _ai_legacy_vhost.stat.exists
+  notify: Reload custom nginx
+
 - name: Deploy internal ingress vhost config (control/compute/database)
   template:
     src: tpe-internal.conf.j2

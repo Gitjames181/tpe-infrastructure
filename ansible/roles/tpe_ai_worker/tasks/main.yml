@@ -1,0 +1,59 @@
+---
+- ansible.builtin.import_tasks: preflight.yml
+
+- name: Explain first-bootstrap check mode without enrolling or closing access
+  ansible.builtin.debug:
+    msg: >-
+      Bootstrap prerequisites passed. Check mode stops before enrollment: the assigned
+      VPN IP does not exist yet. Run bootstrap, then use the generated private inventory
+      for a full --check --diff run. No production readiness is asserted here.
+  when: ansible_check_mode and tpe_ai_bootstrap | bool
+
+- ansible.builtin.meta: end_host
+  when: ansible_check_mode and tpe_ai_bootstrap | bool
+
+- name: Apply the fleet base configuration
+  ansible.builtin.include_role:
+    name: common
+
+- name: Establish proven VPN-independent DNS before enrollment
+  ansible.builtin.include_role:
+    name: dns_client
+
+- name: Require two proven fallback resolvers
+  ansible.builtin.assert:
+    that: dns_chosen_fallbacks | length == 2
+    fail_msg: Two working non-VPN DNS resolvers are required before private-only access.
+  when: not ansible_check_mode
+
+- ansible.builtin.import_tasks: headscale.yml
+- ansible.builtin.import_tasks: private_access.yml
+
+- name: Apply the AI worker firewall profile
+  ansible.builtin.include_role:
+    name: ufw
+
+- name: Apply fleet SSH abuse detection
+  ansible.builtin.include_role:
+    name: fail2ban
+
+- name: Apply fleet intrusion detection
+  ansible.builtin.include_role:
+    name: crowdsec
+
+- ansible.builtin.import_tasks: runtime.yml
+
+- name: Apply fleet monitoring over the VPN
+  ansible.builtin.include_role:
+    name: netdata
+
+- name: Reconcile DNS last, following the fleet role order
+  ansible.builtin.include_role:
+    name: dns_client
+
+- name: Apply pending service configuration
+  ansible.builtin.meta: flush_handlers
+
+- ansible.builtin.import_tasks: verify.yml
+
+- ansible.builtin.import_tasks: gateway_firewall.yml

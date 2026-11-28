@@ -1,0 +1,180 @@
+---
+- name: Read the current Headscale configuration without disclosing embedded credentials
+  ansible.builtin.slurp:
+    src: "{{ tpe_ai_headscale_dir }}/config/config.yaml"
+  delegate_to: "{{ tpe_ai_control_host }}"
+  register: _ai_headscale_config
+  no_log: true
+
+- name: Parse the control-plane configuration
+  ansible.builtin.set_fact:
+    _ai_headscale_config_data: "{{ _ai_headscale_config.content | b64decode | from_yaml }}"
+  no_log: true
+
+- name: Refuse to overwrite an existing custom access policy
+  ansible.builtin.assert:
+    that:
+      - _ai_headscale_config_data.get('acls_path', '') in ['', '/etc/headscale/tpe-ai-acl.json']
+      - _ai_headscale_config_data.get('policy', {}).get('mode', 'file') == 'file'
+      - _ai_headscale_config_data.get('policy', {}).get('path', '') in ['', '/etc/headscale/tpe-ai-acl.json']
+    fail_msg: A custom Headscale policy already exists. Merge the worker rules into it before this cutover; it will not be replaced automatically.
+
+- name: Inspect the managed worker registry
+  ansible.builtin.stat:
+    path: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-workers.json"
+  delegate_to: "{{ tpe_ai_control_host }}"
+  register: _ai_registry_stat
+
+- name: Read prior worker registrations
+  ansible.builtin.slurp:
+    src: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-workers.json"
+  delegate_to: "{{ tpe_ai_control_host }}"
+  register: _ai_registry_raw
+  when: _ai_registry_stat.stat.exists
+
+- name: Inspect the corresponding managed policy
+  ansible.builtin.stat:
+    path: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-acl.json"
+  delegate_to: "{{ tpe_ai_control_host }}"
+  register: _ai_managed_policy_stat
+
+- name: Refuse an incomplete registry or orphaned policy
+  ansible.builtin.assert:
+    that:
+      - _ai_registry_stat.stat.exists == _ai_managed_policy_stat.stat.exists
+      - _ai_registry_stat.stat.exists or _ai_headscale_config_data.get('policy', {}).get('path', '') == ''
+    fail_msg: The managed worker registry and policy disagree. Recover the missing record before proceeding; existing worker isolation must not be silently discarded.
+
+- name: Build a policy preserving every existing non-worker path
+  ansible.builtin.command:
+    argv: [python3, "{{ role_path }}/files/build_acl.py"]
+    stdin: >-
+      {{ {'name': inventory_hostname,
+          'registry': ((_ai_registry_raw.content | b64decode | from_json) if _ai_registry_stat.stat.exists else {'schema': 1, 'workers': {}}),
+          'prefixes': _ai_headscale_config_data.prefixes | dict2items | selectattr('key', 'in', ['v4', 'v6']) | map(attribute='value') | list,
+          'worker': {'addresses': (_ai_ts_final.stdout | from_json).Self.TailscaleIPs,
+                     'admin_ips': _ai_admin_ips, 'gateway_ip': _ai_gateway_ip,
+                     'control_ip': hostvars[tpe_ai_control_host]['vpn_ip']}} | to_json }}
+  delegate_to: localhost
+  become: false
+  register: _ai_acl_build
+  changed_when: false
+  check_mode: false
+
+- name: Prepare the Headscale policy configuration
+  ansible.builtin.set_fact:
+    _ai_new_headscale_config: "{{ (_ai_headscale_config_data | dict2items | rejectattr('key', 'equalto', 'acls_path') | list | items2dict) | combine({'policy': {'mode': 'file', 'path': '/etc/headscale/tpe-ai-acl.json'}}) }}"
+  no_log: true
+
+- name: Install and verify the policy with configuration rollback on failure
+  block:
+    - name: Save the previous managed policy if present
+      ansible.builtin.slurp:
+        src: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-acl.json"
+      delegate_to: "{{ tpe_ai_control_host }}"
+      register: _ai_previous_policy
+      when: _ai_registry_stat.stat.exists
+
+    - name: Write the restricted policy
+      ansible.builtin.copy:
+        content: "{{ (_ai_acl_build.stdout | from_json).policy | to_nice_json }}\n"
+        dest: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-acl.json"
+        mode: '0640'
+      delegate_to: "{{ tpe_ai_control_host }}"
+      register: _ai_policy_written
+
+    - name: Write candidate Headscale configuration
+      ansible.builtin.copy:
+        content: "{{ _ai_new_headscale_config | to_nice_yaml }}"
+        dest: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-candidate.yaml"
+        mode: '0600'
+      delegate_to: "{{ tpe_ai_control_host }}"
+      no_log: true
+      diff: false
+
+    - name: Validate the candidate using the installed Headscale binary
+      ansible.builtin.command:
+        argv: [docker, exec, headscale, headscale, -c, /etc/headscale/tpe-ai-candidate.yaml, configtest]
+      delegate_to: "{{ tpe_ai_control_host }}"
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Activate the policy configuration
+      ansible.builtin.copy:
+        content: "{{ _ai_new_headscale_config | to_nice_yaml }}"
+        dest: "{{ tpe_ai_headscale_dir }}/config/config.yaml"
+        mode: '0640'
+      delegate_to: "{{ tpe_ai_control_host }}"
+      register: _ai_control_config_written
+      no_log: true
+      diff: false
+
+    - name: Reload the Headscale process when its access policy changes
+      ansible.builtin.command: docker restart headscale
+      delegate_to: "{{ tpe_ai_control_host }}"
+      when:
+        - not ansible_check_mode
+        - _ai_policy_written.changed or _ai_control_config_written.changed
+
+    - name: Verify Headscale health after the change
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8085/health
+        status_code: 200
+      delegate_to: "{{ tpe_ai_control_host }}"
+      register: _ai_headscale_health
+      retries: 12
+      delay: 2
+      until: _ai_headscale_health.status | default(0) == 200
+      when: not ansible_check_mode
+
+    - name: Read the active server-side policy
+      ansible.builtin.command: docker exec headscale headscale policy get
+      delegate_to: "{{ tpe_ai_control_host }}"
+      register: _ai_active_policy
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Verify the running controller loaded exactly the intended rules
+      ansible.builtin.assert:
+        that: (_ai_active_policy.stdout | from_json) == (_ai_acl_build.stdout | from_json).policy
+      when: not ansible_check_mode
+
+    - name: Persist the registry only after policy activation succeeds
+      ansible.builtin.copy:
+        content: "{{ (_ai_acl_build.stdout | from_json).registry | to_nice_json }}\n"
+        dest: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-workers.json"
+        mode: '0640'
+      delegate_to: "{{ tpe_ai_control_host }}"
+  rescue:
+    - name: Restore the prior Headscale configuration
+      ansible.builtin.copy:
+        content: "{{ _ai_headscale_config.content | b64decode }}"
+        dest: "{{ tpe_ai_headscale_dir }}/config/config.yaml"
+        mode: '0640'
+      delegate_to: "{{ tpe_ai_control_host }}"
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Restore the previous managed policy
+      ansible.builtin.copy:
+        content: "{{ _ai_previous_policy.content | b64decode }}"
+        dest: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-acl.json"
+        mode: '0640'
+      delegate_to: "{{ tpe_ai_control_host }}"
+      when: not ansible_check_mode and _ai_registry_stat.stat.exists
+
+    - name: Remove the new managed policy when the prior controller used the default policy
+      ansible.builtin.file:
+        path: "{{ tpe_ai_headscale_dir }}/config/tpe-ai-acl.json"
+        state: absent
+      delegate_to: "{{ tpe_ai_control_host }}"
+      when: not ansible_check_mode and not _ai_registry_stat.stat.exists
+
+    - name: Restore the controller process
+      ansible.builtin.command: docker restart headscale
+      delegate_to: "{{ tpe_ai_control_host }}"
+      when: not ansible_check_mode
+
+    - name: Stop before public access is closed
+      ansible.builtin.fail:
+        msg: Headscale policy activation failed; the previous configuration was restored. Investigate before retrying the private cutover.

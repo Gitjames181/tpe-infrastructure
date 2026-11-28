@@ -1,0 +1,21 @@
+[Unit]
+Description=Reconcile and lock the TPE coding model
+After=tpe-ai-ollama.service network-online.target
+Requires=tpe-ai-ollama.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=tpe-ai
+Group=tpe-ai
+Environment=HOME=/var/lib/tpe-ai
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/tpe-ai/bootstrap.py
+TimeoutStartSec=4500
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tpe-ai
+[Install]
+WantedBy=multi-user.target

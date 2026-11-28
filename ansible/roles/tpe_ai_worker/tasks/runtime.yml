@@ -1,0 +1,101 @@
+---
+- name: Install native inference prerequisites
+  ansible.builtin.apt:
+    name: [python3, zstd, ca-certificates]
+    state: present
+
+- name: Ensure the GPU device groups exist
+  ansible.builtin.group:
+    name: "{{ item }}"
+    system: true
+  loop: [video, render]
+
+- name: Create the unprivileged inference account
+  ansible.builtin.user:
+    name: tpe-ai
+    system: true
+    create_home: false
+    home: /var/lib/tpe-ai
+    shell: /usr/sbin/nologin
+    groups: video,render
+    append: true
+
+- name: Create immutable runtime and durable state directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.owner }}"
+    mode: "{{ '0750' if item.owner == 'tpe-ai' else '0755' }}"
+  loop:
+    - {path: /opt/tpe-ai, owner: root}
+    - {path: /etc/tpe-ai, owner: root}
+    - {path: /var/lib/tpe-ai, owner: tpe-ai}
+    - {path: /var/lib/tpe-ai/models, owner: tpe-ai}
+    - {path: '/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}', owner: root}
+
+- name: Download the versioned official Ollama archive with a verified SHA-256
+  ansible.builtin.get_url:
+    url: "https://github.com/ollama/ollama/releases/download/v{{ tpe_ai_ollama_version }}/{{ tpe_ai_ollama_archives[ansible_architecture].name }}"
+    dest: "/var/cache/tpe-ai-ollama-{{ tpe_ai_ollama_version }}-{{ ansible_architecture }}.tar.zst"
+    checksum: "sha256:{{ tpe_ai_ollama_archives[ansible_architecture].sha256 }}"
+    mode: '0644'
+
+- name: Extract the pinned runtime into its own version directory
+  ansible.builtin.unarchive:
+    src: "/var/cache/tpe-ai-ollama-{{ tpe_ai_ollama_version }}-{{ ansible_architecture }}.tar.zst"
+    dest: "/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}"
+    remote_src: true
+    creates: "/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}/bin/ollama"
+
+- name: Select the reviewed runtime
+  ansible.builtin.file:
+    src: "/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}"
+    dest: /opt/tpe-ai/ollama/current
+    state: link
+  notify:
+    - Restart AI model service
+    - Reconcile AI model
+
+- name: Copy runtime helpers from the verified local stack checkout
+  ansible.builtin.copy:
+    src: "{{ tpe_ai_stack_source_dir }}/worker/{{ item }}"
+    dest: "/opt/tpe-ai/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: [config.py, bootstrap.py, serve.py]
+  notify:
+    - Restart AI model service
+    - Reconcile AI model
+
+- name: Write validated model configuration
+  ansible.builtin.copy:
+    content: "{{ {'source_model': tpe_ai_source_model, 'model_alias': 'tpe-code:latest', 'context_length': tpe_ai_context_length | int, 'expected_digest': tpe_ai_expected_digest} | to_nice_json }}\n"
+    dest: /etc/tpe-ai/worker.json
+    mode: '0644'
+  notify:
+    - Restart AI model service
+    - Reconcile AI model
+
+- name: Install native inference units
+  ansible.builtin.template:
+    src: "{{ item }}.service.j2"
+    dest: "/etc/systemd/system/{{ item }}.service"
+    mode: '0644'
+  loop: [tpe-ai-ollama, tpe-ai-model]
+  notify:
+    - Restart AI model service
+    - Reconcile AI model
+
+- name: Apply the native service configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Keep inference and model reconciliation enabled
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop: [tpe-ai-ollama, tpe-ai-model]
+  when: not ansible_check_mode

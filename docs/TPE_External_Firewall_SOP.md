@@ -326,3 +326,21 @@ v6 address too where one exists; the v6 surface has diverged from the v4 surface
 | 11 | OUTGOING | ANY | ANY | ACCEPT (implicit) | Yes. **Exception:** UDP/53 to non-netcup resolvers is blocked upstream — use `46.38.252.230` / `46.38.225.230`. See §2.2. |
 
 A Thrilling Pursuit Enterprises | External Firewall SOP v2.0 | Revised 2026-09-10
+
+
+## Persistent Vast AI worker — scoped production profile (2026-11-28)
+
+The owner requires `ai_workers` to have no public SSH/application ingress. This profile is
+separate from the older three-host tables above. `tpe-ai-worker.yml` first validates the
+Ubuntu KVM guest, enrolls Headscale, verifies a new private SSH connection and records its
+private recovery inventory. Only then does it bind SSH to the VPN address and apply the
+worker firewall. Raw Ollama remains on loopback. Public UDP 41641 is encrypted VPN transport,
+not an application endpoint; outbound control-plane, DNS, package/model downloads remain needed.
+
+The guest firewall cannot attest to a provider proxy or the outer KVM host. From outside the
+tailnet, test this rental's assigned port mappings and any assigned IPv6 endpoints after
+cutover and reboot. Do not scan unrelated mappings on a shared Vast host. If a provider SSH
+proxy still accepts connections, remove/disable that mapping in Vast before declaring the
+external-access gate complete. Maintain provider-console recovery without restoring public SSH.
+
+See [the worker runbook](tpe-ai-worker-runbook.md) for ACL, DNS and acceptance requirements.

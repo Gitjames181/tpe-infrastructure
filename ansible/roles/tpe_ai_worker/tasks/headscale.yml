@@ -1,0 +1,134 @@
+---
+- name: Install Tailscale signing key
+  ansible.builtin.get_url:
+    url: "https://pkgs.tailscale.com/stable/ubuntu/{{ ansible_distribution_release }}.noarmor.gpg"
+    dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+    mode: '0644'
+
+- name: Install the fleet's Tailscale repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu {{ ansible_distribution_release }} main"
+    filename: tailscale
+
+- name: Install the VPN client
+  ansible.builtin.apt:
+    name: tailscale
+    state: present
+    update_cache: true
+
+- name: Start the VPN daemon
+  ansible.builtin.systemd:
+    name: tailscaled
+    state: started
+    enabled: true
+  when: not ansible_check_mode
+
+- name: Read VPN state
+  ansible.builtin.command: tailscale status --json
+  register: _ai_ts_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Decide whether this worker needs its first enrollment
+  ansible.builtin.set_fact:
+    _ai_needs_enrollment: "{{ _ai_ts_status.rc != 0 or (_ai_ts_status.stdout | default('{}', true) | from_json).get('BackendState', '') != 'Running' }}"
+
+- name: Refuse public recovery or silent re-enrollment in an ordinary run
+  ansible.builtin.assert:
+    that: not _ai_needs_enrollment or tpe_ai_bootstrap | bool
+    fail_msg: Restore the existing Headscale identity from the provider console; do not silently enroll a replacement node.
+
+- name: Enroll with a single-use short-lived credential
+  when: _ai_needs_enrollment and not ansible_check_mode
+  block:
+    - name: Create a single-use key on the existing Headscale controller
+      ansible.builtin.command:
+        argv: [docker, exec, headscale, headscale, preauthkeys, create, --user, "{{ tpe_ai_headscale_user }}", --expiration, 10m, --output, json]
+      delegate_to: "{{ tpe_ai_control_host }}"
+      register: vault_tpe_ai_enrollment
+      no_log: true
+      failed_when: false
+      changed_when: vault_tpe_ai_enrollment.rc == 0
+
+    - name: Report enrollment-key creation failure without exposing the key
+      ansible.builtin.assert:
+        that: vault_tpe_ai_enrollment.rc == 0
+        fail_msg: Headscale could not create the single-use enrollment key; inspect its service on the control node.
+
+    - name: Stage the one-time key in root-only volatile storage
+      ansible.builtin.copy:
+        content: "{{ (vault_tpe_ai_enrollment.stdout | from_json).key }}"
+        dest: /run/tpe-ai-headscale-key
+        mode: '0600'
+      no_log: true
+      diff: false
+
+    - name: Join the TPE Headscale network without changing DNS or advertising routes
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - up
+          - "--login-server={{ tpe_ai_headscale_url }}"
+          - "--hostname={{ inventory_hostname }}"
+          - --auth-key=file:/run/tpe-ai-headscale-key
+          - --accept-dns=false
+          - --accept-routes=false
+          - --snat-subnet-routes=false
+          - --ssh=false
+          - --timeout=60s
+      register: _ai_join
+      changed_when: true
+  always:
+    - name: Remove the consumed enrollment key
+      ansible.builtin.file:
+        path: /run/tpe-ai-headscale-key
+        state: absent
+
+- name: Enforce fleet VPN preferences on every run
+  ansible.builtin.command:
+    argv: [tailscale, set, --accept-dns=false, --accept-routes=false, --snat-subnet-routes=false, --ssh=false, --advertise-routes=, --advertise-exit-node=false]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Inspect the active control-plane URL
+  ansible.builtin.command: tailscale debug prefs
+  register: _ai_ts_prefs
+  changed_when: false
+  check_mode: false
+  # Debug preferences may contain persisted node identity material.
+  no_log: true
+
+- name: Read the assigned VPN addresses
+  ansible.builtin.command: tailscale status --json
+  register: _ai_ts_final
+  changed_when: false
+  check_mode: false
+
+- name: Verify the authenticated Headscale identity
+  ansible.builtin.assert:
+    that:
+      - (_ai_ts_prefs.stdout | from_json).ControlURL == tpe_ai_headscale_url
+      - not (_ai_ts_prefs.stdout | from_json).CorpDNS
+      - (_ai_ts_final.stdout | from_json).BackendState == 'Running'
+      - (_ai_ts_final.stdout | from_json).Self.TailscaleIPs | select('match', '^100[.]') | list | length == 1
+
+- name: Record the actual assigned VPN IPv4 address
+  ansible.builtin.set_fact:
+    vpn_ip: "{{ (_ai_ts_final.stdout | from_json).Self.TailscaleIPs | select('match', '^100[.]') | first }}"
+
+- name: Require a canonical private address and preserve identity on subsequent runs
+  ansible.builtin.assert:
+    that:
+      - vpn_ip | tpe_headscale_ipv4
+      - tpe_ai_bootstrap | bool or ansible_host == vpn_ip
+
+- name: Verify tailscale0 owns the address (userspace mode is not sufficient)
+  ansible.builtin.command: ip -j -4 address show dev tailscale0
+  register: _ai_ts_interface
+  changed_when: false
+  check_mode: false
+
+- name: Confirm a kernel VPN interface
+  ansible.builtin.assert:
+    that: vpn_ip in ((_ai_ts_interface.stdout | from_json | first).addr_info | map(attribute='local') | list)

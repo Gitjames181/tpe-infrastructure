@@ -1,0 +1,72 @@
+---
+# Host-owned filtering: no privileged firewall container or Docker socket mount.
+# This is scoped to the one AI stack's dedicated transport bridge on rmt1.
+- name: Install nftables on the AI gateway host
+  ansible.builtin.apt:
+    name: nftables
+    state: present
+    update_cache: false
+    policy_rc_d: 101
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+
+- name: Install the atomic AI transport firewall
+  ansible.builtin.template:
+    src: stack-firewall.nft.j2
+    dest: /etc/tpe-ai-stack-firewall.nft
+    owner: root
+    group: root
+    mode: '0600'
+    validate: /usr/sbin/nft --check --file %s
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  register: _ai_gateway_firewall_rules
+
+- name: Install persistent AI stack firewall service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/tpe-ai-stack-firewall.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Headscale-only egress for the TPE AI stack
+      Before=docker.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/nft --file /etc/tpe-ai-stack-firewall.nft
+      ExecReload=/usr/sbin/nft --file /etc/tpe-ai-stack-firewall.nft
+      [Install]
+      WantedBy=multi-user.target
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  register: _ai_gateway_firewall_unit
+
+- name: Create the Docker service override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    mode: '0755'
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+
+- name: Require the AI firewall before Docker starts containers after a restart
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/docker.service.d/tpe-ai-firewall.conf
+    mode: '0644'
+    content: |
+      [Unit]
+      Requires=tpe-ai-stack-firewall.service
+      After=tpe-ai-stack-firewall.service
+      [Service]
+      ExecStartPre=/usr/sbin/nft --file /etc/tpe-ai-stack-firewall.nft
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+
+- name: Apply the AI firewall without restarting other Docker workloads
+  ansible.builtin.systemd:
+    name: tpe-ai-stack-firewall
+    state: "{{ 'restarted' if _ai_gateway_firewall_rules.changed or _ai_gateway_firewall_unit.changed else 'started' }}"
+    enabled: true
+    daemon_reload: true
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+
+- name: Verify the kernel has the dedicated AI firewall table
+  ansible.builtin.command: /usr/sbin/nft list table inet tpe_ai_stack
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  changed_when: false
+  when: not ansible_check_mode

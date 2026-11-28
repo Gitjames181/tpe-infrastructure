@@ -646,3 +646,11 @@ sops --decrypt ansible/vars/vault.yml > /tmp/vault-plain.yml
 sops --encrypt /tmp/vault-plain.yml > ansible/vars/vault.yml
 shred -u /tmp/vault-plain.yml
 ```
+
+
+## Persistent AI worker
+
+The AI worker has a scoped Headscale-only production policy and an explicit first-bootstrap
+public connection. See [the rollout runbook](../docs/tpe-ai-worker-runbook.md).
+Use `tpe-ai-worker.yml` for the Ubuntu KVM guest; it is excluded from `tpe_all`. The Komodo
+application stack stays on rmt1. Do not apply the older public-SSH container instructions.

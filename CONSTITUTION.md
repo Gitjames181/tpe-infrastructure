@@ -46,6 +46,16 @@ Untracked is not.
 
 ### Article 1 — Ansible connects over the public IP, never the VPN
 
+**Scoped amendment — 2026-11-28, persistent AI workers.** The owner requires the rented
+AI worker's administration and inference paths to be Headscale-only. For `ai_workers`,
+`tpe-ai-worker.yml` permits public SSH only during explicit first bootstrap, then verifies
+a fresh authenticated private connection, applies the worker ACL and binds sshd to its
+assigned VPN address. Steady-state Ansible uses its generated private inventory. There is
+no automatic public fallback. We accept dependency on the overlay for ordinary repair;
+provider console/replacement is the out-of-band recovery path. This exception does not
+change the control/compute/database inventory or their existing recovery policy.
+
+
 `ansible_host` in `inventory/hosts.yml` is **always** the public IP. `vpn_ip` (in
 `host_vars/`) is used only in config templates, container port bindings, and firewall
 rules. It is never an SSH target.
@@ -176,6 +186,15 @@ and the [violations register](#register-of-current-violations).
 
 ### Article 6 — nginx is the only ingress, and the public surface is a closed set
 
+**AI worker exception, 2026-11-28.** A persistent AI worker has no public SSH or application
+listener after bootstrap. Its sole permitted public inbound service is encrypted WireGuard
+transport on UDP 41641. Ollama binds loopback; SSH and monitoring bind the assigned VPN IP.
+Headscale ACLs restrict callers and rental-to-fleet access, independently of UFW. This is a
+native Ubuntu KVM guest with systemd/TUN/GPU verified before changes; container-only rentals
+are rejected. The dedicated forwarding account may open only `127.0.0.1:11434`, with no
+sessions, remote forwarding or agent forwarding. SFTP does not require TCP forwarding.
+
+
 ufw is `default deny` incoming, `default allow` outgoing. The **only** ports open on the
 public interface are:
 
@@ -223,6 +242,13 @@ workaround with a cost later — it is a change with an expiry date. See
 [V-10](#v-10--the-ufw-role-would-have-deleted-the-telephony-estates-firewall-rules).
 
 ### Article 7 — Never rely on ufw to filter tailnet traffic to containers
+
+**AI stack addition, 2026-11-28.** The AI stack keeps loopback-only publication and
+Headscale ACLs. Its two dedicated Docker bridges additionally use an Ansible-owned
+`inet tpe_ai_stack` nftables table at filter priority -200, before the ordinary iptables
+filter chains. This avoids relying on `DOCKER-USER` ordering against `ts-forward`.
+The table restricts only these AI bridges, is applied atomically, and is required before
+Docker starts. No privileged firewall container or Docker socket mount is introduced.
 
 ufw does not filter it. Not partially — **at all**.
 
@@ -329,6 +355,12 @@ breaks.
 or a playbook, it does not exist. "It works now" is not evidence; reboot and re-check.
 
 ### Article 10 — Idempotence is mandatory, and `--check --diff` must complete
+
+**AI first-enrollment exception, 2026-11-28.** Before a worker has a Headscale address,
+bootstrap check mode validates its preconditions and explicitly ends before enrollment.
+It must not claim a complete deployment dry-run. Subsequent runs use the generated private
+inventory and support the full check path. UFW's existing authoritative reset is documented
+benign churn; live check-mode completion remains an acceptance requirement.
 
 `ansible-playbook playbooks/deploy.yml --check --diff` must run to completion on all
 hosts, and its output must be readable — meaning every `changed` item is either a real
@@ -476,7 +508,7 @@ common → ufw → fail2ban → crowdsec → netdata → docker → custom_nginx
 Do not reorder unit dependencies to "fix" a source-IP problem — it is a race, and winning it
 once is not a fix.
 
-**`AllowTcpForwarding` is deferred to `post_tasks` on purpose.** Setting it during the
+**Existing fleet behavior (not applied to `ai_workers`): `AllowTcpForwarding` is deferred to `post_tasks`.** Setting it during the
 `common` role breaks Ansible's own sftp file transfer mid-play, so `playbooks/tpe-dbx1.yml`
 re-applies `AllowTcpForwarding no` after all copies complete. This means two tasks report
 `changed` on every dbx1 run, permanently. **That is correct. Do not "fix" it.**

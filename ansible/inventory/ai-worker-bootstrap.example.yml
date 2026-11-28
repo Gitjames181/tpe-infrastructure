@@ -1,0 +1,12 @@
+# Temporary bootstrap only for the confirmed KVM guest (instance 62918173).
+# Verify the endpoint and its SSH host key in the Vast console before use.
+# Use together with inventory/hosts.yml; do not add this to ansible.cfg.
+all:
+  children:
+    ai_workers:
+      hosts:
+        tpe-ai-worker-1:
+          ansible_host: 80.81.54.20
+          ansible_port: 41235
+          ansible_user: root
+          tpe_ai_bootstrap: true
