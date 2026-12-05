@@ -1,0 +1,27 @@
+---
+# Vast.ai RTX 3090 KVM instance provisioning.
+# Instance 64247110 (Host 205610, Machine 58192) — on-demand, dedicated GPU,
+# static IP in Sweden. 3-month rental; not preemptible (is_bid=false).
+
+# VPN IP assigned by Headscale at enrolment on 2026-12-05 (next free after
+# worker-1's 100.64.0.8). Playbook reads this from the generated private
+# inventory; this entry is for documentation parity with worker-1.
+vpn_ip: "100.64.0.10"
+
+# AI Worker runtime configuration
+tpe_ai_worker:
+  # Vast.ai instance metadata
+  vast_instance_id: "64247110"
+  vast_host_id: "205610"
+  vast_machine_id: "58192"
+
+  # GPU specs for validation and monitoring
+  gpu_model: "RTX 3090"
+  vram_gb: 24
+  max_cuda_version: "13.0"
+
+  # Model serving constraints
+  max_context_tokens: 65536
+
+  # Runtime environment
+  image_expected: "docker.io/vastai/kvm:cuda-12.9.1-auto"
