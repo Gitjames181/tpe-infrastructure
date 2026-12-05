@@ -10,11 +10,22 @@
     repo: "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu {{ ansible_distribution_release }} main"
     filename: tailscale
 
-- name: Install the VPN client
+- name: Install the VPN client pinned to the fleet version
+  # Headscale 0.23.0 ships a netmap format that newer Tailscale clients
+  # misinterpret: disco works but WireGuard handshakes never complete,
+  # so TSMP and real TCP time out silently (observed with tailscale 1.106.4
+  # against this controller on 2026-12-05). Pin to the fleet's 1.98.9 and
+  # hold the package so a later apt upgrade can't silently break transport.
   ansible.builtin.apt:
-    name: tailscale
+    name: "tailscale={{ tpe_ai_tailscale_version }}"
     state: present
     update_cache: true
+    allow_downgrade: true
+
+- name: Hold Tailscale at the fleet version
+  ansible.builtin.dpkg_selections:
+    name: tailscale
+    selection: hold
 
 - name: Start the VPN daemon
   ansible.builtin.systemd:

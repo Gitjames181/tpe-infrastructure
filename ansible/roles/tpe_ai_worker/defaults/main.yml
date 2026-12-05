@@ -17,6 +17,10 @@ tpe_ai_source_model: qwen3-coder:30b
 tpe_ai_context_length: 16384
 tpe_ai_expected_digest: ""
 tpe_ai_ollama_version: "0.40.18"
+# Tailscale client version. Must match the fleet version so Headscale 0.23.0's
+# netmap format is understood; newer clients (1.100+) silently fail WireGuard
+# handshake against this controller. Dpkg-held after install.
+tpe_ai_tailscale_version: "1.98.9"
 tpe_ai_ollama_archives:
   x86_64:
     name: ollama-linux-amd64.tar.zst
