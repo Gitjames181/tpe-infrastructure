@@ -145,6 +145,132 @@ Do not overwrite the host nginx main config from the AI stack. The enabled ingre
 checksum, back up and remove the recognized original `conf.d/ai-gateway.conf` so Compose
 can take 11435. A locally modified copy is refused for review; no unknown vhost is deleted.
 
+## Hardware profiles
+
+Two reviewed worker profiles are supported. Only one runs on a given rental.
+
+### h200 (default)
+
+Four H200 141 GB GPUs in an Ubuntu 24.04 KVM. Non-Engram weights plus MoE experts live
+on the GPUs; `--n-gpu-layers all` with `--tensor-split 1,1,1,1`; CPU overrides disabled.
+The reviewed capacity gate requires exactly four H200 ≥ 130 GB, host RAM ≥ 240 GB, 16 vCPUs
+and ≥ 650 GiB model filesystem. This path was qualified before the recovery branch merged.
+
+### hybrid_4x_rtx4090 (provisional until live-qualified)
+
+Four RTX 4090 24 GB in an Ubuntu 24.04 KVM. The Engram (`per_layer_token_embd.weight`,
+202.8 GB MXFP8) stays on NVMe via `--load-mode mmap --lazy-mode on`; MoE routed experts
+(`blk.N.ffn_(up|gate|down)_exps.weight`, ≈272 GB Q4) are pinned to CPU RAM via a
+pair of `--override-tensor` rules; the remaining ~26 GB of non-expert weights plus the
+~5 GB MLA KV cache go to the four GPUs (`--tensor-split 1,1,1,1`, `--n-gpu-layers all`).
+Capacity gate: four RTX 4090 ≥ 23 GB, host RAM ≥ `NON_ENGRAM_BYTES // GiB + 30` GiB
+(≈ 308 GiB for the current quant — Engram is intentionally not required to be resident),
+≥ 32 vCPUs and ≥ 1 TB model filesystem.
+
+Memory budget — computed from the pinned manifest, not measured yet:
+
+| Category | Pinned size | Placement | Notes |
+|---|---|---|---|
+| Non-expert weights (attention, shared FFN, routing, norms, embed, output) | ≈26 GB (shards 1+9 + the non-expert slice of 2-7) | 4× GPU, split 1,1,1,1 | ≈6.5 GB per GPU |
+| KV cache @ 65 536 ctx, MLA head_kv=1 | ≈5 GB | 4× GPU | ≈1.3 GB per GPU |
+| Activation + compute scratch | ≈4 GB | 4× GPU | ≈1 GB per GPU |
+| MoE routed experts | ≈272 GB (bulk of shards 2-7) | CPU RAM — resident | The "no SSD paging" constraint |
+| Engram `per_layer_token_embd.weight` | 202.8 GB (shard 8, MXFP8) | NVMe mmap — intentionally paged | Hot rows cached in free RAM |
+| OS + Python + page-cache working set | ≈30 GB | RAM | Dynamic |
+
+These numbers reconcile with Unsloth's published ~297.9 GB non-Engram / ~202.8 GB Engram
+split exactly, using the pinned manifest's bytes. **Actual per-GPU VRAM headroom and
+sustained throughput remain an open live-qualification item.**
+
+Switch to this profile only with the dedicated inventory variable:
+
+```yaml
+# .local/ai-worker-vars.yml
+tpe_ai_hardware_profile: hybrid_4x_rtx4090
+```
+
+All other `tpe_ai_hybrid_*` defaults are reviewed and should not be overridden casually.
+`tpe_ai_hybrid_override_tensors` is whitelisted at both ends (worker config.py and role
+preflight); an unknown pattern refuses to validate.
+
+## Pinned llama.cpp build
+
+UD-Q4_K_XL ships its Engram in MXFP8. Mainline `ggml-org/llama.cpp` merged `deepseek41`
+support in PR #31086 but **explicitly dropped MXFP8 handling in that same merge** — the
+tagged release binaries (including b13056) misread the Engram as F8_E4M3 and return
+wrong output with no error. Unsloth's own guide points at
+[`danielhanchen/llama.cpp` branch `deepseek41`, head `b72050d03ae14bb3cb5138ecefab3f3f65157d31`](https://github.com/danielhanchen/llama.cpp/tree/deepseek41)
+as the only build with verified MXFP8 Engram support. No release asset exists for it.
+
+The role therefore clones that exact commit onto the worker and runs a one-shot CUDA
+source build before any model bytes are downloaded. The pinned SHA is recorded into
+`/opt/tpe-ai/llama/<version>/SOURCE_PIN` for the closing audit. First-boot cost is the
+build time (≈20–30 min on 4× RTX 4090 host, less on an H200 host). Subsequent reruns
+skip the build when `build/bin/llama-server` already exists.
+
+## Manual operator commands (controller workstation)
+
+Both profiles share the same playbook; the only difference is `tpe_ai_hardware_profile`
+in your private `.local/ai-worker-vars.yml`. The controller must already hold a valid
+fleet key and Headscale session; this stack has no public provisioning path.
+
+```sh
+# First-boot check from the public bootstrap inventory (see role preflight):
+ansible-playbook -i inventory/hosts.yml -i ../.local/ai-worker-bootstrap.yml \
+  playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --check --diff
+
+# Private bootstrap run (writes .local/tpe-ai-worker-h200-private.yml or the matching
+# hybrid private inventory before closing public access):
+ansible-playbook -i inventory/hosts.yml -i ../.local/ai-worker-bootstrap.yml \
+  playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --diff
+
+# Steady-state reruns use the private inventory the first run emitted:
+ansible-playbook -i inventory/hosts.yml -i ../.local/tpe-ai-worker-h200-private.yml \
+  playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --check --diff
+ansible-playbook -i inventory/hosts.yml -i ../.local/tpe-ai-worker-h200-private.yml \
+  playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --diff
+```
+
+## Live qualification (hybrid_4x_rtx4090)
+
+The hybrid profile cannot be declared production-ready until the following live checks
+pass against the actual rental. Run after the playbook's `verify.yml` postchecks:
+
+1. **Confirm the pinned source build loaded**. On the worker:
+   ```sh
+   cat /opt/tpe-ai/llama/current/SOURCE_PIN
+   /opt/tpe-ai/llama/current/llama-server --version 2>&1 | head -3
+   ```
+   The SHA must match `tpe_ai_llama_git_sha`.
+2. **Confirm Engram and expert overrides took effect**. In the current invocation's journal:
+   ```sh
+   journalctl -u tpe-ai-llama --since 'last boot' | \
+       grep -E 'tensor .+ buffer type overriden to (CPU|CUDA[0-9]+)'
+   ```
+   Expect at least one line showing `per_layer_token_embd.weight ... -> CPU` and one per
+   layer for `blk.N.ffn_(up|gate|down)_exps.weight ... -> CPU`.
+3. **Measure per-GPU residency** after the first chat completion:
+   ```sh
+   nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits
+   ```
+   All four GPUs should be above the baseline driver footprint. Document the actual values.
+4. **Measure prompt-processing and generation speed**. From the gateway peer, across
+   `ai-api.tpe`:
+   ```sh
+   curl -sS https://ai-api.tpe/v1/chat/completions \
+       -H "Authorization: Bearer $TPE_AI_API_KEY" -H 'Content-Type: application/json' \
+       --data '{"model":"tpe-code:latest","messages":[{"role":"user","content":"write a one-line haiku about tests."}],"max_tokens":128,"temperature":0}'
+   ```
+   Repeat with a longer prompt (≈1 500 tokens) and record `timings.prompt_per_second` and
+   `timings.predicted_per_second` from each response.
+5. **Context-pressure sanity**. A single request with 60 000-token input should complete
+   without OOM and finish with `stop`, not `length`.
+6. **PROJ15 coding cycle**. Run one PROJ15 packet via the normal runner; confirm the
+   returned artefacts (file edits plus Pest test exit 0) are real, not fabricated.
+
+**None of these numbers have been measured yet.** The capacity gate and argv tests pass
+locally; live performance, RAM headroom and NVMe paging behaviour remain pending.
+
 ## Live acceptance record
 
 Record date, instance ID, source commits and outputs without secrets:

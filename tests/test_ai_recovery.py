@@ -21,24 +21,55 @@ spec.loader.exec_module(capacity)
 
 
 class CapacityTests(unittest.TestCase):
-    def data(self):
+    def data(self, profile="h200"):
         return {"gpu_csv": "\n".join(["NVIDIA H200, 143771"] * 4),
                 "ram_mib": 500000, "cpus": 32, "disk_total": 1024**4,
-                "disk_free": 800 * 1024**3, "existing_model_bytes": 0}
+                "disk_free": 800 * 1024**3, "existing_model_bytes": 0,
+                "hardware_profile": profile}
 
-    def test_reviewed_profile_and_partial_download_capacity_pass(self):
+    def test_h200_reviewed_profile_and_partial_download_capacity_pass(self):
         capacity.validate(self.data())
         data = self.data()
         data.update(disk_free=50 * 1024**3, existing_model_bytes=capacity.MODEL_BYTES)
         capacity.validate(data)
 
-    def test_small_gpu_ram_cpu_and_disk_fail_before_provisioning(self):
+    def test_h200_small_gpu_ram_cpu_and_disk_fail_before_provisioning(self):
         for values in ({"gpu_csv": "NVIDIA RTX 3090, 24576"},
                        {"gpu_csv": "NVIDIA H200, 143771"}, {"ram_mib": 64000},
                        {"cpus": 8}, {"disk_total": 130 * 1024**3}, {"disk_free": 10 * 1024**3}):
             data = self.data(); data.update(values)
             with self.subTest(values=values), self.assertRaises(ValueError):
                 capacity.validate(data)
+
+    def hybrid_data(self):
+        return {"gpu_csv": "\n".join(["NVIDIA GeForce RTX 4090, 24564"] * 4),
+                "ram_mib": 403 * 1024, "cpus": 48, "disk_total": 1834 * 1024**3,
+                "disk_free": 1600 * 1024**3, "existing_model_bytes": 0,
+                "hardware_profile": "hybrid_4x_rtx4090"}
+
+    def test_hybrid_4x_rtx4090_passes_on_target_rental_shape(self):
+        # Reconciles with the published ~297.9 GB non-Engram slice plus
+        # ~30 GB KV/OS/working headroom. 403 GB RAM on the Finland host fits.
+        capacity.validate(self.hybrid_data())
+
+    def test_hybrid_4x_rtx4090_refuses_insufficient_resources(self):
+        for values in (
+            {"gpu_csv": "\n".join(["NVIDIA GeForce RTX 3090, 24576"] * 4)},
+            {"gpu_csv": "\n".join(["NVIDIA GeForce RTX 4090, 24564"] * 3)},
+            {"gpu_csv": "\n".join(["NVIDIA GeForce RTX 4090, 16384"] * 4)},
+            {"ram_mib": 240 * 1024},                       # H200-sized RAM is too small for CPU-resident experts
+            {"ram_mib": (capacity.NON_ENGRAM_BYTES // (1024 ** 3) + 29) * 1024},
+            {"cpus": 16},
+            {"disk_total": 900 * 1024**3},
+        ):
+            data = self.hybrid_data(); data.update(values)
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                capacity.validate(data)
+
+    def test_unknown_hardware_profile_is_refused(self):
+        data = self.data(); data["hardware_profile"] = "rtx3090"
+        with self.assertRaises(ValueError):
+            capacity.validate(data)
 
 
 class VPNGuardTests(unittest.TestCase):

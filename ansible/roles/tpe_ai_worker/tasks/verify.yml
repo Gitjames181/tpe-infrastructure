@@ -29,14 +29,49 @@
     _ai_offloads: "{{ _ai_runtime_log.stdout | regex_findall('offloaded ([0-9]+)/([0-9]+) layers to GPU') }}"
   when: not ansible_check_mode
 
-- name: Require full GPU layer placement with no silent CPU fallback
+- name: Require full GPU layer placement on the h200 profile; refuse silent CPU fallback
   ansible.builtin.assert:
     that:
       - _ai_offloads | length > 0
       - _ai_offloads[-1][0] | int > 0
       - _ai_offloads[-1][0] == _ai_offloads[-1][1]
-    fail_msg: Current llama-server logs must confirm all model layers were offloaded; CPU fallback is not accepted.
-  when: not ansible_check_mode
+    fail_msg: h200 profile requires all model layers on GPU; CPU fallback is not accepted.
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'h200'
+
+- name: Require positive GPU layer placement on the hybrid profile; refuse silent CPU-only run
+  ansible.builtin.assert:
+    that:
+      - _ai_offloads | length > 0
+      - _ai_offloads[-1][0] | int > 0
+      - _ai_offloads[-1][1] | int > 0
+    fail_msg: >-
+      hybrid_4x_rtx4090 profile intentionally pins Engram and MoE experts to CPU/NVMe, but
+      at least one layer must be placed on the GPUs. A zero-GPU run is rejected to prevent
+      accidental CPU-only operation.
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
+
+- name: Record the per-override tensor placement reported by the runtime
+  ansible.builtin.set_fact:
+    _ai_override_hits: "{{ _ai_runtime_log.stdout | regex_findall('tensor .+ buffer type overriden to (CPU|CUDA[0-9]+)') }}"
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
+
+- name: Require at least one CPU tensor override took effect on the hybrid profile
+  ansible.builtin.assert:
+    that:
+      - _ai_override_hits | length > 0
+      - "'CPU' in _ai_override_hits"
+    fail_msg: >-
+      hybrid_4x_rtx4090 expected the reviewed override-tensor regex to redirect the Engram
+      and MoE expert tensors to CPU, but the runtime log shows no such redirection.
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
 
 - name: Record actual per-GPU memory use after inference
   ansible.builtin.command: nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader,nounits

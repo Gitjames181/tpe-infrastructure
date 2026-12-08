@@ -4,6 +4,16 @@
     name: [python3, curl, ca-certificates, libgomp1, libssl3t64]
     state: present
 
+- name: Install llama.cpp source-build prerequisites
+  ansible.builtin.apt:
+    name: "{{ tpe_ai_llama_build_apt_packages }}"
+    state: present
+
+- name: Install the pinned CUDA toolkit (apt — same stream as the pinned source build)
+  ansible.builtin.apt:
+    name: "{{ tpe_ai_llama_cuda_apt_packages }}"
+    state: present
+
 - name: Ensure the GPU device groups exist
   ansible.builtin.group:
     name: "{{ item }}"
@@ -34,24 +44,63 @@
     - {path: /var/lib/tpe-ai/models, owner: tpe-ai}
     - {path: '/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}', owner: root}
 
-- name: Download the pinned llama.cpp CUDA binary and runtime libraries
-  ansible.builtin.get_url:
-    url: "https://github.com/ggml-org/llama.cpp/releases/download/{{ tpe_ai_llama_version }}/{{ item.name }}"
-    dest: "/var/cache/{{ item.name }}"
-    checksum: "sha256:{{ item.sha256 }}"
-    mode: '0644'
-  loop: "{{ tpe_ai_llama_archives[ansible_architecture] }}"
-
-- name: Extract both archives beside the server for its ORIGIN library search path
-  ansible.builtin.unarchive:
-    src: "/var/cache/{{ item.name }}"
-    dest: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}"
-    remote_src: true
-    extra_opts: [--strip-components=1]
-    creates: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/{{ item.creates }}"
-  loop: "{{ tpe_ai_llama_archives[ansible_architecture] }}"
+- name: Clone the pinned llama.cpp source (PR #30817 branch with MXFP8 Engram support)
+  ansible.builtin.git:
+    repo: "{{ tpe_ai_llama_git_repo }}"
+    dest: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/src"
+    version: "{{ tpe_ai_llama_git_sha }}"
+    depth: 1
+    force: false
+    accept_hostkey: false
   notify: Reconcile AI runtime
   when: not ansible_check_mode
+
+- name: Build llama-server from the pinned source with CUDA enabled
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cmake -S src -B build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_CUDA=ON \
+      -DGGML_NATIVE=OFF \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_BUILD_TESTS=OFF \
+      -DLLAMA_BUILD_EXAMPLES=OFF
+    cmake --build build --target llama-server --config Release -j "$(nproc)"
+  args:
+    chdir: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}"
+    creates: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/build/bin/llama-server"
+    executable: /bin/bash
+  environment:
+    CUDA_HOME: /usr/local/cuda-12.8
+    PATH: "/usr/local/cuda-12.8/bin:/usr/bin:/bin"
+  notify: Reconcile AI runtime
+  when: not ansible_check_mode
+
+- name: Place the built artefacts beside each other for the ORIGIN library search path
+  ansible.builtin.copy:
+    src: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/build/bin/{{ item }}"
+    dest: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/{{ item }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "{{ '0755' if item == 'llama-server' else '0644' }}"
+  loop:
+    - llama-server
+    - libllama.so
+    - libggml.so
+    - libggml-cuda.so
+    - libggml-base.so
+    - libggml-cpu.so
+  when: not ansible_check_mode
+  notify: Reconcile AI runtime
+
+- name: Record the pinned source revision for the closing audit
+  ansible.builtin.copy:
+    content: "git: {{ tpe_ai_llama_git_repo }}\nsha: {{ tpe_ai_llama_git_sha }}\nversion: {{ tpe_ai_llama_version }}\n"
+    dest: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/SOURCE_PIN"
+    owner: root
+    group: root
+    mode: '0644'
 
 - name: Select the reviewed runtime
   ansible.builtin.file:
@@ -92,8 +141,25 @@
   notify: Reconcile AI runtime
 
 - name: Write validated model configuration
+  vars:
+    _ai_h200_config:
+      source_model: "{{ tpe_ai_source_model }}"
+      model_alias: "tpe-code:latest"
+      context_length: "{{ tpe_ai_context_length | int }}"
+      hardware_profile: h200
+    _ai_hybrid_config:
+      source_model: "{{ tpe_ai_source_model }}"
+      model_alias: "tpe-code:latest"
+      context_length: "{{ tpe_ai_context_length | int }}"
+      hardware_profile: hybrid_4x_rtx4090
+      hybrid:
+        n_gpu_layers: "{{ tpe_ai_hybrid_n_gpu_layers }}"
+        override_tensors: "{{ tpe_ai_hybrid_override_tensors }}"
+        load_mode: "{{ tpe_ai_hybrid_load_mode }}"
+        lazy_mode: "{{ tpe_ai_hybrid_lazy_mode }}"
+    _ai_worker_config: "{{ _ai_hybrid_config if tpe_ai_hardware_profile == 'hybrid_4x_rtx4090' else _ai_h200_config }}"
   ansible.builtin.copy:
-    content: "{{ {'source_model': tpe_ai_source_model, 'model_alias': 'tpe-code:latest', 'context_length': tpe_ai_context_length | int} | to_nice_json }}\n"
+    content: "{{ _ai_worker_config | to_nice_json }}\n"
     dest: /etc/tpe-ai/worker.json
     owner: root
     group: root

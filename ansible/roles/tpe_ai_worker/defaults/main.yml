@@ -10,20 +10,52 @@ tpe_ai_admin_authorized_keys: "{{ [lookup('ansible.builtin.file', tpe_ai_admin_p
 tpe_ai_tunnel_public_key: ""
 tpe_ai_admin_vpn_ips: []
 tpe_ai_stack_source_dir: "{{ playbook_dir }}/../../../tpe-ai-stack"
-# Published paired recovery runtime; preflight requires this exact clean checkout.
-tpe_ai_stack_revision: "1cddd9b2c8a5f65802bef0cdebe6efb033395398"
+# Paired reviewed runtime; preflight requires this exact clean checkout.
+# 491aac9 adds the hybrid_4x_rtx4090 hardware profile to worker/serve.py +
+# config.py. The h200 argv is byte-equivalent to the prior 1cddd9b pin.
+tpe_ai_stack_revision: "491aac99b4dfad6c21031bad4cd606c7e57e4ab7"
 tpe_ai_source_model: hf.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q4_K_XL
 tpe_ai_context_length: 65536
-# Official release binaries are built on Ubuntu 24.04; no implicit OS/driver upgrade.
-tpe_ai_llama_version: b13056
-tpe_ai_llama_archives:
-  x86_64:
-    - name: llama-b13056-bin-ubuntu-cuda-12.8-x64.tar.gz
-      sha256: aded859cd02d2a5d3f3b55373087c2176ba2ae7ec9c2a6dec35d23d64943cd51
-      creates: llama-server
-    - name: cudart-llama-b13056-bin-ubuntu-cuda-12.8-x64.tar.gz
-      sha256: 9288e401a94b025bf1d4e3b7deb97d64b0f3c4d142fd5f9068511c77e44bff6a
-      creates: libcudart.so.12
+
+# ── llama.cpp runtime ──────────────────────────────────────────────────────
+# UD-Q4_K_XL ships its Engram (per_layer_token_embd.weight) in MXFP8. The
+# mainline ggml-org/llama.cpp deepseek41 merge (PR #31086) explicitly dropped
+# MXFP8 and silently misreads this tensor as F8_E4M3 — wrong output, no
+# error. The only build with verified MXFP8 Engram support is the
+# PR #30817 branch on danielhanchen/llama.cpp. No release asset exists, so
+# the worker builds from the exact pinned commit.
+tpe_ai_llama_git_repo: "https://github.com/danielhanchen/llama.cpp.git"
+tpe_ai_llama_git_sha: "b72050d03ae14bb3cb5138ecefab3f3f65157d31"
+tpe_ai_llama_version: "pr30817-b72050d"
+# CUDA toolkit used for the source build. Kept apart from the Ubuntu system
+# CUDA so the pin does not drift silently with a future OS upgrade.
+tpe_ai_llama_cuda_apt_packages:
+  - cuda-toolkit-12-8
+  - cuda-nvcc-12-8
+  - libcublas-dev-12-8
+tpe_ai_llama_build_apt_packages:
+  - build-essential
+  - cmake
+  - ninja-build
+  - git
+
+# ── Hardware profile ───────────────────────────────────────────────────────
+# h200 (default): four H200 141 GB GPUs, --n-gpu-layers all, no CPU
+#   tensor overrides. This is the reviewed path that was qualified before
+#   the recovery branch merged.
+# hybrid_4x_rtx4090: four RTX 4090 24 GB GPUs with ample CPU RAM. The
+#   Engram (~202.8 GB MXFP8) is NVMe-backed via mmap; the MoE routed
+#   experts (~272 GB Q4) are pinned to CPU RAM; non-expert weights
+#   (~26 GB) and the KV cache (~5 GB) go to the four GPUs. The profile
+#   requires live qualification before being treated as production-ready.
+tpe_ai_hardware_profile: "h200"
+tpe_ai_hybrid_n_gpu_layers: "all"
+tpe_ai_hybrid_override_tensors:
+  - 'per_layer_token_embd\.weight=CPU'
+  - 'blk\.[0-9]+\.ffn_(up|gate|down)_exps\.weight=CPU'
+tpe_ai_hybrid_load_mode: "mmap"
+tpe_ai_hybrid_lazy_mode: "on"
+
 # Retain the fleet's tested client/Headscale pairing during this runtime recovery.
 tpe_ai_tailscale_version: "1.98.9"
 tpe_ai_inventory_output: "{{ playbook_dir }}/../../.local/{{ inventory_hostname }}-private.yml"
