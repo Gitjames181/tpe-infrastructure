@@ -265,8 +265,39 @@ pass against the actual rental. Run after the playbook's `verify.yml` postchecks
    `timings.predicted_per_second` from each response.
 5. **Context-pressure sanity**. A single request with 60 000-token input should complete
    without OOM and finish with `stop`, not `length`.
-6. **PROJ15 coding cycle**. Run one PROJ15 packet via the normal runner; confirm the
-   returned artefacts (file edits plus Pest test exit 0) are real, not fabricated.
+6. **Isolated disposable coding fixture**. Exercise the same model → tool-call →
+   test-run path PROJ15 would use, but against a scratch tree only. Do **not** run
+   a real PROJ15 packet: application task state is managed elsewhere and must not
+   be touched by a hardware-qualification probe.
+
+   ```sh
+   fixture=$(mktemp -d)
+   trap 'rm -rf "$fixture"' EXIT
+   cat >"$fixture/prompt.json" <<'JSON'
+   {"model":"tpe-code:latest","max_tokens":1024,"temperature":0,
+    "messages":[{"role":"user","content":
+     "Write Python 3 for /tmp/fixture/is_even.py exporting def is_even(n: int) -> bool. Also write /tmp/fixture/test_is_even.py as pytest asserting is_even(0) is True, is_even(1) is False, is_even(-4) is True. Reply ONLY with a fenced ```json block containing {\"files\":{\"is_even.py\":\"...\",\"test_is_even.py\":\"...\"}}."}]}
+   JSON
+   curl -sS --fail https://ai-api.tpe/v1/chat/completions \
+     -H "Authorization: Bearer $TPE_AI_API_KEY" -H 'Content-Type: application/json' \
+     --data @"$fixture/prompt.json" >"$fixture/response.json"
+   python3 -I - <<PY
+   import json, pathlib, re, sys
+   r = json.loads(pathlib.Path("$fixture/response.json").read_text())
+   body = r["choices"][0]["message"]["content"]
+   match = re.search(r"```json\s*(\{.*?\})\s*```", body, re.S)
+   if not match: sys.exit("no json block in reply")
+   files = json.loads(match.group(1))["files"]
+   for name, text in files.items():
+       (pathlib.Path("$fixture") / name).write_text(text)
+   PY
+   ( cd "$fixture" && python3 -I -m pytest -q test_is_even.py )
+   ```
+
+   Pass criteria: `curl` exits 0, both files are written into `$fixture`, `pytest`
+   exits 0. Fail the gate (don't mask it) if the model emits anything outside the
+   JSON block, if either file is absent, or if a test fails. No files outside
+   `$fixture` are read or written; no project task tracker is invoked.
 
 **None of these numbers have been measured yet.** The capacity gate and argv tests pass
 locally; live performance, RAM headroom and NVMe paging behaviour remain pending.
@@ -282,7 +313,10 @@ Record date, instance ID, source commits and outputs without secrets:
    The stack's `scripts/check-public-ports.py` requires a reachable same-family positive
    control before and after the probes; a disconnected observer cannot report a pass.
 4. A guest reboot, VPN interruption/recovery and stack recreation with preserved WebUI data.
-5. A real PROJ15 coding edit/test cycle via the self-hosted model.
+5. The disposable coding fixture in step 6 above completed with `pytest` exit 0
+   and its scratch directory was removed. **Do not record a real PROJ15 packet
+   run here**: project task state is tracked separately and must not be mutated
+   by hardware qualification.
 
 The authoring workspace has no live fleet credentials or tailnet membership. These live gates
 remain unverified until executed by the authorized controller. No implementation or scan can
