@@ -1,7 +1,9 @@
 [Unit]
-Description=TPE private Ollama inference
-After=network-online.target
+Description=TPE private llama.cpp inference
+Requires=tpe-ai-model.service tailscaled.service
+After=tpe-ai-model.service tailscaled.service network-online.target
 Wants=network-online.target
+BindsTo=tailscaled.service
 StartLimitIntervalSec=0
 [Service]
 Type=simple
@@ -10,9 +12,12 @@ Group=tpe-ai
 SupplementaryGroups=video render
 Environment=HOME=/var/lib/tpe-ai
 Environment=PYTHONDONTWRITEBYTECODE=1
+# Root-owned read-only check needs access to tailscaled's local admin socket.
+ExecStartPre=+/usr/local/sbin/tpe-ai-wait-vpn
 ExecStart=/usr/bin/python3 /opt/tpe-ai/serve.py
 Restart=on-failure
-RestartSec=5
+RestartSec=10
+TimeoutStartSec=100
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
@@ -24,7 +29,7 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ReadWritePaths=/var/lib/tpe-ai
-# GPU device access is intentional; PrivateDevices would hide the GPU.
+ReadOnlyPaths=/var/lib/tpe-ai
+# GPU device access is intentional; PrivateDevices would hide the GPUs.
 [Install]
 WantedBy=multi-user.target

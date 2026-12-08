@@ -1,0 +1,30 @@
+---
+- name: Install the listener audit
+  ansible.builtin.copy:
+    src: audit_listeners.py
+    dest: /usr/local/sbin/tpe-ai-audit-listeners
+    mode: '0755'
+
+- name: Check actual listening sockets, not only firewall configuration
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/tpe-ai-audit-listeners, "{{ vpn_ip }}"]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Inspect the effective forwarding-account policy
+  ansible.builtin.command:
+    argv: [/usr/sbin/sshd, -T, -C, "user=tpe-ai-tunnel,addr={{ _ai_gateway_ip }},host={{ inventory_hostname }}"]
+  register: _ai_effective_ssh
+  changed_when: false
+  check_mode: false
+
+- name: Verify least-privilege forwarding is actually effective
+  ansible.builtin.assert:
+    that:
+      - "'allowtcpforwarding local' in _ai_effective_ssh.stdout_lines"
+      - "'permitopen 127.0.0.1:11434' in _ai_effective_ssh.stdout_lines"
+      - "'maxsessions 0' in _ai_effective_ssh.stdout_lines"
+      - "'passwordauthentication no' in _ai_effective_ssh.stdout_lines"
+      - "('listenaddress ' + vpn_ip + ':22') in _ai_effective_ssh.stdout_lines"
+  when: not ansible_check_mode
+

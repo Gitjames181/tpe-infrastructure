@@ -1,9 +1,10 @@
 # Headscale-only AI worker rollout
 
 Status: implementation and local checks; live deployment is not certified by a source commit.
-The confirmed rental is instance **62918173**, `vastai/kvm:cuda-12.9.1-auto`, Ubuntu 22.04,
-one RTX 3090, public bootstrap `80.81.54.20:41235`. The image label is not evidence of VM
-capabilities: preflight checks PID 1, virtualization, TUN and a working guest GPU.
+The selected recovery profile is four H200 141 GB GPUs in an Ubuntu 24.04 x86_64 KVM
+with systemd and TUN, serving DeepSeek V4.1 Flash through native llama.cpp. See
+[the recovery procedure](../SWITCHING_AI_WORKER.md) for exact capacity gates and commands.
+The stopped rental has not been inspected or restarted by this source repair.
 
 ## Controller prerequisites
 
@@ -15,8 +16,8 @@ channel before bootstrap; do not blindly trust `ssh-keyscan`.
 Install the declared collections with `ansible-galaxy collection install -r ansible/requirements.yml`.
 Check out tpe-infrastructure and tpe-ai-stack as sibling directories, or set the explicit stack
 source path. The stack must be clean and at the full reviewed commit supplied below.
-For this change, prepare the controller checkout with `git -C ../tpe-ai-stack checkout --detach 9da4956eef0ed15f0237c5249e3bc948ad06bbc2`.
-This is the controller source checkout; Komodo keeps its own deployment checkout.
+Use the exact published stack revision in the role defaults; the recovery procedure shows
+how to create a clean detached worktree. Komodo keeps its own deployment checkout.
 
 Create a dedicated Ed25519 tunnel key separately from the fleet administrator key. Put its
 private half only in Komodo's secret storage; supply the public half to Ansible. The current
@@ -29,7 +30,6 @@ Create `.local/ai-worker-vars.yml` on the controller (public inputs only):
 
 ```yaml
 tpe_ai_stack_source_dir: /absolute/path/to/tpe-ai-stack
-tpe_ai_stack_revision: 9da4956eef0ed15f0237c5249e3bc948ad06bbc2
 tpe_ai_tunnel_public_key: ssh-ed25519 REPLACE_WITH_DEDICATED_PUBLIC_KEY
 # The controller's public key file defaults to ansible_ssh_private_key_file + .pub.
 # Add any other explicitly authorized administrators' VPN IPs here.
@@ -38,12 +38,13 @@ tpe_ai_admin_vpn_ips: []
 
 ## Single-playbook bootstrap and private cutover
 
+Copy the bootstrap example into `.local/ai-worker-bootstrap.yml` and edit the endpoint first.
 From `tpe-infrastructure/ansible`:
 
 ```sh
-ansible-playbook -i inventory/hosts.yml -i inventory/ai-worker-bootstrap.example.yml \
+ansible-playbook -i inventory/hosts.yml -i ../.local/ai-worker-bootstrap.yml \
   playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --check --diff
-ansible-playbook -i inventory/hosts.yml -i inventory/ai-worker-bootstrap.example.yml \
+ansible-playbook -i inventory/hosts.yml -i ../.local/ai-worker-bootstrap.yml \
   playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --diff
 ```
 
@@ -55,13 +56,13 @@ The playbook establishes two proven non-VPN DNS fallbacks before enrollment, for
 `accept-dns=false`, disables advertised/accepted subnet routes and Tailscale SSH, verifies
 Headscale's URL/interface/address, then pins the verified guest host key for the private IP.
 It resets its connection and proves private administration before touching the final SSH policy.
-The generated `.local/tpe-ai-worker-1-private.yml` is written **before** closing public access,
+The generated `.local/tpe-ai-worker-h200-private.yml` is written **before** closing public access,
 so it is available even if a later model download fails. Retry using this file:
 
 ```sh
-ansible-playbook -i inventory/hosts.yml -i ../.local/tpe-ai-worker-1-private.yml \
+ansible-playbook -i inventory/hosts.yml -i ../.local/tpe-ai-worker-h200-private.yml \
   playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --check --diff
-ansible-playbook -i inventory/hosts.yml -i ../.local/tpe-ai-worker-1-private.yml \
+ansible-playbook -i inventory/hosts.yml -i ../.local/tpe-ai-worker-h200-private.yml \
   playbooks/tpe-ai-worker.yml -e @../.local/ai-worker-vars.yml --diff
 ```
 
@@ -75,7 +76,7 @@ changes on repeated runs. No destructive reset is performed on unrelated fleet h
 
 The policy allows gateway/admin → worker SSH, control/compute → worker monitoring, worker →
 control DNS and worker → compute metric streaming. All other worker/fleet paths are denied,
-including database access, Komodo, arbitrary fleet SSH and worker-to-worker traffic. Ollama
+including database access, Komodo, arbitrary fleet SSH and worker-to-worker traffic. Raw inference
 is not reachable directly even from permitted peers. SSH adds source/key restrictions and
 permits only local forwarding to `127.0.0.1:11434` for `tpe-ai-tunnel`.
 
@@ -90,15 +91,23 @@ activation/health/loaded-policy verification fails.
 ## Native inference and monitoring
 
 The VM uses `common`, the dedicated UFW profile, fail2ban, CrowdSec, Netdata and `dns_client`.
-It uses neither Docker nor supervisord for inference. The versioned Ollama archive is checked
-against its official release SHA-256, installed in its own directory and executed as the
-unprivileged `tpe-ai` user. Helpers come from the verified stack checkout; no GitHub credential
-or deployment private key is copied to the rental. The default model is the allowlisted
-`qwen3-coder:30b`, alias `tpe-code:latest`, 16K context and cloud mode disabled. A saved digest
-prevents a moving tag from silently changing the model. Two systemd units serve/reconcile it.
+It uses neither Docker nor supervisord for inference. Checksum-pinned llama.cpp b13056 CUDA
+12.8 binaries and runtime libraries are installed together and run as unprivileged `tpe-ai`.
+The native archive requires Ubuntu 24.04; unsupported guests fail before provisioning.
+Helpers and the nine-shard manifest come from the exact clean stack checkout. The selected
+DeepSeek V4.1 Flash UD-Q4_K_XL model is pinned to an immutable publisher revision and each
+shard's byte length/SHA-256. Alias `tpe-code:latest` and port 11434 are retained, at 65,536
+context tokens and one slot. No inference cloud fallback is configured.
 
-Postchecks exercise a real generation and require GPU residency, inspect the effective sshd
-policy and reject every public/wildcard/unexpected TCP listener. A unit being active is not
+`tpe-ai-model.service` completes downloads and verifies all shards before
+`tpe-ai-llama.service` starts. Interrupted downloads resume; corrupt shards fail closed.
+Both units recheck Headscale identity/interface at startup. On a configuration change,
+inference stops before reconciliation. Private inventory survives a subsequent model failure.
+Before weights download, the role checks the actual CUDA runtime sees all four GPUs.
+It checks gateway TCP reachability, effective SSH policy and listeners before runtime setup.
+
+Postchecks require a completed structured tool call and tool-result round trip, GPU layer
+offload evidence from the current service invocation, and the private listener policy. A unit being active is not
 sufficient. Private monitoring credentials remain SOPS-backed and hidden from Ansible diffs.
 
 ## Komodo and private DNS
@@ -125,7 +134,7 @@ Technitium records:
 |---|---|---|
 | ai.tpe | 100.64.0.2 | WebUI through existing private nginx |
 | ai-api.tpe | 100.64.0.2 | Authenticated API through existing private nginx |
-| tpe-ai-worker-1.tpe | Assigned worker VPN IP | Optional administration label; stack uses the pinned IP |
+| tpe-ai-worker-h200.tpe | Assigned worker VPN IP | Optional administration label; stack uses the pinned IP |
 
 Enable `custom_nginx_ai_enabled: true` for the compute host through its existing playbook.
 Its TLS certificate must explicitly cover `ai.tpe` and `ai-api.tpe`; wildcard `*.tpe` is not
@@ -141,7 +150,7 @@ can take 11435. A locally modified copy is refused for review; no unknown vhost 
 Record date, instance ID, source commits and outputs without secrets:
 
 1. Positive private SSH/gateway/WebUI generation, verified host key and GPU residency.
-2. Negative unauthorized-peer SSH, raw Ollama and worker-to-database/Komodo tests.
+2. Negative unauthorized-peer SSH, raw inference and worker-to-database/Komodo tests.
 3. Negative external tests against **only assigned** public mappings, including IPv6 if assigned.
    A shared Vast host has other tenants; never treat a whole-host scan as this rental's audit.
    The stack's `scripts/check-public-ports.py` requires a reachable same-family positive

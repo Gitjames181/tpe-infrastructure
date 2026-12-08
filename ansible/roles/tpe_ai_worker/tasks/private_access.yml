@@ -87,7 +87,7 @@
     dest: /etc/ssh/authorized_keys/root
     mode: '0600'
 
-- name: Install the forwarding-only key constrained to the gateway and Ollama
+- name: Install the forwarding-only key constrained to the gateway and loopback inference
   ansible.builtin.copy:
     content: 'restrict,port-forwarding,from="{{ _ai_gateway_ip }}",permitopen="127.0.0.1:11434" {{ tpe_ai_tunnel_public_key | trim }}'
     dest: /etc/ssh/authorized_keys/tpe-ai-tunnel
@@ -127,6 +127,16 @@
   check_mode: false
 
 - ansible.builtin.import_tasks: acl.yml
+
+- name: Prove the gateway TCP data path after the Headscale policy is active
+  # Discovery pongs do not prove that TCP crosses the WireGuard data path.
+  ansible.builtin.wait_for:
+    host: "{{ vpn_ip }}"
+    port: 22
+    connect_timeout: 5
+    timeout: 60
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  when: not ansible_check_mode
 
 - name: Create SSH boot-order override directory
   ansible.builtin.file:
@@ -197,6 +207,38 @@
     name: "{{ item }}.service"
     state: stopped
     enabled: false
-    masked: true
   loop: "{{ tpe_ai_legacy_services }}"
   when: (item + '.service') in ansible_facts.services
+
+- name: Inspect local legacy unit files before masking them
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item }}.service"
+    follow: false
+  loop: "{{ tpe_ai_legacy_services }}"
+  register: _ai_legacy_unit_files
+
+- name: Preserve local legacy unit definitions for deliberate console recovery
+  ansible.builtin.copy:
+    src: "{{ item.stat.path }}"
+    dest: "{{ item.stat.path }}.tpe-ai-disabled"
+    remote_src: true
+    mode: '0600'
+  loop: "{{ _ai_legacy_unit_files.results }}"
+  when: item.stat.isreg | default(false)
+  diff: false
+
+- name: Remove archived local definitions so systemd can mask their names
+  ansible.builtin.file:
+    path: "{{ item.stat.path }}"
+    state: absent
+  loop: "{{ _ai_legacy_unit_files.results }}"
+  when: item.stat.isreg | default(false)
+  diff: false
+
+- name: Mask legacy applications and container daemons across reboots
+  ansible.builtin.systemd:
+    name: "{{ item }}.service"
+    masked: true
+    daemon_reload: true
+  loop: "{{ tpe_ai_legacy_services }}"
+  when: item == 'tpe-ai-ollama' or (item + '.service') in ansible_facts.services
