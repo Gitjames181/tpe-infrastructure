@@ -9,7 +9,9 @@ that run broke without it.
 `~/.ssh/id_ed25519_tpe`, and a shell on the controller.
 
 **Goal:** fresh worker enrolled on Headscale, Komodo stack pointed at it,
-real Qwen generation flowing through `ai.tpe` end-to-end. Time budget: ~25 min.
+real DeepSeek V4.1 Flash generation flowing through `ai.tpe` end-to-end.
+Time budget: ~25 min (plus the first-pull ~501 GB GGUF download — budget an
+hour on a shared uplink).
 
 ---
 
@@ -32,13 +34,15 @@ vastai show instance <ID> --raw | python3 -c 'import json,sys; d=json.load(sys.s
 Gates:
 
 - `is_bid: false` — bid rentals get preempted mid-session, stack dies silently
-- `gpu_frac: 1.0` — shared GPU VRAM will OOM the 30B model
+- `gpu_frac: 1.0` — shared VRAM will OOM the 501 GB DeepSeek GGUF
+- Total VRAM across all GPUs must clear ~560 GB (DeepSeek V4.1 Flash
+  UD-Q4_K_XL = 501 GB weights + KV cache + headroom). Current target rental:
+  4× H200 141 GB. A single 24 GB 3090 cannot host this model — reject.
 - `os_version: "22.04"` — role `preflight` asserts 22.04 or 24.04
 - `cur_state: "running"` and `intended_status: "running"` — if you stopped it,
   the stop may not have propagated yet; API is authoritative, UI lags
-- Price displayed on the Vast UI while **stopped** is storage-only
-  (`$0.014/hr`); the running rate is `dph_total` (`$0.39/hr` is typical for a
-  3090)
+- Price displayed on the Vast UI while **stopped** is storage-only; the
+  running rate is `dph_total` (4× H200 rentals typically run ~$6–10/hr)
 
 ---
 
@@ -122,10 +126,11 @@ tpe_ai_worker:
   vast_instance_id: "<ID>"
   vast_host_id:     "<host_id>"
   vast_machine_id:  "<machine_id>"
-  gpu_model:        "RTX 3090"
-  vram_gb:          24
+  gpu_model:        "H200"
+  gpu_count:        4
+  vram_gb:          564            # 4 × 141 GB
   max_cuda_version: "<cuda_max_good>"
-  max_context_tokens: 65536
+  max_context_tokens: 1048576      # native DeepSeek V4.1 Flash ceiling
   image_expected:   "docker.io/vastai/kvm:cuda-12.9.1-auto"
 ```
 
@@ -364,7 +369,9 @@ ssh root@100.64.0.2 'API_KEY=$(sudo awk -F= "/^TPE_AI_API_KEY=/{print \$2}" /opt
 # e) GPU residency (model loaded in VRAM, not CPU-swapped)
 ssh -i ~/.ssh/id_ed25519_tpe root@100.64.0.<N> \
   'curl -sS http://127.0.0.1:11434/api/ps | python3 -m json.tool; nvidia-smi --query-gpu=memory.used --format=csv,noheader'
-# memory.used should be ~18 GiB after the chat call above
+# memory.used summed across the 4 H200s should be ~501 GiB after the chat
+# call above (DeepSeek V4.1 Flash UD-Q4_K_XL). Each H200 typically lands
+# around ~125 GiB when Ollama splits the layers evenly.
 ```
 
 If (d) succeeds, open `https://ai.tpe` in a browser and send a message —
@@ -464,7 +471,7 @@ Look up by **symptom** — in each row, the "cause" column is what the symptom
 | All three containers `healthy`; WebUI chat returns "Could not connect to server"; `docker exec webui curl http://tpe-ai-api:8080/v1/models` → "Connection refused" | Gateway's netns orphaned from tunnel's (see Appendix B). `network_mode: service:tunnel` + `depends_on.restart: true` does not follow a container's self-restart via `restart: unless-stopped` — only explicit `docker compose restart tunnel`. | `cd /opt/stacks/tpe-ai && docker compose -p ai-stack up -d --force-recreate --no-deps gateway`. Verify with: `diff <(readlink /proc/$(docker inspect --format '{{.State.Pid}}' ai-stack-tunnel-1)/ns/net) <(readlink /proc/$(docker inspect --format '{{.State.Pid}}' ai-stack-gateway-1)/ns/net)` — empty output means fixed. |
 | Gateway healthcheck passes but external requests RST | Same as above — healthcheck runs `wget http://127.0.0.1:8080/healthz` which loops back inside gateway's orphaned netns | Same fix |
 | WebUI's own `/ollama/api/version` returns 200 but chat still fails | 200 is WebUI returning its own stub endpoint, NOT a call to the upstream gateway. Don't use this as a health signal. | Only `/v1/chat/completions` through `tpe-ai-api:8080` proves the chain |
-| `nvidia-smi` shows 0 MiB VRAM used and `/api/ps` returns `"models": []` right after bootstrap | Ollama's `keep_alive` evicted the model after 5 minutes idle | Issue one chat completion; Ollama reloads automatically in ~3 s. `size_vram` rises to ~19 GiB when hot. |
+| `nvidia-smi` shows 0 MiB VRAM used and `/api/ps` returns `"models": []` right after bootstrap | Ollama's `keep_alive` evicted the model after 5 minutes idle | Issue one chat completion; Ollama reloads automatically (first reload from NVMe is ~15–40 s for the 501 GB GGUF). `size_vram` rises to ~501 GiB when hot. |
 | `ai.tpe` returns 502 Bad Gateway but `ai-api.tpe` returns 200 (or vice-versa) | nginx vhost config on rmt1 points at wrong upstream IP. Stack bridge IP changed after `docker compose down`/`up` cycles and nginx wasn't reloaded. | On rmt1: `ansible-playbook -i inventory/hosts.yml playbooks/tpe-px1-rmt1.yml --tags=custom_nginx --diff`. Or: `docker inspect ai-stack-ollama-webui-1 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'` to find the actual upstream, then reload nginx |
 | ai-stack logs show `connection reset by peer` from WebUI to gateway | Usually netns orphan (first row). Confirm with netns diff before touching anything else. | |
 
