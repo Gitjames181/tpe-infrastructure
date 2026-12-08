@@ -1,7 +1,7 @@
 ---
 - name: Install native inference prerequisites
   ansible.builtin.apt:
-    name: [python3, zstd, ca-certificates]
+    name: [python3, curl, ca-certificates, libgomp1, libssl3t64]
     state: present
 
 - name: Ensure the GPU device groups exist
@@ -32,70 +32,102 @@
     - {path: /etc/tpe-ai, owner: root}
     - {path: /var/lib/tpe-ai, owner: tpe-ai}
     - {path: /var/lib/tpe-ai/models, owner: tpe-ai}
-    - {path: '/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}', owner: root}
+    - {path: '/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}', owner: root}
 
-- name: Download the versioned official Ollama archive with a verified SHA-256
+- name: Download the pinned llama.cpp CUDA binary and runtime libraries
   ansible.builtin.get_url:
-    url: "https://github.com/ollama/ollama/releases/download/v{{ tpe_ai_ollama_version }}/{{ tpe_ai_ollama_archives[ansible_architecture].name }}"
-    dest: "/var/cache/tpe-ai-ollama-{{ tpe_ai_ollama_version }}-{{ ansible_architecture }}.tar.zst"
-    checksum: "sha256:{{ tpe_ai_ollama_archives[ansible_architecture].sha256 }}"
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/{{ tpe_ai_llama_version }}/{{ item.name }}"
+    dest: "/var/cache/{{ item.name }}"
+    checksum: "sha256:{{ item.sha256 }}"
     mode: '0644'
+  loop: "{{ tpe_ai_llama_archives[ansible_architecture] }}"
 
-- name: Extract the pinned runtime into its own version directory
+- name: Extract both archives beside the server for its ORIGIN library search path
   ansible.builtin.unarchive:
-    src: "/var/cache/tpe-ai-ollama-{{ tpe_ai_ollama_version }}-{{ ansible_architecture }}.tar.zst"
-    dest: "/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}"
+    src: "/var/cache/{{ item.name }}"
+    dest: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}"
     remote_src: true
-    creates: "/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}/bin/ollama"
+    extra_opts: [--strip-components=1]
+    creates: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}/{{ item.creates }}"
+  loop: "{{ tpe_ai_llama_archives[ansible_architecture] }}"
+  notify: Reconcile AI runtime
+  when: not ansible_check_mode
 
 - name: Select the reviewed runtime
   ansible.builtin.file:
-    src: "/opt/tpe-ai/ollama/{{ tpe_ai_ollama_version }}"
-    dest: /opt/tpe-ai/ollama/current
+    src: "/opt/tpe-ai/llama/{{ tpe_ai_llama_version }}"
+    dest: /opt/tpe-ai/llama/current
     state: link
-  notify:
-    - Restart AI model service
-    - Reconcile AI model
+  notify: Reconcile AI runtime
+  when: not ansible_check_mode
 
-- name: Copy runtime helpers from the verified local stack checkout
+- name: Confirm the selected binary can use CUDA before downloading any model weights
+  ansible.builtin.command:
+    argv: [/opt/tpe-ai/llama/current/llama-server, --list-devices]
+  environment:
+    CUDA_VISIBLE_DEVICES: '0,1,2,3'
+  become_user: tpe-ai
+  changed_when: false
+  register: _ai_cuda_devices
+  when: not ansible_check_mode
+
+- name: Require four usable CUDA devices from the pinned runtime
+  ansible.builtin.assert:
+    that:
+      - "'CUDA0:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
+      - "'CUDA1:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
+      - "'CUDA2:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
+      - "'CUDA3:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
+    fail_msg: The pinned CUDA runtime cannot use all four GPUs; repair the guest driver before downloading the model.
+  when: not ansible_check_mode
+
+- name: Copy runtime helpers and immutable model manifest from the verified stack checkout
   ansible.builtin.copy:
     src: "{{ tpe_ai_stack_source_dir }}/worker/{{ item }}"
     dest: "/opt/tpe-ai/{{ item }}"
     owner: root
     group: root
     mode: '0644'
-  loop: [config.py, bootstrap.py, serve.py]
-  notify:
-    - Restart AI model service
-    - Reconcile AI model
+  loop: [config.py, bootstrap.py, serve.py, acceptance.py, model-manifest.json]
+  notify: Reconcile AI runtime
 
 - name: Write validated model configuration
   ansible.builtin.copy:
-    content: "{{ {'source_model': tpe_ai_source_model, 'model_alias': 'tpe-code:latest', 'context_length': tpe_ai_context_length | int, 'expected_digest': tpe_ai_expected_digest} | to_nice_json }}\n"
+    content: "{{ {'source_model': tpe_ai_source_model, 'model_alias': 'tpe-code:latest', 'context_length': tpe_ai_context_length | int} | to_nice_json }}\n"
     dest: /etc/tpe-ai/worker.json
+    owner: root
+    group: root
     mode: '0644'
-  notify:
-    - Restart AI model service
-    - Reconcile AI model
+  notify: Reconcile AI runtime
 
 - name: Install native inference units
   ansible.builtin.template:
     src: "{{ item }}.service.j2"
     dest: "/etc/systemd/system/{{ item }}.service"
     mode: '0644'
-  loop: [tpe-ai-ollama, tpe-ai-model]
-  notify:
-    - Restart AI model service
-    - Reconcile AI model
+  loop: [tpe-ai-model, tpe-ai-llama]
+  notify: Reconcile AI runtime
 
-- name: Apply the native service configuration
+- name: Apply the native service configuration in download-before-serve order
   ansible.builtin.meta: flush_handlers
 
-- name: Keep inference and model reconciliation enabled
+- name: Keep verified model preparation and inference enabled
   ansible.builtin.systemd:
     name: "{{ item }}"
     state: started
     enabled: true
     daemon_reload: true
-  loop: [tpe-ai-ollama, tpe-ai-model]
+  loop: [tpe-ai-model, tpe-ai-llama]
+  when: not ansible_check_mode
+
+- name: Wait for the model to finish loading on the private loopback listener
+  ansible.builtin.uri:
+    url: http://127.0.0.1:11434/health
+    status_code: 200
+    return_content: true
+    timeout: 10
+  register: _ai_llama_health
+  retries: 180
+  delay: 10
+  until: _ai_llama_health.status | default(0) == 200 and _ai_llama_health.json.status | default('') == 'ok'
   when: not ansible_check_mode

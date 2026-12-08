@@ -3,3 +3,5 @@
 timezone: "UTC"
 swap_size_mb: 2048
 apt_mirror: ""
+# Dedicated GPU workers separate OS/driver maintenance from model provisioning.
+common_upgrade_packages: true

@@ -1,0 +1,19 @@
+---
+# A failed/corrupt/unfinished download must leave inference stopped.
+- name: Stop inference while reconciling its model and runtime
+  ansible.builtin.systemd:
+    name: tpe-ai-llama
+    state: stopped
+    daemon_reload: true
+
+- name: Verify or resume all immutable model shards before starting the server
+  ansible.builtin.systemd:
+    name: tpe-ai-model
+    state: restarted
+    enabled: true
+
+- name: Start the reviewed native inference service
+  ansible.builtin.systemd:
+    name: tpe-ai-llama
+    state: started
+    enabled: true

@@ -10,25 +10,21 @@ tpe_ai_admin_authorized_keys: "{{ [lookup('ansible.builtin.file', tpe_ai_admin_p
 tpe_ai_tunnel_public_key: ""
 tpe_ai_admin_vpn_ips: []
 tpe_ai_stack_source_dir: "{{ playbook_dir }}/../../../tpe-ai-stack"
-# Reviewed tpe-ai-stack runtime; the playbook rejects a dirty/wrong checkout.
-tpe_ai_stack_revision: "ff8196c19a73674150725110370d755323f1dc0c"
+# Published paired recovery runtime; preflight requires this exact clean checkout.
+tpe_ai_stack_revision: "1cddd9b2c8a5f65802bef0cdebe6efb033395398"
 tpe_ai_source_model: hf.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q4_K_XL
-# Conservative deployed context on the 4xH200 141 GB build; native is 1 048 576.
 tpe_ai_context_length: 65536
-tpe_ai_expected_digest: ""
-# 0.40.21 is the first Ollama release whose llama.cpp (b12973) carries the
-# deepseek_v41 architecture merged in PR #32960 (2026-11-25).
-tpe_ai_ollama_version: "0.40.21"
-# Tailscale client version. Must match the fleet version so Headscale 0.23.0's
-# netmap format is understood; newer clients (1.100+) silently fail WireGuard
-# handshake against this controller. Dpkg-held after install.
-tpe_ai_tailscale_version: "1.98.9"
-tpe_ai_ollama_archives:
+# Official release binaries are built on Ubuntu 24.04; no implicit OS/driver upgrade.
+tpe_ai_llama_version: b13056
+tpe_ai_llama_archives:
   x86_64:
-    name: ollama-linux-amd64.tar.zst
-    sha256: cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b
-  aarch64:
-    name: ollama-linux-arm64.tar.zst
-    sha256: 3c1ea88ea926ff2996ded5d2062a4fca3cccde198b2b3997603b10d121a8be67
+    - name: llama-b13056-bin-ubuntu-cuda-12.8-x64.tar.gz
+      sha256: aded859cd02d2a5d3f3b55373087c2176ba2ae7ec9c2a6dec35d23d64943cd51
+      creates: llama-server
+    - name: cudart-llama-b13056-bin-ubuntu-cuda-12.8-x64.tar.gz
+      sha256: 9288e401a94b025bf1d4e3b7deb97d64b0f3c4d142fd5f9068511c77e44bff6a
+      creates: libcudart.so.12
+# Retain the fleet's tested client/Headscale pairing during this runtime recovery.
+tpe_ai_tailscale_version: "1.98.9"
 tpe_ai_inventory_output: "{{ playbook_dir }}/../../.local/{{ inventory_hostname }}-private.yml"
-tpe_ai_legacy_services: [jupyter, jupyter-lab, jupyter-notebook, nginx, apache2, supervisor, ollama, docker, containerd]
+tpe_ai_legacy_services: [jupyter, jupyter-lab, jupyter-notebook, nginx, apache2, supervisor, ollama, tpe-ai-ollama, docker, containerd]

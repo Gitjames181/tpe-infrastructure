@@ -15,6 +15,8 @@
 - name: Apply the fleet base configuration
   ansible.builtin.include_role:
     name: common
+  vars:
+    common_upgrade_packages: false
 
 - name: Establish proven VPN-independent DNS before enrollment
   ansible.builtin.include_role:
@@ -41,8 +43,6 @@
   ansible.builtin.include_role:
     name: crowdsec
 
-- ansible.builtin.import_tasks: runtime.yml
-
 - name: Apply fleet monitoring over the VPN
   ansible.builtin.include_role:
     name: netdata
@@ -54,6 +54,24 @@
 - name: Apply pending service configuration
   ansible.builtin.meta: flush_handlers
 
-- ansible.builtin.import_tasks: verify.yml
-
 - ansible.builtin.import_tasks: gateway_firewall.yml
+
+- name: Recheck private TCP reachability after firewall and SSH lockdown
+  ansible.builtin.wait_for:
+    host: "{{ vpn_ip }}"
+    port: 22
+    connect_timeout: 5
+    timeout: 60
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  when: not ansible_check_mode
+
+- name: Prove the enrolled Headscale identity before downloading or starting inference
+  ansible.builtin.command: /usr/local/sbin/tpe-ai-wait-vpn
+  changed_when: false
+  when: not ansible_check_mode
+
+- ansible.builtin.import_tasks: network_verify.yml
+
+- ansible.builtin.import_tasks: runtime.yml
+
+- ansible.builtin.import_tasks: verify.yml

@@ -7,9 +7,8 @@
       - tpe_ai_stack_revision is match('^[0-9a-f]{40}$')
       - tpe_ai_source_model == 'hf.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q4_K_XL'
       - tpe_ai_context_length | int >= 2048
-      - tpe_ai_context_length | int <= 1048576
-      - tpe_ai_expected_digest == '' or tpe_ai_expected_digest is match('^(sha256:)?[a-f0-9]{64}$')
-      - tpe_ai_ollama_version == '0.40.21'
+      - tpe_ai_context_length | int <= 65536
+      - tpe_ai_llama_version == 'b13056'
       - tpe_ai_tunnel_public_key | tpe_ssh_public_key
       - tpe_ai_admin_authorized_keys | length > 0
       - tpe_ai_admin_authorized_keys | map('tpe_ssh_public_key') | min
@@ -72,17 +71,24 @@
   ansible.builtin.assert:
     that:
       - ansible_distribution == 'Ubuntu'
-      - ansible_distribution_version in ['22.04', '24.04']
+      - ansible_distribution_version == '24.04'
       - ansible_virtualization_type in ['kvm', 'qemu']
       - _ai_pid1.stdout | trim == 'systemd'
       - _ai_tun.stat.ischr | default(false)
-      - ansible_architecture in tpe_ai_ollama_archives
+      - ansible_architecture in tpe_ai_llama_archives
       - _ai_gpu.rc == 0
       - _ai_gpu.stdout | length > 0
     fail_msg: >-
       This playbook manages the Ubuntu guest of the Vast KVM rental, not its outer
       container or a Jupyter container. Verify the guest endpoint, GPU passthrough,
       NVIDIA driver and /dev/net/tun first. No public-SSH fallback is installed.
+
+- name: Check model capacity before enrollment or other host changes
+  ansible.builtin.command:
+    argv: [python3, -c, "{{ lookup('ansible.builtin.file', role_path + '/files/check_capacity.py') }}"]
+    stdin: "{{ {'gpu_csv': _ai_gpu.stdout, 'ram_mib': ansible_memtotal_mb | int, 'cpus': ansible_processor_vcpus | int} | to_json }}"
+  changed_when: false
+  check_mode: false
 
 - name: Preserve bootstrap endpoint for the closing audit
   ansible.builtin.set_fact:

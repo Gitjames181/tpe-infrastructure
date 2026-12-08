@@ -1,7 +1,9 @@
 [Unit]
-Description=Reconcile and lock the TPE coding model
-After=tpe-ai-ollama.service network-online.target
-Requires=tpe-ai-ollama.service
+Description=Download and verify the pinned TPE GGUF shards
+Requires=tailscaled.service
+After=tailscaled.service network-online.target
+Wants=network-online.target
+Before=tpe-ai-llama.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
@@ -9,8 +11,10 @@ User=tpe-ai
 Group=tpe-ai
 Environment=HOME=/var/lib/tpe-ai
 Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=+/usr/local/sbin/tpe-ai-wait-vpn
 ExecStart=/usr/bin/python3 /opt/tpe-ai/bootstrap.py
-TimeoutStartSec=4500
+# 500.71 GB on a slow link can take hours; interruption remains resumable.
+TimeoutStartSec=24h
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
