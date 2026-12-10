@@ -1,5 +1,5 @@
 ---
-# Vast.ai 8x RTX PRO 6000 S instance provisioning
+# Vast.ai 8x RTX 5090 KVM instance provisioning
 # This is a disposable, swappable worker. Update instance details when rotating.
 
 # VPN IP assigned by Headscale at enrollment (placeholder; updates after enrollment)
@@ -8,28 +8,29 @@ vpn_ip: "100.64.0.11"
 # AI Worker runtime configuration
 tpe_ai_worker:
   # Vast.ai instance metadata (UPDATE THESE WHEN ROTATING INSTANCES)
-  vast_instance_id: "65144759"
-  vast_host_id: "647743"
-  vast_machine_id: "159766"
+  vast_instance_id: "65162211"
+  vast_host_id: "254465"
+  vast_machine_id: "48714"
 
   # GPU specs for validation and monitoring
-  gpu_model: "8x RTX PRO 6000 S"
-  vram_gb: 784
-  max_cuda_version: "13.2"
+  gpu_model: "8x RTX 5090"
+  vram_gb: 256
+  max_cuda_version: "13.4"
 
   # Model serving constraints
   max_context_tokens: 131072
 
-  # Runtime environment — Vast ships this image as a 22.04 KVM guest; the
-  # guest is upgraded in-place to Ubuntu 24.04 after first boot to match the
-  # CUDA 12.8 build host of the pinned llama.cpp runtime.
-  image_expected: "docker.io/vastai/kvm:ubuntu_terminal"
+  # Runtime environment — Vast ships this image as a KVM VM template
+  # (vastai/kvm:latest via template_hash eb81138672b619694cbce2fda9414035);
+  # the guest is upgraded in-place to Ubuntu 24.04 after first boot to match
+  # the CUDA 12.8 build host of the pinned llama.cpp runtime.
+  image_expected: "docker.io/vastai/kvm:latest"
 
-# Hardware profile — this host is 8x RTX PRO 6000 Blackwell 96 GB.
-# 783 GB total VRAM covers ~92% of the 850 GB DeepSeek-V4-Pro-0813 UD-Q4_K_XL
-# weights; the remainder mmap-spills from NVMe into the 1 TB page cache after
-# first warmup. Requires the rtx_pro_6000_x8 profile in the tpe_ai_worker role.
-tpe_ai_hardware_profile: rtx_pro_6000_x8
+# Hardware profile — this host is 8x RTX 5090 Blackwell 32 GB. ~255 GB of
+# combined VRAM holds attention and a slice of FFN experts; the remaining
+# experts live in host RAM once the page cache warms. 1133 GB of host RAM
+# comfortably holds the full 850 GB weight set.
+tpe_ai_hardware_profile: rtx_5090_x8
 
 # Vast's KVM NAT only advertises one DHCP resolver (10.0.2.3), but the fleet's
 # dns_client role requires exactly two proven non-VPN fallbacks before closing

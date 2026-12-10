@@ -133,7 +133,7 @@
 
 - name: Set the expected GPU count per hardware profile
   ansible.builtin.set_fact:
-    _ai_gpu_count: "{{ 8 if tpe_ai_hardware_profile == 'rtx_pro_6000_x8' else 4 }}"
+    _ai_gpu_count: "{{ 8 if tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8'] else 4 }}"
 
 - name: Confirm the selected binary can use CUDA before downloading any model weights
   ansible.builtin.command:
@@ -177,6 +177,11 @@
       model_alias: "DeepSeek-V4-Pro-0813-UD-Q4_K_XL"
       context_length: "{{ tpe_ai_context_length | int }}"
       hardware_profile: rtx_pro_6000_x8
+    _ai_rtx_5090_x8_config:
+      source_model: "{{ tpe_ai_source_model }}"
+      model_alias: "DeepSeek-V4-Pro-0813-UD-Q4_K_XL"
+      context_length: "{{ tpe_ai_context_length | int }}"
+      hardware_profile: rtx_5090_x8
     _ai_hybrid_config:
       source_model: "{{ tpe_ai_source_model }}"
       model_alias: "DeepSeek-V4-Pro-0813-UD-Q4_K_XL"
@@ -190,7 +195,8 @@
     _ai_worker_config: >-
       {{ _ai_hybrid_config if tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
          else (_ai_rtx_pro_6000_x8_config if tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
-               else _ai_h200_config) }}
+               else (_ai_rtx_5090_x8_config if tpe_ai_hardware_profile == 'rtx_5090_x8'
+                     else _ai_h200_config)) }}
   ansible.builtin.copy:
     content: "{{ _ai_worker_config | to_nice_json }}\n"
     dest: /etc/tpe-ai/worker.json

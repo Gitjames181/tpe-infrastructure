@@ -49,14 +49,14 @@
   changed_when: false
   when:
     - not ansible_check_mode
-    - tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+    - tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8']
 
 - name: Parse per-card VRAM usage (MiB) for the rtx_pro_6000_x8 assertions
   ansible.builtin.set_fact:
     _ai_rtx_pro_vram_mib: "{{ _ai_rtx_pro_vram.stdout_lines | map('trim') | map('int') | list }}"
   when:
     - not ansible_check_mode
-    - tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+    - tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8']
 
 - name: Require all eight cards hold meaningful weight residency
   ansible.builtin.assert:
@@ -69,7 +69,7 @@
       mostly-CPU run.
   when:
     - not ansible_check_mode
-    - tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+    - tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8']
 
 - name: Query live GPU residency for the hybrid profile verification
   # The log format for layer placement has shifted across llama.cpp revisions

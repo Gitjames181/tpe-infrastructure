@@ -10,7 +10,7 @@
       - tpe_ai_context_length | int <= 65536
       - tpe_ai_llama_git_sha is match('^[0-9a-f]{40}$')
       - tpe_ai_llama_version is match('^[A-Za-z0-9._-]+$')
-      - tpe_ai_hardware_profile in ['h200', 'hybrid_4x_rtx4090', 'rtx_pro_6000_x8']
+      - tpe_ai_hardware_profile in ['h200', 'hybrid_4x_rtx4090', 'rtx_pro_6000_x8', 'rtx_5090_x8']
       - tpe_ai_hardware_profile != 'hybrid_4x_rtx4090' or tpe_ai_hybrid_n_gpu_layers == 'all' or (tpe_ai_hybrid_n_gpu_layers | int) > 0
       - tpe_ai_hardware_profile != 'hybrid_4x_rtx4090' or tpe_ai_hybrid_load_mode == 'mmap'
       - tpe_ai_hardware_profile != 'hybrid_4x_rtx4090' or tpe_ai_hybrid_lazy_mode in ['on', 'off']
