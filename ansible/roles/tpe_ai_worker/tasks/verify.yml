@@ -40,6 +40,37 @@
     - not ansible_check_mode
     - tpe_ai_hardware_profile == 'h200'
 
+- name: Query live GPU residency for the rtx_pro_6000_x8 profile
+  # The 850 GB model exceeds the 783 GB combined VRAM, so llama.cpp mmap-spills
+  # the overflow from NVMe. Per-card residency should still be substantial
+  # (tens of GB each) once the model is loaded; use nvidia-smi as ground truth.
+  ansible.builtin.command: nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+  register: _ai_rtx_pro_vram
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+
+- name: Parse per-card VRAM usage (MiB) for the rtx_pro_6000_x8 assertions
+  ansible.builtin.set_fact:
+    _ai_rtx_pro_vram_mib: "{{ _ai_rtx_pro_vram.stdout_lines | map('trim') | map('int') | list }}"
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+
+- name: Require all eight cards hold meaningful weight residency
+  ansible.builtin.assert:
+    that:
+      - _ai_rtx_pro_vram_mib | length == 8
+      - (_ai_rtx_pro_vram_mib | min) > 32768
+    fail_msg: >-
+      rtx_pro_6000_x8 expects every card to hold tens of GB of weights after load; at least one
+      card shows <32 GiB VRAM in use ({{ _ai_rtx_pro_vram_mib }} MiB). Refusing a lopsided or
+      mostly-CPU run.
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+
 - name: Query live GPU residency for the hybrid profile verification
   # The log format for layer placement has shifted across llama.cpp revisions
   # (classic "offloaded N/M layers to GPU" banner, PR#30817 lazy-mode "layer N

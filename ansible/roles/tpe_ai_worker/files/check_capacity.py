@@ -62,9 +62,35 @@ def _validate_hybrid_4x_rtx4090(data):
         raise ValueError("Insufficient free space for the model plus 20 GiB working reserve")
 
 
+def _validate_rtx_pro_6000_x8(data):
+    rows = list(csv.reader(data["gpu_csv"].splitlines()))
+    if len(rows) != 8:
+        raise ValueError("The rtx_pro_6000_x8 profile needs exactly eight dedicated GPUs")
+    for row in rows:
+        if "RTX PRO 6000" not in row[0]:
+            raise ValueError("The rtx_pro_6000_x8 profile needs eight RTX PRO 6000 Blackwell GPUs")
+        if float(row[1]) < 95_000:
+            raise ValueError("Each RTX PRO 6000 must expose at least ~95 GB usable VRAM")
+    # 8x ~97.9 GB = ~783 GB total VRAM. The 850 GB model leaves ~67 GB that
+    # mmap-spills to page cache; require at least 512 GiB host RAM to keep
+    # the spilled slice resident plus KV cache and OS overhead.
+    if data["ram_mib"] // 1024 < 512:
+        raise ValueError(
+            "The rtx_pro_6000_x8 profile needs at least 512 GiB host RAM; "
+            "covers mmap-spilled weights plus KV cache and OS overhead"
+        )
+    if data["cpus"] < 32:
+        raise ValueError("Allocate at least 32 vCPUs to keep I/O and eviction fast during warmup")
+    if data["disk_total"] < 1200 * 1024 ** 3:
+        raise ValueError("Allocate at least 1.2 TB model filesystem capacity for the pinned weights")
+    if data["disk_free"] + data["existing_model_bytes"] < MODEL_BYTES + 20 * 1024 ** 3:
+        raise ValueError("Insufficient free space for the model plus 20 GiB working reserve")
+
+
 _VALIDATORS = {
     "h200": _validate_h200,
     "hybrid_4x_rtx4090": _validate_hybrid_4x_rtx4090,
+    "rtx_pro_6000_x8": _validate_rtx_pro_6000_x8,
 }
 
 

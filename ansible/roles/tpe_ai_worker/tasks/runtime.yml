@@ -131,24 +131,28 @@
   notify: Reconcile AI runtime
   when: not ansible_check_mode
 
+- name: Set the expected GPU count per hardware profile
+  ansible.builtin.set_fact:
+    _ai_gpu_count: "{{ 8 if tpe_ai_hardware_profile == 'rtx_pro_6000_x8' else 4 }}"
+
 - name: Confirm the selected binary can use CUDA before downloading any model weights
   ansible.builtin.command:
     argv: [/opt/tpe-ai/llama/current/llama-server, --list-devices]
   environment:
-    CUDA_VISIBLE_DEVICES: '0,1,2,3'
+    CUDA_VISIBLE_DEVICES: "{{ range(0, _ai_gpu_count | int) | map('string') | join(',') }}"
   become_user: tpe-ai
   changed_when: false
   register: _ai_cuda_devices
   when: not ansible_check_mode
 
-- name: Require four usable CUDA devices from the pinned runtime
+- name: Require every GPU in the profile to appear in the pinned runtime
   ansible.builtin.assert:
     that:
-      - "'CUDA0:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
-      - "'CUDA1:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
-      - "'CUDA2:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
-      - "'CUDA3:' in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)"
-    fail_msg: The pinned CUDA runtime cannot use all four GPUs; repair the guest driver before downloading the model.
+      - ('CUDA' ~ item ~ ':') in (_ai_cuda_devices.stdout + _ai_cuda_devices.stderr)
+    fail_msg: >-
+      The pinned CUDA runtime cannot use CUDA{{ item }}; repair the guest driver before downloading
+      the model. Profile {{ tpe_ai_hardware_profile }} requires {{ _ai_gpu_count }} CUDA devices.
+  loop: "{{ range(0, _ai_gpu_count | int) | list }}"
   when: not ansible_check_mode
 
 - name: Copy runtime helpers and immutable model manifest from the verified stack checkout
@@ -168,6 +172,11 @@
       model_alias: "DeepSeek-V4-Pro-0813-UD-Q4_K_XL"
       context_length: "{{ tpe_ai_context_length | int }}"
       hardware_profile: h200
+    _ai_rtx_pro_6000_x8_config:
+      source_model: "{{ tpe_ai_source_model }}"
+      model_alias: "DeepSeek-V4-Pro-0813-UD-Q4_K_XL"
+      context_length: "{{ tpe_ai_context_length | int }}"
+      hardware_profile: rtx_pro_6000_x8
     _ai_hybrid_config:
       source_model: "{{ tpe_ai_source_model }}"
       model_alias: "DeepSeek-V4-Pro-0813-UD-Q4_K_XL"
@@ -178,7 +187,10 @@
         override_tensors: "{{ tpe_ai_hybrid_override_tensors }}"
         load_mode: "{{ tpe_ai_hybrid_load_mode }}"
         lazy_mode: "{{ tpe_ai_hybrid_lazy_mode }}"
-    _ai_worker_config: "{{ _ai_hybrid_config if tpe_ai_hardware_profile == 'hybrid_4x_rtx4090' else _ai_h200_config }}"
+    _ai_worker_config: >-
+      {{ _ai_hybrid_config if tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
+         else (_ai_rtx_pro_6000_x8_config if tpe_ai_hardware_profile == 'rtx_pro_6000_x8'
+               else _ai_h200_config) }}
   ansible.builtin.copy:
     content: "{{ _ai_worker_config | to_nice_json }}\n"
     dest: /etc/tpe-ai/worker.json
