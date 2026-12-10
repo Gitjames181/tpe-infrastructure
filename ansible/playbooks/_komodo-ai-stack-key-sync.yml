@@ -1,0 +1,100 @@
+---
+# Ephemeral: pull Komodo's AI_WORKER_SSH_PRIVATE_KEY_B64, derive the matching
+# public half in-process, and sync .local/ai-worker-vars.yml to that value.
+# Private key never written to disk — stays in Ansible memory, passed via
+# command stdin to ssh-keygen -y which writes only the public half.
+- name: Sync ai-worker tunnel public key to match Komodo's stored private key
+  hosts: localhost
+  gather_facts: false
+  vars:
+    komodo_url: https://komodo.tpe
+    stack_id: 6b05780e90c0d8250253b72e
+    worker_vars_file: ../../.local/ai-worker-vars.yml
+  tasks:
+    - name: Load fleet SOPS secrets
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+      no_log: true
+
+    - name: Fetch current ai-stack config
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/read"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: GetStack
+          params:
+            stack: "{{ stack_id }}"
+        body_format: json
+        validate_certs: false
+        return_content: true
+      register: _stack
+      no_log: true
+
+    - name: Extract AI_WORKER_SSH_PRIVATE_KEY_B64 from env
+      ansible.builtin.set_fact:
+        _priv_b64: "{{ _stack.json.config.environment | regex_search('(?m)^AI_WORKER_SSH_PRIVATE_KEY_B64=(.+)$', '\\1') | first }}"
+      no_log: true
+
+    - name: Derive public key from the private key (private stays in stdin, never on disk)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - -c
+          - |
+            import sys
+            from cryptography.hazmat.primitives import serialization
+            key = serialization.load_ssh_private_key(sys.stdin.buffer.read(), password=None)
+            sys.stdout.buffer.write(
+                key.public_key().public_bytes(
+                    encoding=serialization.Encoding.OpenSSH,
+                    format=serialization.PublicFormat.OpenSSH,
+                )
+            )
+        stdin: "{{ _priv_b64 | b64decode }}"
+      register: _derived_pub
+      changed_when: false
+      no_log: true
+
+    - name: Read current tpe_ai_tunnel_public_key from worker vars
+      ansible.builtin.slurp:
+        src: "{{ worker_vars_file }}"
+      register: _worker_vars_raw
+
+    - name: Extract the installed public-key line
+      ansible.builtin.set_fact:
+        _installed_pub: "{{ _worker_vars_raw.content | b64decode | regex_search('(?m)^tpe_ai_tunnel_public_key:\\s*(.+)$', '\\1') | first | trim }}"
+
+    - name: Compare installed vs derived (bytes only, comments ignored)
+      ansible.builtin.set_fact:
+        _installed_bytes: "{{ _installed_pub.split()[1] }}"
+        _derived_bytes: "{{ _derived_pub.stdout.split()[1] }}"
+
+    - name: Show drift verdict
+      ansible.builtin.debug:
+        msg:
+          - "Installed on worker (from vars file): {{ _installed_pub | truncate(60) }}"
+          - "Derived from Komodo private key:      ssh-ed25519 {{ _derived_bytes }} <komodo-managed>"
+          - "Keys match: {{ _installed_bytes == _derived_bytes }}"
+
+    - name: Rewrite tpe_ai_tunnel_public_key in ai-worker-vars.yml if drift
+      ansible.builtin.lineinfile:
+        path: "{{ worker_vars_file }}"
+        regexp: '^tpe_ai_tunnel_public_key:'
+        line: "tpe_ai_tunnel_public_key: ssh-ed25519 {{ _derived_bytes }} komodo-ai-stack-managed-{{ ansible_date_time.date | default('synced') }}"
+      when: _installed_bytes != _derived_bytes
+      register: _vars_rewrite
+
+    - name: Report next step
+      ansible.builtin.debug:
+        msg:
+          - "ai-worker-vars.yml updated: {{ _vars_rewrite.changed | default(false) }}"
+          - "Re-run the ai-worker playbook to reinstall tpe-ai-tunnel's authorized_keys on 100.64.0.12:"
+          - "  SOPS_AGE_KEY_FILE=~/.age/tpe.key \\"
+          - "  ansible-playbook playbooks/tpe-ai-worker.yml \\"
+          - "    -i inventory/hosts.yml -i ../.local/tpe-ai-worker-private.yml \\"
+          - "    -e @../.local/ai-worker-vars.yml --limit tpe-ai-worker"

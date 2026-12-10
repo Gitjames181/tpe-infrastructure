@@ -94,9 +94,9 @@ The VM uses `common`, the dedicated UFW profile, fail2ban, CrowdSec, Netdata and
 It uses neither Docker nor supervisord for inference. Checksum-pinned llama.cpp b13056 CUDA
 12.8 binaries and runtime libraries are installed together and run as unprivileged `tpe-ai`.
 The native archive requires Ubuntu 24.04; unsupported guests fail before provisioning.
-Helpers and the nine-shard manifest come from the exact clean stack checkout. The selected
-DeepSeek V4.1 Flash UD-Q4_K_XL model is pinned to an immutable publisher revision and each
-shard's byte length/SHA-256. Alias `tpe-code:latest` and port 11434 are retained, at 65,536
+Helpers and the twenty-shard manifest come from the exact clean stack checkout. The selected
+DeepSeek V4-Pro UD-Q4_K_XL model is pinned to an immutable publisher revision and each
+shard's byte length/SHA-256. Alias `DeepSeek-V4-Pro-0813-UD-Q4_K_XL` and port 11434 are retained, at 65,536
 context tokens and one slot. No inference cloud fallback is configured.
 
 `tpe-ai-model.service` completes downloads and verifies all shards before
@@ -259,7 +259,7 @@ pass against the actual rental. Run after the playbook's `verify.yml` postchecks
    ```sh
    curl -sS https://ai-api.tpe/v1/chat/completions \
        -H "Authorization: Bearer $TPE_AI_API_KEY" -H 'Content-Type: application/json' \
-       --data '{"model":"tpe-code:latest","messages":[{"role":"user","content":"write a one-line haiku about tests."}],"max_tokens":128,"temperature":0}'
+       --data '{"model":"DeepSeek-V4-Pro-0813-UD-Q4_K_XL","messages":[{"role":"user","content":"write a one-line haiku about tests."}],"max_tokens":128,"temperature":0}'
    ```
    Repeat with a longer prompt (≈1 500 tokens) and record `timings.prompt_per_second` and
    `timings.predicted_per_second` from each response.
@@ -274,7 +274,7 @@ pass against the actual rental. Run after the playbook's `verify.yml` postchecks
    fixture=$(mktemp -d)
    trap 'rm -rf "$fixture"' EXIT
    cat >"$fixture/prompt.json" <<'JSON'
-   {"model":"tpe-code:latest","max_tokens":1024,"temperature":0,
+   {"model":"DeepSeek-V4-Pro-0813-UD-Q4_K_XL","max_tokens":1024,"temperature":0,
     "messages":[{"role":"user","content":
      "Write Python 3 for /tmp/fixture/is_even.py exporting def is_even(n: int) -> bool. Also write /tmp/fixture/test_is_even.py as pytest asserting is_even(0) is True, is_even(1) is False, is_even(-4) is True. Reply ONLY with a fenced ```json block containing {\"files\":{\"is_even.py\":\"...\",\"test_is_even.py\":\"...\"}}."}]}
    JSON

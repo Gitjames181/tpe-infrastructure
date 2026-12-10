@@ -40,35 +40,51 @@
     - not ansible_check_mode
     - tpe_ai_hardware_profile == 'h200'
 
-- name: Require positive GPU layer placement on the hybrid profile; refuse silent CPU-only run
+- name: Query live GPU residency for the hybrid profile verification
+  # The log format for layer placement has shifted across llama.cpp revisions
+  # (classic "offloaded N/M layers to GPU" banner, PR#30817 lazy-mode "layer N
+  # is assigned to device CUDAX", etc). VRAM residency from nvidia-smi is the
+  # ground truth and does not depend on which log format the build emits.
+  ansible.builtin.command: nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+  register: _ai_hybrid_vram
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
+
+- name: Parse per-card VRAM usage (MiB) for the hybrid residency assertions
+  ansible.builtin.set_fact:
+    _ai_hybrid_vram_mib: "{{ _ai_hybrid_vram.stdout_lines | map('trim') | map('int') | list }}"
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
+
+- name: Require positive GPU residency on the hybrid profile; refuse silent CPU-only run
   ansible.builtin.assert:
     that:
-      - _ai_offloads | length > 0
-      - _ai_offloads[-1][0] | int > 0
-      - _ai_offloads[-1][1] | int > 0
+      - _ai_hybrid_vram_mib | length > 0
+      - (_ai_hybrid_vram_mib | max) > 512
     fail_msg: >-
       hybrid_4x_rtx4090 profile intentionally pins Engram and MoE experts to CPU/NVMe, but
-      at least one layer must be placed on the GPUs. A zero-GPU run is rejected to prevent
+      at least one layer must be placed on the GPUs. No CUDA device shows meaningful VRAM
+      use ({{ _ai_hybrid_vram_mib }} MiB), so a zero-GPU run is rejected to prevent
       accidental CPU-only operation.
   when:
     - not ansible_check_mode
     - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
 
-- name: Record the per-override tensor placement reported by the runtime
-  ansible.builtin.set_fact:
-    _ai_override_hits: "{{ _ai_runtime_log.stdout | regex_findall('tensor .+ buffer type overriden to (CPU|CUDA[0-9]+)') }}"
-  when:
-    - not ansible_check_mode
-    - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'
-
-- name: Require at least one CPU tensor override took effect on the hybrid profile
+- name: Require the CPU/NVMe override actually took effect (no card saturated with experts)
+  # DeepSeek V4.1 Flash Q4_K_XL MoE experts weigh roughly 300 GB. If the regex
+  # override had failed and experts landed on GPU, each 24 GB RTX 4090 would be
+  # pinned near full. Capping per-card use at 20 GiB (≈20480 MiB) catches the
+  # silent "override regex didn't match" regression without relying on log text.
   ansible.builtin.assert:
     that:
-      - _ai_override_hits | length > 0
-      - "'CPU' in _ai_override_hits"
+      - (_ai_hybrid_vram_mib | max) < 20480
     fail_msg: >-
       hybrid_4x_rtx4090 expected the reviewed override-tensor regex to redirect the Engram
-      and MoE expert tensors to CPU, but the runtime log shows no such redirection.
+      and MoE expert tensors to CPU, but at least one CUDA device shows >20 GiB VRAM
+      ({{ _ai_hybrid_vram_mib }} MiB), consistent with experts landing on GPU.
   when:
     - not ansible_check_mode
     - tpe_ai_hardware_profile == 'hybrid_4x_rtx4090'

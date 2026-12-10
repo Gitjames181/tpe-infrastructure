@@ -1,0 +1,16 @@
+---
+# Ephemeral: reinstall tpe-ai-tunnel's authorized_keys on the worker to match
+# whatever tpe_ai_tunnel_public_key is now set to in ai-worker-vars.yml.
+- name: Reinstall tpe-ai-tunnel authorized_keys on the worker
+  hosts: tpe-ai-worker
+  gather_facts: false
+  vars:
+    tpe_ai_gateway_vpn_ip: 100.64.0.2
+  tasks:
+    - name: Install the forwarding-only key constrained to the gateway and loopback inference
+      ansible.builtin.copy:
+        content: 'restrict,port-forwarding,from="{{ tpe_ai_gateway_vpn_ip }}",permitopen="127.0.0.1:11434" {{ tpe_ai_tunnel_public_key | trim }}'
+        dest: /etc/ssh/authorized_keys/tpe-ai-tunnel
+        owner: root
+        group: root
+        mode: '0644'

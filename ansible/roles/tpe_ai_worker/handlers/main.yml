@@ -1,10 +1,18 @@
 ---
 - name: Restart private AI SSH
+  # Reload systemd so new drop-ins (ssh.socket ListenStream pin, ssh.service
+  # VPN wait) are picked up, then cycle the socket first so the new bind takes
+  # effect, then the service so sshd re-reads its config. On 24.04 the socket
+  # owns the listener; on 22.04 the service does — handling both covers it.
   ansible.builtin.systemd:
-    name: ssh
+    name: "{{ item }}"
     state: restarted
     enabled: true
     daemon_reload: true
+  loop:
+    - ssh.socket
+    - ssh
+  failed_when: false
   when: not ansible_check_mode
 
 - name: Reconcile AI runtime

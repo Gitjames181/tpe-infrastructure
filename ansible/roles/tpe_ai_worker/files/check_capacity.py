@@ -4,8 +4,8 @@
 The role hands this script a JSON payload describing the guest's detected
 GPU, RAM, CPU and hardware_profile. For the h200 profile this matches the
 original reviewed recovery; the hybrid_4x_rtx4090 profile adds a second
-budget sized against actual non-Engram weights plus KV cache and leaves
-Engram on NVMe by design.
+budget sized against actual non-expert weights plus KV cache and leaves
+FFN experts on NVMe by design.
 """
 import csv
 import json
@@ -13,12 +13,14 @@ import shutil
 import sys
 from pathlib import Path
 
-MODEL_BYTES = 500_707_576_573
-MODEL_REVISION = "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8"
-# Shard 8 is the MXFP8 Engram (per_layer_token_embd.weight). It is not
-# required to be resident; the launcher maps it from NVMe.
-ENGRAM_BYTES = 202_758_032_592
-NON_ENGRAM_BYTES = MODEL_BYTES - ENGRAM_BYTES  # ~297.95 GB across shards 1-7 + 9.
+MODEL_BYTES = 849_683_927_055
+MODEL_REVISION = "6d053616d152293da72569f56b861466f10ace7d"
+# DeepSeek-V4-Pro-0813 UD-Q4_K_XL has no single large Engram shard; FFN expert
+# weights (the bulk of the model) are overridden to CPU and streamed from NVMe
+# via mmap + lazy_mode. The split below sizes the resident working set at the
+# non-expert tensors plus KV/overhead; the rest pages in on demand.
+ENGRAM_BYTES = 550_000_000_000
+NON_ENGRAM_BYTES = MODEL_BYTES - ENGRAM_BYTES  # ~299.68 GB of attention/embedding weights kept resident.
 
 
 def _validate_h200(data):
@@ -27,8 +29,8 @@ def _validate_h200(data):
         raise ValueError("The h200 profile needs four dedicated H200 141 GB GPUs")
     if data["ram_mib"] < 240_000 or data["cpus"] < 16:
         raise ValueError("Allocate at least 256 GB host RAM and 16 vCPUs (512 GB RAM recommended)")
-    if data["disk_total"] < 650 * 1024 ** 3:
-        raise ValueError("Allocate at least 650 GiB model filesystem capacity (1 TB recommended)")
+    if data["disk_total"] < 900 * 1024 ** 3:
+        raise ValueError("Allocate at least 900 GiB model filesystem capacity (1.2 TB recommended)")
     if data["disk_free"] + data["existing_model_bytes"] < MODEL_BYTES + 20 * 1024 ** 3:
         raise ValueError("Insufficient free space for the model plus 20 GiB working reserve")
 
@@ -42,10 +44,10 @@ def _validate_hybrid_4x_rtx4090(data):
             raise ValueError("The hybrid_4x_rtx4090 profile needs four RTX 4090 24 GB GPUs")
         if float(row[1]) < 23_000:
             raise ValueError("Each RTX 4090 must expose at least ~23 GB usable VRAM")
-    # The resident-RAM claim is the non-Engram slice (~297.95 GB) plus an
-    # allowance for the KV cache, Engram page-cache working set, OS and
-    # Python overhead. Engram itself (~202.8 GB) stays on NVMe; requiring
-    # it resident would defeat the lazy-load design.
+    # The resident-RAM claim is the non-expert slice (~299.68 GB) plus an
+    # allowance for the KV cache, expert page-cache working set, OS and
+    # Python overhead. FFN experts (~550 GB) stay on NVMe; requiring them
+    # resident would defeat the lazy-load design.
     required_ram_gib = (NON_ENGRAM_BYTES // (1024 ** 3)) + 30
     if data["ram_mib"] // 1024 < required_ram_gib:
         raise ValueError(
@@ -54,8 +56,8 @@ def _validate_hybrid_4x_rtx4090(data):
         )
     if data["cpus"] < 32:
         raise ValueError("Allocate at least 32 vCPUs to keep MoE expert routing fast on CPU")
-    if data["disk_total"] < 1000 * 1024 ** 3:
-        raise ValueError("Allocate at least 1 TB model filesystem capacity for NVMe-backed Engram")
+    if data["disk_total"] < 1200 * 1024 ** 3:
+        raise ValueError("Allocate at least 1.2 TB model filesystem capacity for NVMe-backed experts")
     if data["disk_free"] + data["existing_model_bytes"] < MODEL_BYTES + 20 * 1024 ** 3:
         raise ValueError("Insufficient free space for the model plus 20 GiB working reserve")
 

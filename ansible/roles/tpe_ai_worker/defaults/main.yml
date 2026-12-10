@@ -13,8 +13,8 @@ tpe_ai_stack_source_dir: "{{ playbook_dir }}/../../../tpe-ai-stack"
 # Paired reviewed runtime; preflight requires this exact clean checkout.
 # 491aac9 adds the hybrid_4x_rtx4090 hardware profile to worker/serve.py +
 # config.py. The h200 argv is byte-equivalent to the prior 1cddd9b pin.
-tpe_ai_stack_revision: "491aac99b4dfad6c21031bad4cd606c7e57e4ab7"
-tpe_ai_source_model: hf.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q4_K_XL
+tpe_ai_stack_revision: "b2b41c5e54579092170dd6e6297160760f96bb6d"
+tpe_ai_source_model: hf.co/unsloth/DeepSeek-V4-Pro-0813-GGUF:UD-Q4_K_XL
 tpe_ai_context_length: 65536
 
 # ── llama.cpp runtime ──────────────────────────────────────────────────────

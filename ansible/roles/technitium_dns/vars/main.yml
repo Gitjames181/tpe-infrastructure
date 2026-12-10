@@ -29,6 +29,12 @@ technitium_dns_records:
   - { name: netdata,         ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # handbook is the governance stack (tpe-governance repo, Material for MkDocs).
   - { name: handbook,        ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  # ai / ai-api are the tpe-ai-stack fronts on rmt1 (Open WebUI + authenticated
+  # OpenAI-compatible gateway). The nginx vhosts proxy to loopback 11436/11435
+  # published by the stack's compose. Both are serviced from the compute node;
+  # the actual inference runs on a disposable Vast.ai worker over an SSH tunnel.
+  - { name: ai,              ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
+  - { name: ai-api,          ip: "{{ hostvars[groups['compute'][0]]['vpn_ip'] }}" }
   # Operator-admin apps and their tenant wildcards. The wildcard records are
   # how stancl/tenancy's domain-identified tenants reach the Laravel apps on
   # the mesh — e.g. mugfulmuse.woo.tpe routes to the woointegration tenant for

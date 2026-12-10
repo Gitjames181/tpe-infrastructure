@@ -1,0 +1,39 @@
+---
+# Vast.ai 4x RTX 4090 instance provisioning
+# This is a disposable, swappable worker. Update instance details when rotating.
+
+# VPN IP assigned by Headscale at enrollment (placeholder; updates after enrollment)
+vpn_ip: "100.64.0.11"
+
+# AI Worker runtime configuration
+tpe_ai_worker:
+  # Vast.ai instance metadata (UPDATE THESE WHEN ROTATING INSTANCES)
+  vast_instance_id: "64979723"
+  vast_host_id: "92038"
+  vast_machine_id: "25557"
+
+  # GPU specs for validation and monitoring
+  gpu_model: "4x RTX 4090"
+  vram_gb: 96
+  max_cuda_version: "13.0"
+
+  # Model serving constraints
+  max_context_tokens: 131072
+
+  # Runtime environment — Vast ships this image as a 22.04 KVM guest; the
+  # guest is upgraded in-place to Ubuntu 24.04 after first boot to match the
+  # CUDA 12.8 build host of the pinned llama.cpp runtime.
+  image_expected: "docker.io/vastai/kvm:ubuntu_terminal"
+
+# Hardware profile — this host is 4x RTX 4090, not the default h200.
+# Selects hybrid CPU/GPU layout: Engram (MXFP8) mmap'd from NVMe,
+# MoE routed experts pinned to CPU RAM, non-expert weights + KV cache on GPUs.
+tpe_ai_hardware_profile: hybrid_4x_rtx4090
+
+# Vast's KVM NAT only advertises one DHCP resolver (10.0.2.3), but the fleet's
+# dns_client role requires exactly two proven non-VPN fallbacks before closing
+# public SSH. Cloudflare is the explicit manual override; both get probed over
+# UDP/53 before being written to /etc/resolv.conf, so a bad value here fails
+# the run rather than bricking DNS on the box.
+dns_fallback_resolvers:
+  - 1.1.1.1

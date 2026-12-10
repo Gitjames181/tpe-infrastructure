@@ -1,0 +1,88 @@
+---
+# Ephemeral: inspect ai-stack's live env via Komodo API. Never commits.
+- name: Probe Komodo for ai-stack env
+  hosts: localhost
+  gather_facts: false
+  vars:
+    komodo_url: https://komodo.tpe
+  tasks:
+    - name: Load fleet SOPS secrets
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+      no_log: true
+
+    - name: Probe GetVersion
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/read"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: GetVersion
+          params: {}
+        body_format: json
+        validate_certs: false
+        return_content: true
+      register: _ver
+      no_log: false
+
+    - name: Show version
+      ansible.builtin.debug:
+        var: _ver.json
+
+    - name: ListStacks
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/read"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: ListStacks
+          params: {}
+        body_format: json
+        validate_certs: false
+        return_content: true
+      register: _stacks
+
+    - name: Show stacks (names + ids only)
+      ansible.builtin.debug:
+        msg: "{{ _stacks.json | map(attribute='name') | list }}"
+
+    - name: Find ai-stack entry
+      ansible.builtin.set_fact:
+        _ai_stack: "{{ _stacks.json | selectattr('name', 'equalto', 'ai-stack') | first | default({}) }}"
+
+    - name: Report ai-stack id / state keys
+      ansible.builtin.debug:
+        var: _ai_stack
+
+    - name: GetStack details
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/read"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: GetStack
+          params:
+            stack: "{{ _ai_stack.id | default('ai-stack') }}"
+        body_format: json
+        validate_certs: false
+        return_content: true
+      register: _stack_detail
+      when: _ai_stack | length > 0
+
+    - name: Dump config keys (not full env — may contain secrets)
+      ansible.builtin.debug:
+        msg:
+          - "config keys: {{ _stack_detail.json.config.keys() | list }}"
+          - "has environment key: {{ 'environment' in _stack_detail.json.config }}"
+          - "environment preview (first 300 chars, sanitized): {{ _stack_detail.json.config.environment | default('') | regex_replace('(SSH_PRIVATE_KEY_B64|API_KEY|PASSWORD|SECRET_KEY)[^\\n]+', '\\1=<REDACTED>') | truncate(300) }}"
+      when: _stack_detail is defined and _stack_detail.json is defined
+      no_log: false

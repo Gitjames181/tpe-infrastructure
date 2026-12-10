@@ -1,6 +1,6 @@
 # Recovering or replacing the TPE AI worker
 
-This recovery uses **llama.cpp**, serving **DeepSeek-V4.1-Flash-1017 UD-Q4_K_XL**.
+This recovery uses **llama.cpp**, serving **DeepSeek-V4-Pro-0813 UD-Q4_K_XL**.
 “Llama” is the inference runtime, not a Meta Llama model. It retains the existing
 Komodo gateway/UI and the single `ansible/playbooks/tpe-ai-worker.yml` playbook.
 These are deployment instructions, not a record of a successful live rollout.
@@ -13,8 +13,8 @@ These are deployment instructions, not a record of a successful live rollout.
 | GPU | 4 dedicated H200 141 GB GPUs, all visible inside the guest |
 | RAM | At least 256 GB; 512 GB recommended for loading headroom |
 | CPU | At least 16 vCPUs |
-| Storage | At least 650 GiB usable model filesystem capacity; 1 TB recommended |
-| Model | Nine shards, 500,707,576,573 bytes total (500.71 GB / 466.32 GiB) |
+| Storage | At least 900 GiB usable model filesystem capacity; 1.2 TB recommended |
+| Model | Twenty shards, 849,683,927,055 bytes total (849.68 GB / 791.33 GiB) |
 | Context | 65,536 tokens, one inference slot |
 | Network | Working private TCP from controller and gateway after Headscale enrollment |
 
@@ -31,7 +31,7 @@ OS/kernel/driver maintenance still needs a separate coordinated patch-and-reboot
 
 Source pins are in the role defaults and the stack's `worker/model-manifest.json`.
 The model uses immutable Hugging Face revision
-`dfcee0ec8d6b874c6663eca0fc55d90ab32534c8`, with exact byte lengths and SHA-256 for
+`6d053616d152293da72569f56b861466f10ace7d`, with exact byte lengths and SHA-256 for
 every shard. Nothing pulls a moving model tag. A slow/shared uplink can require many hours.
 
 ## Prepare the controller

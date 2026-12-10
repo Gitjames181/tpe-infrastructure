@@ -5,7 +5,7 @@
       - "'ai_workers' in group_names"
       - tpe_ai_bootstrap | bool or ansible_host | tpe_headscale_ipv4
       - tpe_ai_stack_revision is match('^[0-9a-f]{40}$')
-      - tpe_ai_source_model == 'hf.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-Q4_K_XL'
+      - tpe_ai_source_model == 'hf.co/unsloth/DeepSeek-V4-Pro-0813-GGUF:UD-Q4_K_XL'
       - tpe_ai_context_length | int >= 2048
       - tpe_ai_context_length | int <= 65536
       - tpe_ai_llama_git_sha is match('^[0-9a-f]{40}$')
@@ -80,12 +80,12 @@
 - name: Require a GPU-enabled Ubuntu VM with real systemd and TUN
   ansible.builtin.assert:
     that:
-      - ansible_distribution == 'Ubuntu'
-      - ansible_distribution_version == '24.04'
-      - ansible_virtualization_type in ['kvm', 'qemu']
+      - ansible_facts['distribution'] == 'Ubuntu'
+      - ansible_facts['distribution_version'] == '24.04'
+      - ansible_facts['virtualization_type'] in ['kvm', 'qemu']
       - _ai_pid1.stdout | trim == 'systemd'
       - _ai_tun.stat.ischr | default(false)
-      - ansible_architecture == 'x86_64'
+      - ansible_facts['architecture'] == 'x86_64'
       - _ai_gpu.rc == 0
       - _ai_gpu.stdout | length > 0
     fail_msg: >-
@@ -96,7 +96,7 @@
 - name: Check model capacity before enrollment or other host changes
   ansible.builtin.command:
     argv: [python3, -c, "{{ lookup('ansible.builtin.file', role_path + '/files/check_capacity.py') }}"]
-    stdin: "{{ {'gpu_csv': _ai_gpu.stdout, 'ram_mib': ansible_memtotal_mb | int, 'cpus': ansible_processor_vcpus | int, 'hardware_profile': tpe_ai_hardware_profile} | to_json }}"
+    stdin: "{{ {'gpu_csv': _ai_gpu.stdout, 'ram_mib': ansible_facts['memtotal_mb'] | int, 'cpus': ansible_facts['processor_vcpus'] | int, 'hardware_profile': tpe_ai_hardware_profile} | to_json }}"
   changed_when: false
   check_mode: false
 

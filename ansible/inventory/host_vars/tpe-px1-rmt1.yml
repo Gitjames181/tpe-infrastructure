@@ -26,3 +26,11 @@ vpn_ip: "100.64.0.2"
 # certbot_cloudflare_certs and certbot_cloudflare_api_token are therefore
 # intentionally NOT set here. The old `certbot_cloudflare` role is slated
 # for removal — see roles/tpe_ssl_stack/README.md §"Compatibility".
+
+# ── AI gateway vhosts (tpe-ai-stack fronts) ──────────────────────────────
+# Renders ai.tpe → 127.0.0.1:11436 (Open WebUI) and ai-api.tpe → 127.0.0.1:11435
+# (authenticated gateway) in custom_nginx. Both loopback ports are published by
+# the tpe-ai-stack docker-compose deployed through Komodo on this host. The
+# vhost block is also gated on `inventory_hostname in groups['compute']`, so
+# the flag only takes effect on rmt1.
+custom_nginx_ai_enabled: true

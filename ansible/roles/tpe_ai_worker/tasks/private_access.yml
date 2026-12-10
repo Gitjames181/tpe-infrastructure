@@ -171,13 +171,29 @@
     path: /lib/systemd/system/ssh.socket
   register: _ai_ssh_socket
 
-- name: Disable socket activation that could reopen a wildcard SSH listener
-  ansible.builtin.systemd:
-    name: ssh.socket
-    state: stopped
-    enabled: false
-    masked: true
-  when: not ansible_check_mode and _ai_ssh_socket.stat.exists
+# On Ubuntu 24.04 ssh.service is socket-activated via ssh.socket; masking the
+# socket leaves nothing listening and bricks remote access. Instead, pin the
+# socket's ListenStream to the VPN address so socket-activation keeps working
+# but no wildcard listener is reopened. On 22.04 the drop-in is harmless
+# (ssh.service has its own listener and the socket is not in use by default).
+- name: Create ssh.socket drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/ssh.socket.d
+    state: directory
+    mode: '0755'
+  when: _ai_ssh_socket.stat.exists
+
+- name: Bind ssh.socket to the VPN address only
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ssh.socket.d/tpe-ai-vpn.conf
+    mode: '0644'
+    content: |
+      [Socket]
+      ListenStream=
+      ListenStream={{ vpn_ip }}:22
+      BindIPv6Only=both
+  when: _ai_ssh_socket.stat.exists
+  notify: Restart private AI SSH
 
 - name: Apply a complete SSH policy with no inherited Match blocks or drop-ins
   ansible.builtin.template:

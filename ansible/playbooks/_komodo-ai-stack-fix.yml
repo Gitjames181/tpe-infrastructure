@@ -1,0 +1,101 @@
+---
+# Ephemeral: point ai-stack at the new worker (100.64.0.12) by patching the
+# AI_WORKER_VPN_IP and AI_WORKER_SSH_KNOWN_HOSTS lines, then triggering a
+# redeploy. Never log the environment string — it carries the webui and
+# tunnel secrets as resolved values.
+- name: Update ai-stack environment for worker 100.64.0.12 and redeploy
+  hosts: localhost
+  gather_facts: false
+  vars:
+    komodo_url: https://komodo.tpe
+    stack_id: 6b05780e90c0d8250253b72e
+    new_worker_ip: 100.64.0.12
+    new_known_host: "100.64.0.12 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAION8ZaTXfMxvrJXW2EyBnTr1SWQ7cPSnMotihq8am8K0"
+  tasks:
+    - name: Load fleet SOPS secrets
+      community.sops.load_vars:
+        file: ../vars/vault.yml
+      no_log: true
+
+    - name: Fetch current ai-stack config (contains env)
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/read"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: GetStack
+          params:
+            stack: "{{ stack_id }}"
+        body_format: json
+        validate_certs: false
+        return_content: true
+      register: _stack
+      no_log: true
+
+    - name: Patch AI_WORKER_VPN_IP and AI_WORKER_SSH_KNOWN_HOSTS in the env string
+      ansible.builtin.set_fact:
+        _patched_env: >-
+          {{ _stack.json.config.environment
+             | regex_replace('(?m)^AI_WORKER_VPN_IP=.*$', 'AI_WORKER_VPN_IP=' ~ new_worker_ip)
+             | regex_replace('(?m)^AI_WORKER_SSH_KNOWN_HOSTS=.*$', 'AI_WORKER_SSH_KNOWN_HOSTS=' ~ new_known_host) }}
+      no_log: true
+
+    - name: Confirm the two lines are what we expect (without printing the full env)
+      ansible.builtin.assert:
+        that:
+          - _patched_env is search('(?m)^AI_WORKER_VPN_IP=' ~ (new_worker_ip | regex_escape) ~ '$')
+          - _patched_env is search('(?m)^AI_WORKER_SSH_KNOWN_HOSTS=' ~ (new_known_host | regex_escape) ~ '$')
+        fail_msg: Patched env did not contain the expected values; aborting rather than writing back.
+        success_msg: Patched env carries AI_WORKER_VPN_IP={{ new_worker_ip }} and the new host-key record.
+      no_log: false
+
+    - name: Write back the patched ai-stack config
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/write"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: UpdateStack
+          params:
+            id: "{{ stack_id }}"
+            config:
+              environment: "{{ _patched_env }}"
+        body_format: json
+        validate_certs: false
+        return_content: true
+        status_code: [200, 201, 204]
+      register: _update
+      no_log: true
+
+    - name: Confirm the write succeeded (status only)
+      ansible.builtin.debug:
+        msg: "UpdateStack HTTP {{ _update.status }}"
+
+    - name: Trigger redeploy
+      ansible.builtin.uri:
+        url: "{{ komodo_url }}/execute"
+        method: POST
+        headers:
+          X-Api-Key: "{{ vault_komodo_api_key }}"
+          X-Api-Secret: "{{ vault_komodo_api_secret }}"
+          Content-Type: application/json
+        body:
+          type: DeployStack
+          params:
+            stack: "{{ stack_id }}"
+        body_format: json
+        validate_certs: false
+        return_content: true
+        status_code: [200, 201, 202, 204]
+      register: _deploy
+      no_log: true
+
+    - name: Report deploy kick-off
+      ansible.builtin.debug:
+        msg: "DeployStack HTTP {{ _deploy.status }}; Komodo will run docker compose up -d with the patched env"
