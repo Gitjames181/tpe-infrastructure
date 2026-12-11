@@ -21,8 +21,10 @@ A published candidate is not evidence of GPU inference acceptance.
   `ansible/roles/tpe_ai_worker/defaults/main.yml`.
 - Dedicated administrator and gateway tunnel keys. The role requires
   distinct Ed25519 keys and the controller key among the administrator keys.
-- SOPS access to `ansible/vars/vault.yml`, including the short-lived
-  `tpe_ai_tailscale_authkey` and the GHCR pull credential.
+- SOPS access to the fleet secrets in `ansible/vars/vault.yml`.
+- A GHCR read-only pull credential available on the controller. Confirm it
+  is provisioned in the intended secret store before creating the rental;
+  the committed fleet vault currently has no `vast_ghcr_pull_token` entry.
 - For CI: `TPE_AI_STACK_PAT` with read-only Contents access to the private
   stack repository. GHCR publishing uses the workflow's `GITHUB_TOKEN`;
   Vast pulls use the separate read-only `vast_ghcr_pull_token`.
@@ -59,18 +61,27 @@ GPU offer IDs, volume offer IDs and created volume IDs are distinct.
 Record the created volume ID and use it with `--link-volume`. Check the
 storage and transfer charges as well as the GPU price before renting.
 
-## 3. Prepare enrollment
+For `rtx_5090_x8`, require at least **800 GiB of RAM allocated to the
+rental and 32 vCPUs**, plus the model volume. Check the rental allocation,
+not merely the machine's total RAM: container facts currently read host
+memory and do not account for a smaller cgroup memory limit.
 
-Mint a short-lived pre-auth key on the Headscale controller:
+## 3. Prepare controller access
 
-```sh
-ssh tpe-px1 \
-  docker exec headscale headscale preauthkeys create \
-    --user default --expiration 24h --output json
-```
+Confirm Ansible can reach `tpe_ai_control_host` and run the existing
+Headscale container before launching the worker. Set
+`tpe_ai_headscale_user` to the user assigned to the worker policy
+(`default` is the role's current default).
 
-Store the returned key as `tpe_ai_tailscale_authkey` in the SOPS vault.
-Use the Headscale user already assigned to the worker policy.
+On a first production bootstrap, the role creates a single-use key with a
+ten-minute expiry on that controller, stages it in a root-only file under
+`/run`, enrolls the worker, then removes the file. No manually stored
+`tpe_ai_tailscale_authkey` is consumed by this path. A same-volume
+replacement keeps its existing Tailscale identity.
+
+The small smoke test does not run the production role, so its temporary
+node needs separate, scoped enrollment before the image's startup VPN
+guard expires.
 
 ## 4. Launch with the image ENTRYPOINT
 
