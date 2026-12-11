@@ -29,6 +29,25 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+# A GPU-less builder has CUDA's link stub, not the host NVIDIA driver.
+# Downstream shared-library links resolve its SONAME (libcuda.so.1), so give
+# the linker a builder-only alias and prove that chain before the long build.
+RUN <<'SH'
+set -eu
+stub=/usr/local/cuda/lib64/stubs
+test -f "$stub/libcuda.so"
+ln -sf libcuda.so "$stub/libcuda.so.1"
+probe_dir="$(mktemp -d)"
+trap 'rm -rf "$probe_dir"' EXIT
+printf '%s\n' '#include <cuda.h>' 'int probe(void) { return (int) cuInit(0); }' > "$probe_dir/probe.c"
+printf '%s\n' 'int probe(void);' 'int main(void) { return probe(); }' > "$probe_dir/main.c"
+cc -shared -fPIC -I/usr/local/cuda/include "$probe_dir/probe.c" \
+  -L"$stub" -lcuda -Wl,-soname,libcuda-link-probe.so -o "$probe_dir/libcuda-link-probe.so"
+cc "$probe_dir/main.c" -L"$probe_dir" -lcuda-link-probe \
+  -Wl,-rpath-link,"$stub" -Wl,-rpath,'$ORIGIN' -o "$probe_dir/probe"
+readelf -d "$probe_dir/probe" | grep -F '$ORIGIN'
+SH
+
 RUN git init llama.cpp \
  && cd llama.cpp \
  && git remote add origin "$LLAMA_GIT_REPO" \
@@ -44,6 +63,10 @@ RUN cd llama.cpp \
       -DCMAKE_BUILD_TYPE=Release \
       -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
       -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+      -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+      -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+      -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
       -DLLAMA_CURL=OFF \
       -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
  && cmake --build build --target llama-ui-assets \
@@ -60,6 +83,13 @@ RUN set -eux; \
     find /src/llama.cpp/build -maxdepth 4 -name 'lib*.so*' -exec cp -a {} /out/ \; ; \
     printf 'sha: %s\ncuda: 12.8.1\narchs: %s\nversion: %s\n' \
       "$(cat /src/llama.sha)" "$CUDA_ARCHS" "$LLAMA_VERSION" > /out/SOURCE_PIN; \
+    readelf -d /out/llama-server | grep -F '$ORIGIN'; \
+    test ! -e /out/libcuda.so.1; \
+    LD_LIBRARY_PATH="/usr/local/cuda/lib64/stubs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      ldd /out/llama-server > /tmp/llama-link-check.txt; \
+    cat /tmp/llama-link-check.txt; \
+    if grep -q 'not found' /tmp/llama-link-check.txt; then exit 1; fi; \
+    rm /tmp/llama-link-check.txt; \
     ls -la /out
 
 # ─── runtime ───────────────────────────────────────────────────────────────
