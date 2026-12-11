@@ -1,12 +1,16 @@
-"""Static structural checks for the tpe_ai_runtime=container branch of the role.
+"""Container structure checks and Ansible runtime-reconciliation regressions.
 
-These tests do not render Ansible plays; they parse the YAML sources and
-assert that each KVM-specific task is gated under `tpe_ai_runtime == 'kvm'`,
-that the container-specific tasks exist, and that the image's s6 service
-tree is consistent. Keeping these cheap means we catch runtime-conditional
-regressions in CI without needing a live Vast rental.
+Static checks cover runtime gates and the image's s6 service definitions.
+Lifecycle tests execute the actual Ansible tasks with a test s6 executable
+to exercise ordering and failure propagation without a live Vast rental.
 """
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -153,6 +157,70 @@ class HandlerDualRuntimeTests(unittest.TestCase):
                     container = True
         self.assertTrue(kvm, "KVM Restart private AI SSH handler not found")
         self.assertTrue(container, "container Restart private AI SSH handler not found")
+
+
+@unittest.skipUnless(shutil.which("ansible-playbook"), "Ansible is required for lifecycle checks")
+class ReconcileLifecycleTests(unittest.TestCase):
+    """Execute the real handler tasks; only the s6 executable is a test double."""
+
+    def reconcile(self, fail_direction=""):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            log = directory / "calls.jsonl"
+            executable = directory / "s6-rc"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['S6_TEST_LOG'], 'a') as log:\n"
+                "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(1 if sys.argv[1] == os.environ['S6_FAIL_DIRECTION'] else 0)\n"
+            )
+            executable.chmod(0o755)
+            play = [{
+                "hosts": "localhost",
+                "connection": "local",
+                "gather_facts": False,
+                "vars": {
+                    "tpe_ai_runtime": "container",
+                    "ansible_python_interpreter": sys.executable,
+                },
+                "environment": {
+                    "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+                    "S6_TEST_LOG": str(log),
+                    "S6_FAIL_DIRECTION": fail_direction,
+                },
+                "tasks": [{
+                    "ansible.builtin.include_tasks": str(ROLE / "tasks/reconcile.yml"),
+                }],
+            }]
+            play_path = directory / "play.yml"
+            play_path.write_text(yaml.safe_dump(play))
+            result = subprocess.run(
+                [shutil.which("ansible-playbook"), "-i", "localhost,", str(play_path)],
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, ANSIBLE_NOCOLOR="1"),
+            )
+            calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            return result, calls
+
+    def test_container_reconcile_resets_model_oneshot_before_start(self):
+        result, calls = self.reconcile()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [
+            ["-d", "change", "model-chain"], ["-u", "change", "model-chain"],
+        ])
+
+    def test_failed_stop_prevents_model_or_server_start(self):
+        result, calls = self.reconcile("-d")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, [["-d", "change", "model-chain"]])
+
+    def test_failed_model_preparation_is_a_fatal_deployment_failure(self):
+        result, calls = self.reconcile("-u")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, [
+            ["-d", "change", "model-chain"], ["-u", "change", "model-chain"],
+        ])
 
 
 class ImageSkeletonTests(unittest.TestCase):

@@ -5,15 +5,34 @@
     name: tpe-ai-llama
     state: stopped
     daemon_reload: true
+  when: tpe_ai_runtime == 'kvm'
 
 - name: Verify or resume all immutable model shards before starting the server
   ansible.builtin.systemd:
     name: tpe-ai-model
     state: restarted
     enabled: true
+  when: tpe_ai_runtime == 'kvm'
 
 - name: Start the reviewed native inference service
   ansible.builtin.systemd:
     name: tpe-ai-llama
     state: started
     enabled: true
+  when: tpe_ai_runtime == 'kvm'
+
+# A model oneshot that is already up will not run again on `s6-rc -u`.
+# Bring the entire chain down first so updates re-run preparation and so
+# failed preparation cannot leave the old inference process serving.
+# Do not prune the database: SSH and Tailscale must remain available.
+- name: Stop inference and reset model preparation (container)
+  ansible.builtin.command:
+    argv: [s6-rc, -d, change, model-chain]
+  changed_when: true
+  when: tpe_ai_runtime == 'container'
+
+- name: Prepare the model before restarting inference (container)
+  ansible.builtin.command:
+    argv: [s6-rc, -u, change, model-chain]
+  changed_when: true
+  when: tpe_ai_runtime == 'container'

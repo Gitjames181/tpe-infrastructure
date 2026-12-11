@@ -126,7 +126,9 @@ class SequenceTests(unittest.TestCase):
 
     def test_updated_model_stops_server_before_downloading(self):
         tasks = yaml.safe_load((ROLE / "tasks/reconcile.yml").read_text())
-        operations = [t["ansible.builtin.systemd"] for t in tasks]
+        kvm_tasks = [t for t in tasks if "ansible.builtin.systemd" in t]
+        self.assertTrue(all(t["when"] == "tpe_ai_runtime == 'kvm'" for t in kvm_tasks))
+        operations = [t["ansible.builtin.systemd"] for t in kvm_tasks]
         self.assertEqual([(t["name"], t["state"]) for t in operations],
                          [("tpe-ai-llama", "stopped"), ("tpe-ai-model", "restarted"),
                           ("tpe-ai-llama", "started")])
