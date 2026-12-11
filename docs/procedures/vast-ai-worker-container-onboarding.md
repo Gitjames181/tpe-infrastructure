@@ -255,10 +255,28 @@ Validate image pull, mounted storage, `nvidia-smi`, llama-server
 production role against this small rental:** it correctly rejects the
 GPU count, RAM and model-storage capacity.
 
-The stub in `tests/fixtures/smoke-manifest.json` is not a valid inference
-model. It cannot prove `/health` or DeepSeek inference. A small-model
-inference trial needs a real pinned GGUF and a separate diagnostic launch;
-do not bypass the production model validator.
+`tests/fixtures/smoke-manifest.json` pins the official Qwen 0.5B Q4_K_M
+GGUF at revision `9217f5db79a29953eb74d5343926648285ec7e67`, including its
+SHA256 and 491,400,032-byte size. Use the diagnostic helper from the
+controller, with the verified SSH endpoint (public during bootstrap or
+private after cutover). Complete the smoke node's scoped Headscale
+enrollment first so the startup VPN guard does not time out during testing:
+
+```sh
+scp -i ~/.ssh/id_ed25519_tpe -P <SSH_PORT> \
+  scripts/ai_worker_image_smoke.py tests/fixtures/smoke-manifest.json \
+  root@<SSH_HOST>:/tmp/
+ssh -i ~/.ssh/id_ed25519_tpe -p <SSH_PORT> root@<SSH_HOST> \
+  'python3 /tmp/ai_worker_image_smoke.py /tmp/smoke-manifest.json'
+```
+
+The helper requires the mounted volume and CUDA0 before downloading. It
+checks the small model's hash, runs a temporary server on loopback port
+11439, requires `/health`, generated text and full GPU layer placement,
+then shuts that server down. The production model configuration and s6
+model chain are not changed. This proves small-model GPU inference only;
+DeepSeek capacity, quality and performance still need production acceptance.
+SSH cutover and the gateway path must also be checked separately.
 
 Destroy the smoke instance and delete its scratch volume when finished.
 Retain the production model volume only when ongoing storage cost is intended.
