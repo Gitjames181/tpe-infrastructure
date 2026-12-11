@@ -19,6 +19,7 @@ AuthorizedKeysFile /var/lib/tpe-ai/state/authorized_keys/%u
 
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 PasswordAuthentication no
 ChallengeResponseAuthentication no
 KbdInteractiveAuthentication no
@@ -27,6 +28,12 @@ UsePAM yes
 AllowUsers root tpe-ai-tunnel
 
 X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
 PrintMotd no
 AcceptEnv LANG LC_*
 
@@ -34,3 +41,14 @@ ClientAliveInterval 60
 ClientAliveCountMax 3
 
 Subsystem sftp /usr/lib/openssh/sftp-server
+
+# The gateway key can open only a local forward to inference. In userspace
+# mode Headscale ACLs enforce peer identity before traffic reaches loopback.
+Match User tpe-ai-tunnel
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:11434
+    PermitListen none
+    PermitTTY no
+    MaxSessions 0
+    ForceCommand /usr/bin/false
+Match all

@@ -11,11 +11,10 @@
   changed_when: false
   when:
     - not ansible_check_mode
-    - tpe_ai_runtime == 'kvm'
 
 - name: Inspect the effective forwarding-account policy
   ansible.builtin.command:
-    argv: [/usr/sbin/sshd, -T, -C, "user=tpe-ai-tunnel,addr={{ _ai_gateway_ip }},host={{ inventory_hostname }}"]
+    argv: [/usr/sbin/sshd, -T, -C, "user=tpe-ai-tunnel,addr={{ '127.0.0.1' if tpe_ai_runtime == 'container' else _ai_gateway_ip }},host={{ inventory_hostname }}"]
   register: _ai_effective_ssh
   changed_when: false
   check_mode: false
@@ -27,8 +26,9 @@
       - "'permitopen 127.0.0.1:11434' in _ai_effective_ssh.stdout_lines"
       - "'maxsessions 0' in _ai_effective_ssh.stdout_lines"
       - "'passwordauthentication no' in _ai_effective_ssh.stdout_lines"
-      - "('listenaddress ' + vpn_ip + ':22') in _ai_effective_ssh.stdout_lines"
+      - "'permitlisten none' in _ai_effective_ssh.stdout_lines"
+      - "'permittty no' in _ai_effective_ssh.stdout_lines"
+      - "('listenaddress ' + ('127.0.0.1' if tpe_ai_runtime == 'container' else vpn_ip) + ':22') in _ai_effective_ssh.stdout_lines"
   when:
     - not ansible_check_mode
-    - tpe_ai_runtime == 'kvm'
 

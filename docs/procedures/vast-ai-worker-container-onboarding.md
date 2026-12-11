@@ -1,221 +1,270 @@
 # TPE AI worker — Vast container-mode onboarding
 
-Runbook for rotating `tpe-ai-worker` as a Vast.ai **container** rental backed
-by a custom GHCR image + a same-host persistent volume. Supersedes
-`vast-ai-worker-ssh-onboarding.md` for the container flow; the KVM flow
-remains available as the escape hatch (`tpe_ai_runtime: kvm` in inventory).
+Use the custom `ghcr.io/gitjames181/tpe-ai-worker` image in Vast's
+**Docker ENTRYPOINT** mode. The NVIDIA kernel driver comes from the Vast
+host; the image supplies Ubuntu 24.04, CUDA userspace libraries, the pinned
+llama-server build, s6 and Tailscale.
 
-Context: Vast KVM images can't be baked (whitelist is `docker.io/vastai/kvm/*`).
-Container-mode rentals CAN pull a custom Docker image via `--image`. We
-publish our image to `ghcr.io/gitjames181/tpe-ai-worker`; a Vast
-persistent volume mounted at `/var/lib/tpe-ai/` carries the 850 GB model
-weights, Tailscale state, SSH host keys, authorized_keys, and the
-`cutover_complete` marker. Volumes are **same-host-only** — losing the
-host means re-populating the cache from Hugging Face.
+Mount a Vast persistent volume at `/var/lib/tpe-ai`. It holds the model
+cache, Tailscale state, SSH host keys and authorized keys. Volumes are tied
+to their physical machine. A replacement machine needs a new volume and a
+fresh model download.
 
-Expected wall-clock on rotation (measurement targets, not guarantees):
-- Same-host re-rent: image pull + `CACHED_REUSE` short-circuit + warm-up →
-  single-digit minutes.
-- Fresh host: image pull + enrollment + ~2 h model download.
+Image-pull, cache-reuse and warm-up timings are targets until measured.
+A published candidate is not evidence of GPU inference acceptance.
 
 ## Prerequisites
 
-- Controller workstation with `ssh ... id_ed25519_tpe` + `sops` + `ansible`
-  + `vastai` CLI.
-- GHCR read-only PAT for Vast pulls (SOPS vault key `vast_ghcr_pull_token`).
-- GHCR push PAT for CI (GitHub Actions secret; same-repo `GITHUB_TOKEN` works
-  for `ghcr.io/gitjames181/*`).
-- SOPS age key at `~/.age/tpe.key`; vault at `ansible/vars/vault.yml`.
+- Controller with Ansible, the repository's collections, SOPS/age, SSH,
+  the Vast CLI and a working Headscale connection.
+- A clean sibling `tpe-ai-stack` checkout at the revision declared in
+  `ansible/roles/tpe_ai_worker/defaults/main.yml`.
+- Dedicated administrator and gateway tunnel keys. The role requires
+  distinct Ed25519 keys and the controller key among the administrator keys.
+- SOPS access to `ansible/vars/vault.yml`, including the short-lived
+  `tpe_ai_tailscale_authkey` and the GHCR pull credential.
+- For CI: `TPE_AI_STACK_PAT` with read-only Contents access to the private
+  stack repository. GHCR publishing uses the workflow's `GITHUB_TOKEN`;
+  Vast pulls use the separate read-only `vast_ghcr_pull_token`.
 
-## Step 1 — image available on GHCR
+## 1. Select a published candidate
 
-For a production rental use the digest from the latest successful
-`build-tpe-ai-worker-image` run:
+Open the successful
+[image workflow](https://github.com/Gitjames181/tpe-infrastructure/actions/workflows/build-tpe-ai-worker-image.yml)
+and copy its `ghcr.io/gitjames181/tpe-ai-worker@sha256:...` reference.
+Use this immutable reference for the rental and `tpe_ai_image_ref`.
+Keep `:stable` unchanged until production acceptance.
 
-```
-gh run list --workflow build-tpe-ai-worker-image --limit 1
-```
+A push affecting the Docker files or pinned defaults triggers CI. An empty
+commit does not match the workflow's path filter. A cold CUDA build can take
+about an hour on the hosted runner; subsequent builds can reuse its cache.
 
-Inspect the run summary for the `ghcr.io/gitjames181/tpe-ai-worker@sha256:<digest>`
-reference. Paste it into `ansible/inventory/host_vars/tpe-ai-worker.yml` as
-`tpe_ai_image_ref`. To iterate locally without CI:
+## 2. Select a machine and its volume offer
 
-```
-cd docker/tpe-ai-worker
-./build.sh --push        # requires `docker login ghcr.io` with push perms
-```
+For the production RTX 5090 profile:
 
-The script reads pins from `ansible/roles/tpe_ai_worker/defaults/main.yml`
-and prints the resulting image tag at the end.
-
-## Step 2 — mint a short-lived Headscale pre-auth key
-
-```
-ssh tpe-px1 \
-  docker exec headscale headscale preauthkeys create \
-    --user default --expiration 24h --output json | jq -r .key
-```
-
-Place the key in the vault under `tpe_ai_tailscale_authkey`. The key is
-single-use-capable; rotate per rental cadence.
-
-## Step 3 — pick an offer and create the model-cache volume (one-time per host)
-
-Recommended selectors for a production 8× RTX 5090 rental:
-
-```
+```sh
 vastai search offers 'gpu_name=RTX_5090 num_gpus=8 rentable=true cuda_vers>=12.8 inet_down>=500 verified=true'
 ```
 
-Pick an offer and record its `offer_id`. Then create the volume on that
-exact offer (volumes are same-host-only):
-
-```
-vastai create volume <OFFER_ID> -s 1500 -n tpe-ai-model-cache-<host_id>
-```
-
-Record the returned volume_id in `ansible/inventory/host_vars/tpe-ai-worker.yml`
-under `tpe_ai_worker.vast_volume_id`.
-
-## Step 4 — launch the container
-
-**Important**: `vastai create instance` defaults to SSH launch mode, which
-replaces the image's ENTRYPOINT with Vast's own SSH launcher — our s6
-service tree never runs. Pass an **empty trailing `--args ''`** to select
-ENTRYPOINT mode. `--direct` does **not** auto-publish arbitrary ports —
-supply `-p 22:22` inside `--env`. And Ansible cannot install its own first
-login credential after it connects, so inject the admin pubkey at launch
-via `--env TPE_AI_BOOT_ROOT_PUBKEY=...`:
+Record the GPU offer ID and its **machine ID**. Search storage on that exact
+machine, then use the returned **volume offer ID** to create storage:
 
 ```sh
-vastai create instance <OFFER_ID> \
+vastai search volumes 'machine_id=<MACHINE_ID> disk_space>=1500'
+vastai create volume <VOLUME_OFFER_ID> -s 1500 -n tpe-ai-model-cache-<MACHINE_ID>
+```
+
+GPU offer IDs, volume offer IDs and created volume IDs are distinct.
+Record the created volume ID and use it with `--link-volume`. Check the
+storage and transfer charges as well as the GPU price before renting.
+
+## 3. Prepare enrollment
+
+Mint a short-lived pre-auth key on the Headscale controller:
+
+```sh
+ssh tpe-px1 \
+  docker exec headscale headscale preauthkeys create \
+    --user default --expiration 24h --output json
+```
+
+Store the returned key as `tpe_ai_tailscale_authkey` in the SOPS vault.
+Use the Headscale user already assigned to the worker policy.
+
+## 4. Launch with the image ENTRYPOINT
+
+Vast's CLI defaults to SSH mode, which replaces the image startup.
+An empty trailing `--args ''` selects ENTRYPOINT mode. Omit `--ssh`,
+`--jupyter` and `--onstart-cmd`.
+
+The CLI's `--env` string requires **`-e` before the variable**, plus
+inner quotes around the public key because it contains spaces.
+`--direct` alone does not publish port 22.
+
+```sh
+vastai create instance <GPU_OFFER_ID> \
   --image ghcr.io/gitjames181/tpe-ai-worker@sha256:<DIGEST> \
-  --login '-u <ghcr-bot-user> -p <READ_PAT> ghcr.io' \
+  --login '-u <GHCR_USER> -p <READ_PAT> ghcr.io' \
   --disk 50 \
   --link-volume <VOLUME_ID> --mount-path /var/lib/tpe-ai \
-  --env '-p 22:22 TPE_AI_BOOT_ROOT_PUBKEY=<CONTROLLER_PUBKEY>' \
+  --env '-p 22:22 -e TPE_AI_BOOT_ROOT_PUBKEY="<CONTROLLER_PUBKEY>"' \
   --direct \
   --label tpe-ai-worker \
   --cancel-unavail --raw \
   --args ''
 ```
 
-`<CONTROLLER_PUBKEY>` is the contents of `~/.ssh/id_ed25519_tpe.pub`.
+Replace the public-key placeholder with the contents of
+`~/.ssh/id_ed25519_tpe.pub`. Keep the actual pull token out of committed
+files and shell history.
 
-Wait for `vastai show instance <ID> --raw` to report `actual_status=running`.
-Note the `public_ipaddr` and `direct_port_start` — paste them into
-`ansible/inventory/hosts.yml` as `ansible_host` + `ansible_port` for
-`tpe-ai-worker`, and the new instance ID into `host_vars/tpe-ai-worker.yml`
-as `vast_instance_id`.
+Wait for `vastai show instance <ID> --raw` to report running. Read the
+actual public mapping for **container port 22/tcp**; do not assume it is
+`direct_port_start`.
 
-## Step 5 — SSH gate (pre-flight proof before Ansible)
+The launch-mode, environment and volume-ID semantics above were checked
+against the [Vast CLI source](https://github.com/vast-ai/vast-cli/blob/master/vast.py).
 
-Confirm the baked bootstrap sshd is listening via Vast's port mapping:
+## 5. Prove bootstrap access
 
+Verify the worker's SSH host-key fingerprint through the provider console
+and pin it on the controller before the strict Ansible connection.
+
+```sh
+ssh -i ~/.ssh/id_ed25519_tpe -p <MAPPED_SSH_PORT> root@<PUBLIC_IP>
 ```
-ssh -i ~/.ssh/id_ed25519_tpe -p <DIRECT_PORT> root@<PUBLIC_IP>
-```
 
-Inside the container, sanity-check:
+Inside the container:
 
-```
-mountpoint /var/lib/tpe-ai           # must print "is a mountpoint"
+```sh
+mountpoint /var/lib/tpe-ai
 nvidia-smi --query-gpu=name --format=csv,noheader
 cat /opt/tpe-ai/llama/current/SOURCE_PIN
-s6-svstat /run/service/sshd /run/service/tailscaled /run/service/entrypoint-check
+/opt/tpe-ai/llama/current/llama-server --list-devices
+s6-svstat /run/service/sshd /run/service/tailscaled
 ```
 
-Exit when satisfied.
+`entrypoint-check` and `tailscaled-up` are s6-rc oneshots, not supervised
+longruns; inspect their state with `s6-rc -a list`. On first boot,
+`tailscaled-up` waits for enrollment. Enroll promptly after bootstrap SSH
+becomes available.
 
-## Step 6 — run the role
+## 6. Deploy a production-sized worker
 
+Use a local bootstrap inventory overlay; keep public endpoints out of the
+steady-state inventory. Create `.local/ai-worker-container-bootstrap.yml`
+from the repository root and fill all placeholders:
+
+```yaml
+all:
+  children:
+    ai_workers:
+      hosts:
+        tpe-ai-worker:
+          ansible_host: <PUBLIC_IP>
+          ansible_port: <MAPPED_SSH_PORT>
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519_tpe
+          tpe_ai_bootstrap: true
+          tpe_ai_runtime: container
+          tpe_ai_hardware_profile: rtx_5090_x8
+          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:<DIGEST>
+          tpe_ai_tunnel_public_key: "<DEDICATED_GATEWAY_ED25519_PUBLIC_KEY>"
+          tpe_ai_worker:
+            vast_instance_id: "<INSTANCE_ID>"
+            vast_host_id: "<HOST_ID>"
+            vast_machine_id: "<MACHINE_ID>"
+            vast_volume_id: "<VOLUME_ID>"
+            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:<DIGEST>
 ```
-ansible-playbook -i ansible/inventory/hosts.yml \
-  --vault-password-file <(sops -d ansible/vars/vault.yml | yq .ansible_vault_password) \
+
+Run from the Ansible directory so its configuration and collection paths
+are used. The playbook loads SOPS itself; no separate Ansible-vault password
+extraction is needed:
+
+```sh
+cd ansible
+ansible-playbook -i inventory/hosts.yml \
+  -i ../.local/ai-worker-container-bootstrap.yml \
   playbooks/tpe-ai-worker.yml --limit tpe-ai-worker
 ```
 
-The role will:
-1. Preflight-assert the container runtime + mounted volume + baked
-   `SOURCE_PIN` matches the pinned llama.cpp SHA.
-2. Enroll Tailscale under `--tun=userspace-networking` using the short-lived
-   pre-auth key.
-3. Install admin + tpe-ai-tunnel `authorized_keys` to
-   `/var/lib/tpe-ai/state/authorized_keys/{root,tpe-ai-tunnel}` (persisted).
-4. Publish loopback sshd over Tailscale with
+The container branch:
+
+1. Requires the mounted volume, matching baked source pin and production
+   hardware capacity before model preparation.
+2. Enrolls userspace Tailscale and installs persistent administrator and
+   forwarding keys.
+3. Applies the Headscale ACL and publishes SSH with
    `tailscale serve --bg --tcp=22 tcp://127.0.0.1:22`.
-5. Write `/var/lib/tpe-ai/state/cutover_complete` and repoint
-   `/etc/ssh/sshd_config → /opt/tpe-ai/share/sshd_config.private`
-   (listens only on 127.0.0.1).
-6. Signal sshd via `s6-svc -r /run/service/sshd`.
-7. Switch the Ansible connection to `ansible_host=<vpn_ip>` and open a
-   fresh connection over Tailscale to prove the cutover.
-8. Emit `/etc/tpe-ai/worker.json` for the selected hardware profile.
-9. Activate the s6 `model-chain` bundle (`s6-rc -u change model-chain`),
-   which runs `bootstrap.py` and then `llama-server` under supervision.
-10. Wait for `http://127.0.0.1:11434/health` to return 200.
+4. Proves gateway TCP reachability and a new authenticated controller
+   connection over the private endpoint **before** changing SSH listeners.
+5. Validates the private sshd configuration, switches it to loopback and
+   reconnects. Records `cutover_complete` only after private SSH succeeds
+   and the actual SSH socket is loopback-only.
+6. Audits listening sockets and the effective forwarding-only SSH policy.
+7. Writes `worker.json` and reconciles the s6 model chain: stop inference,
+   run model preparation, then start inference only if preparation succeeds.
+8. Waits for local `/health` and runs the production acceptance checks.
 
-## Step 7 — verify post-cutover
+The gateway key is restricted to local forwarding to
+`127.0.0.1:11434`; it cannot open SSH sessions or remote forwards.
+Headscale ACLs identify the peer before userspace proxying replaces its
+source address with loopback.
 
-```
-# Public listener must be refused (sshd no longer binds 0.0.0.0)
-nc -zv <PUBLIC_IP> <DIRECT_PORT>
+## 7. Verify and record acceptance
 
-# Admin SSH over Tailscale must succeed (your controller is a Tailscale peer)
+From the controller:
+
+```sh
+nc -zv <PUBLIC_IP> <MAPPED_SSH_PORT>       # must not connect
 ssh -i ~/.ssh/id_ed25519_tpe root@<VPN_IP>
 ```
 
 Inside the worker:
 
-```
+```sh
 cat /var/lib/tpe-ai/state/cutover_complete
-ls -l /var/lib/tpe-ai/models/CACHED_REUSE      # present after a full verify
+cat /var/lib/tpe-ai/models/CACHED_REUSE
 s6-svstat /run/service/tpe-ai-llama
-curl -s http://127.0.0.1:11434/health
-tail -n 50 /var/log/tpe-ai-llama/current
+curl --fail http://127.0.0.1:11434/health
 ```
 
-## Rotation
+Service output goes to the container logs. The current image does not
+install an s6 log service at `/var/log/tpe-ai-llama/current`.
 
-When the Vast host becomes unavailable or the rental completes:
+Record the image digest, source pins, machine/volume IDs, observed timings
+and inference result. Promote only the exact accepted digest to `:stable`.
 
-1. `vastai destroy instance <ID>` (keep the volume for same-host re-rent).
-2. Rent a fresh offer on the **same host** and re-launch with
-   `--link-volume <VOLUME_ID>`.
-3. On boot, `entrypoint-check` sees `cutover_complete` and starts in private
-   mode immediately — sshd on loopback only, model cache intact. `bootstrap.py`
-   short-circuits via `CACHED_REUSE` and `/health` comes back in minutes.
+## Rotation and restart
 
-If the host is gone, create a new volume on a new offer; `bootstrap.py` runs
-the full download path.
+For same-machine recreation, retain the volume and attach it to the new
+container. Persisted Tailscale state, SSH host keys and `cutover_complete`
+restore private SSH.
 
-## Smoke rental (≤ $1 all-in)
+**Re-run the playbook through the generated private inventory after a
+restart or recreation.** The default s6 bundle deliberately excludes the
+model chain; a recreated container also needs Ansible to re-emit
+`/etc/tpe-ai/worker.json`. Private boot alone does not restart inference.
 
-For validating image + role plumbing without a production rental:
+`CACHED_REUSE` allows the unchanged manifest and correctly sized regular
+shards to skip rehashing after activation. It is a reuse check, not a fresh
+cryptographic verification. Use `TPE_AI_FORCE_VERIFY=1` with the bootstrap
+helper for a deliberate full verification while inference is stopped.
 
-- Rent the cheapest **single RTX 4090** offer (SM89, covered by the image's
-  `-DCMAKE_CUDA_ARCHITECTURES="89;90;120"`). RTX 3090 is SM86 — not in the
-  arch list, don't use.
-- Create a **50 GB** scratch volume on that offer for smoke only:
-  `vastai create volume <OFFER_ID> -s 50 -n tpe-smoke`.
-- Launch using the ENTRYPOINT-mode command above.
-- Validate: image pulls; `s6-svstat` shows services up; sshd answers via the
-  Vast direct port; manual `tailscale up --authkey=<...>` enrolls under
-  userspace-networking; `tailscale serve --tcp=22 tcp://127.0.0.1:22` works
-  against pinned 1.98.9; `nc -zv <PUBLIC_IP> <DIRECT_PORT>` refuses after
-  the config swap.
-- **Known gap**: the full Ansible role expects the production DeepSeek
-  manifest; running it end-to-end with a smoke-sized model requires a
-  parallel smoke manifest + bypass of `config.py`'s model-alias validator.
-  Current smoke-manifest fixture at `tests/fixtures/smoke-manifest.json`
-  is a stub — fill the pinned revision + SHA at smoke time or skip the
-  model activation step entirely.
-- Teardown: `vastai destroy instance <ID>` then
-  `vastai delete volume <VOLUME_ID>` so storage charges stop.
+A different physical machine needs a new volume. Stopping an instance is
+not a proof of successful recreation, and retained storage may still incur
+charges.
 
-## Rollback to KVM mode
+## Budget smoke test
 
-Set `tpe_ai_runtime: kvm` in `host_vars/tpe-ai-worker.yml` and rent a Vast
-KVM offer (`vastai search offers vms_enabled=true ...`). The old
-`vast-ai-worker-ssh-onboarding.md` runbook remains the operational
-reference for that path.
+Use a single RTX 4090 and a 50 GB volume on the same machine. SM89 is
+included in the image; RTX 3090's SM86 is not. Target less than $1/hour and
+keep the total GPU, storage and transfer cost within the agreed smoke
+budget.
+
+Use `search volumes` for that machine and then:
+
+```sh
+vastai create volume <VOLUME_OFFER_ID> -s 50 -n tpe-smoke
+```
+
+Validate image pull, mounted storage, `nvidia-smi`, llama-server
+`--list-devices`, userspace Tailscale and SSH cutover. **Do not run the
+production role against this small rental:** it correctly rejects the
+GPU count, RAM and model-storage capacity.
+
+The stub in `tests/fixtures/smoke-manifest.json` is not a valid inference
+model. It cannot prove `/health` or DeepSeek inference. A small-model
+inference trial needs a real pinned GGUF and a separate diagnostic launch;
+do not bypass the production model validator.
+
+Destroy the smoke instance and delete its scratch volume when finished.
+Retain the production model volume only when ongoing storage cost is intended.
+
+## KVM rollback
+
+Set `tpe_ai_runtime: kvm` **and rent a KVM-capable offer**, then point the
+inventory at that guest. The runtime flag cannot convert a live container
+to a VM. Follow `vast-ai-worker-ssh-onboarding.md` for the KVM path.

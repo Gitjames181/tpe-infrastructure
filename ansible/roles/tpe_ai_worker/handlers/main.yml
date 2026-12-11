@@ -21,7 +21,6 @@
 - name: Restart private AI SSH (container)
   ansible.builtin.command: s6-svc -r /run/service/sshd
   changed_when: true
-  failed_when: false
   when:
     - not ansible_check_mode
     - tpe_ai_runtime == 'container'

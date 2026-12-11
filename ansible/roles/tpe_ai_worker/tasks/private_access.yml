@@ -90,7 +90,7 @@
 
 - name: Report the private recovery endpoint before changing SSH listeners
   ansible.builtin.debug:
-    msg: "Verified private SSH at {{ vpn_ip }}:22. Recovery inventory: {{ tpe_ai_inventory_output }}"
+    msg: "Assigned private SSH endpoint {{ vpn_ip }}:22; connectivity is checked before lockdown. Recovery inventory: {{ tpe_ai_inventory_output }}"
 
 - name: Create the dedicated forwarding account
   ansible.builtin.user:
@@ -104,7 +104,7 @@
   ansible.builtin.file:
     path: "{{ _ai_authorized_keys_dir }}"
     state: directory
-    mode: '0700'
+    mode: '0755'
     owner: root
     group: root
 
@@ -118,7 +118,10 @@
 
 - name: Install the forwarding-only key constrained to the gateway and loopback inference
   ansible.builtin.copy:
-    content: 'restrict,port-forwarding,from="{{ _ai_gateway_ip }}",permitopen="127.0.0.1:11434" {{ tpe_ai_tunnel_public_key | trim }}'
+    # Tailscale serve proxies container connections from loopback. Keep the
+    # gateway source restriction for KVM; Headscale ACLs select the peer in
+    # container mode, and sshd's Match block limits the key to inference.
+    content: 'restrict,port-forwarding,{{ (''from="'' ~ _ai_gateway_ip ~ ''",'') if tpe_ai_runtime == ''kvm'' else '''' }}permitopen="127.0.0.1:11434" {{ tpe_ai_tunnel_public_key | trim }}'
     dest: "{{ _ai_authorized_keys_dir }}/tpe-ai-tunnel"
     mode: '0644'
     owner: root
@@ -264,17 +267,41 @@
     - tpe_ai_runtime == 'container'
     - not ansible_check_mode
 
-- name: Write cutover_complete marker on volume (container)
-  ansible.builtin.copy:
-    dest: /var/lib/tpe-ai/state/cutover_complete
-    mode: '0600'
-    owner: root
-    group: root
-    content: |
-      {"timestamp": "{{ ansible_date_time.iso8601 }}",
-       "vpn_ip": "{{ vpn_ip }}",
-       "image_ref": "{{ tpe_ai_image_ref }}"}
+- name: Prove the gateway TCP path before closing bootstrap SSH (container)
+  ansible.builtin.wait_for:
+    host: "{{ vpn_ip }}"
+    port: 22
+    connect_timeout: 5
+    timeout: 60
+  delegate_to: "{{ tpe_ai_gateway_host }}"
+  when:
+    - tpe_ai_runtime == 'container'
+    - not ansible_check_mode
+
+- name: Select the private endpoint before closing bootstrap SSH (container)
+  ansible.builtin.set_fact:
+    ansible_host: "{{ vpn_ip }}"
+    ansible_port: 22
   when: tpe_ai_runtime == 'container'
+
+- name: Discard the bootstrap connection before private-path proof (container)
+  ansible.builtin.meta: reset_connection
+  when: tpe_ai_runtime == 'container'
+
+- name: Prove fresh authenticated private SSH before lockdown (container)
+  ansible.builtin.wait_for_connection:
+    timeout: 60
+    connect_timeout: 10
+  when:
+    - tpe_ai_runtime == 'container'
+    - not ansible_check_mode
+
+- name: Validate the private sshd configuration before changing listeners (container)
+  ansible.builtin.command: /usr/sbin/sshd -t -f /opt/tpe-ai/share/sshd_config.private
+  changed_when: false
+  when:
+    - tpe_ai_runtime == 'container'
+    - not ansible_check_mode
 
 - name: Repoint /etc/ssh/sshd_config at the private variant (container)
   ansible.builtin.file:
@@ -288,12 +315,6 @@
 - name: Activate private-only SSH
   ansible.builtin.meta: flush_handlers
 
-- name: Switch to the private endpoint before verification (container)
-  ansible.builtin.set_fact:
-    ansible_host: "{{ vpn_ip }}"
-    ansible_port: 22
-  when: tpe_ai_runtime == 'container'
-
 - name: Force another fresh connection after closing the public listener
   ansible.builtin.meta: reset_connection
 
@@ -302,6 +323,34 @@
     timeout: 120
     connect_timeout: 10
   when: not ansible_check_mode
+
+- name: Confirm SSH is listening only on loopback before recording cutover (container)
+  ansible.builtin.command:
+    argv: [ss, -H, -ltn, 'sport = :22']
+  register: _ai_private_listeners
+  changed_when: false
+  retries: 15
+  delay: 1
+  until:
+    - _ai_private_listeners.stdout_lines | length == 1
+    - "'127.0.0.1:22' in _ai_private_listeners.stdout"
+  when:
+    - tpe_ai_runtime == 'container'
+    - not ansible_check_mode
+
+- name: Write cutover_complete marker after private SSH succeeds (container)
+  ansible.builtin.copy:
+    dest: /var/lib/tpe-ai/state/cutover_complete
+    mode: '0600'
+    owner: root
+    group: root
+    content: |
+      {"timestamp": "{{ ansible_date_time.iso8601 }}",
+       "vpn_ip": "{{ vpn_ip }}",
+       "image_ref": "{{ tpe_ai_image_ref }}"}
+  when:
+    - tpe_ai_runtime == 'container'
+    - not ansible_check_mode
 
 # ── Legacy-service masking (KVM only — not applicable inside a container) ──
 - name: Stop legacy public application services if installed (KVM)

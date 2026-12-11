@@ -223,6 +223,72 @@ class ReconcileLifecycleTests(unittest.TestCase):
         ])
 
 
+class PrivateSshPolicyTests(unittest.TestCase):
+    def test_tunnel_key_source_matches_the_runtime_network(self):
+        from jinja2 import Environment, StrictUndefined
+        tasks = load(ROLE / "tasks/private_access.yml")
+        task = next(t for t in tasks if "forwarding-only key" in task_name(t))
+        template = Environment(undefined=StrictUndefined).from_string(
+            task["ansible.builtin.copy"]["content"]
+        )
+        values = {"_ai_gateway_ip": "100.64.0.2", "tpe_ai_tunnel_public_key": "ssh-ed25519 test"}
+        kvm = template.render(tpe_ai_runtime="kvm", **values)
+        container = template.render(tpe_ai_runtime="container", **values)
+        self.assertIn('from="100.64.0.2"', kvm)
+        self.assertNotIn("from=", container)
+        for key in (kvm, container):
+            self.assertIn('restrict,port-forwarding,', key)
+            self.assertIn('permitopen="127.0.0.1:11434"', key)
+
+    def test_private_connection_and_listener_proof_precede_persisted_cutover(self):
+        names = [task_name(t) for t in load(ROLE / "tasks/private_access.yml")]
+        proof = names.index("Prove fresh authenticated private SSH before lockdown (container)")
+        switch = names.index("Repoint /etc/ssh/sshd_config at the private variant (container)")
+        recheck = names.index("Verify private administration survived the cutover")
+        listeners = names.index("Confirm SSH is listening only on loopback before recording cutover (container)")
+        marker = names.index("Write cutover_complete marker after private SSH succeeds (container)")
+        self.assertLess(proof, switch)
+        self.assertLess(switch, recheck)
+        self.assertLess(recheck, listeners)
+        self.assertLess(listeners, marker)
+
+    def effective_policy(self, user):
+        sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").exists() else None)
+        if not sshd or not shutil.which("ssh-keygen"):
+            self.skipTest("OpenSSH is required for effective-policy checks")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            key = directory / "host_key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                           check=True, capture_output=True)
+            config = (IMAGE / "sshd_config.private").read_text()
+            config = re.sub(r"^HostKey .*$", "", config, flags=re.MULTILINE)
+            config = "HostKey " + str(key) + "\n" + config
+            path = directory / "sshd_config"
+            path.write_text(config)
+            result = subprocess.run(
+                [sshd, "-T", "-f", str(path), "-C", f"user={user},addr=127.0.0.1,host=worker"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.splitlines()
+
+    def test_real_sshd_limits_tunnel_to_local_inference_forwarding(self):
+        policy = self.effective_policy("tpe-ai-tunnel")
+        for line in (
+            "listenaddress 127.0.0.1:22", "allowtcpforwarding local",
+            "permitopen 127.0.0.1:11434", "permitlisten none",
+            "maxsessions 0", "permittty no", "passwordauthentication no",
+            "forcecommand /usr/bin/false",
+        ):
+            self.assertIn(line, policy)
+
+    def test_real_sshd_does_not_grant_tunnel_forwarding_to_admin(self):
+        policy = self.effective_policy("root")
+        self.assertIn("allowtcpforwarding no", policy)
+        self.assertIn("authenticationmethods publickey", policy)
+
+
 class ImageSkeletonTests(unittest.TestCase):
     def test_dockerfile_targets_blackwell_and_covers_ada_hopper(self):
         dockerfile = (IMAGE / "Dockerfile").read_text()

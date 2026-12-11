@@ -29,7 +29,10 @@ if ! mountpoint -q "$STATE_ROOT"; then
 fi
 
 # 2. Create the on-volume layout idempotently.
-install -d -m 0700 -o root -g root "$STATE_DIR" "$SSH_STATE_DIR" "$AK_DIR" "$TS_STATE_DIR"
+# sshd opens authorized_keys as the authenticating user. Public-key paths
+# must be traversable by tpe-ai-tunnel; private identity directories stay 0700.
+install -d -m 0755 -o root -g root "$STATE_ROOT" "$STATE_DIR" "$AK_DIR"
+install -d -m 0700 -o root -g root "$SSH_STATE_DIR" "$TS_STATE_DIR"
 install -d -m 0755 -o root -g root "$MODELS_DIR"
 
 # 3. Persist SSH host keys. On first boot we generate them into the state dir,
@@ -74,8 +77,10 @@ if [ ! -s "$AK_DIR/root" ]; then
     die "no persisted root authorized_keys and no TPE_AI_BOOT_ROOT_PUBKEY env — cannot bootstrap SSH."
   fi
 fi
-chmod 0700 "$AK_DIR"
-chmod 0600 "$AK_DIR"/* 2>/dev/null || true
+chmod 0600 "$AK_DIR/root"
+if [ -f "$AK_DIR/tpe-ai-tunnel" ]; then
+  chmod 0644 "$AK_DIR/tpe-ai-tunnel"
+fi
 
 # 5. Choose the sshd config variant. Marker present = Ansible has already
 #    completed cutover to private listener. Marker absent = this is a fresh
