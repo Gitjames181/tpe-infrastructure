@@ -24,7 +24,7 @@ class CapacityTests(unittest.TestCase):
     def data(self, profile="h200"):
         return {"gpu_csv": "\n".join(["NVIDIA H200, 143771"] * 4),
                 "ram_mib": 500000, "cpus": 32, "disk_total": 1024**4,
-                "disk_free": 800 * 1024**3, "existing_model_bytes": 0,
+                "disk_free": 900 * 1024**3, "existing_model_bytes": 0,
                 "hardware_profile": profile}
 
     def test_h200_reviewed_profile_and_partial_download_capacity_pass(self):

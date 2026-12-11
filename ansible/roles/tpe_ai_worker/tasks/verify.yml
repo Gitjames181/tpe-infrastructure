@@ -24,7 +24,7 @@
 - name: Inspect GPU offload evidence from only this service invocation (KVM)
   ansible.builtin.command:
     argv: [journalctl, "--output=cat", --no-pager, "_SYSTEMD_INVOCATION_ID={{ _ai_invocation.stdout | trim }}"]
-  register: _ai_runtime_log
+  register: _ai_kvm_runtime_log
   changed_when: false
   when:
     - not ansible_check_mode
@@ -35,7 +35,7 @@
   # The llama.cpp "offloaded N/M layers to GPU" banner appears on startup.
   ansible.builtin.command:
     argv: [tail, -n, '20000', /var/log/tpe-ai-llama/current]
-  register: _ai_runtime_log
+  register: _ai_container_runtime_log
   changed_when: false
   failed_when: false
   when:
@@ -43,8 +43,10 @@
     - tpe_ai_runtime == 'container'
 
 - name: Parse the runtime's actual layer placement
+  # A skipped task still registers a result. Keep each runtime's result
+  # separate so the skipped container task cannot erase KVM journal output.
   ansible.builtin.set_fact:
-    _ai_offloads: "{{ _ai_runtime_log.stdout | regex_findall('offloaded ([0-9]+)/([0-9]+) layers to GPU') }}"
+    _ai_offloads: "{{ ((_ai_kvm_runtime_log if tpe_ai_runtime == 'kvm' else _ai_container_runtime_log).stdout | default('')) | regex_findall('offloaded ([0-9]+)/([0-9]+) layers to GPU') }}"
   when: not ansible_check_mode
 
 - name: Require full GPU layer placement on the h200 profile; refuse silent CPU fallback
