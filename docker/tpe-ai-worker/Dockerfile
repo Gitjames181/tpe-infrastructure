@@ -15,14 +15,17 @@ ARG LLAMA_GIT_REPO=https://github.com/danielhanchen/llama.cpp.git
 ARG LLAMA_GIT_SHA
 ARG LLAMA_VERSION
 ARG CUDA_ARCHS=89;90;120
+# Bound NVCC concurrency to fit the standard GitHub-hosted runner.
+ARG BUILD_JOBS=2
 
 RUN test -n "$LLAMA_GIT_SHA" && test -n "$LLAMA_VERSION"
 
 ENV DEBIAN_FRONTEND=noninteractive
+# The devel base already contains matching CUDA headers and cuBLAS libraries.
+# Installing the latest cuBLAS dev package conflicts with its held runtime.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates \
-      libcublas-dev-12-8 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -39,7 +42,7 @@ RUN cd llama.cpp \
       -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
       -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
       -DLLAMA_CURL=OFF \
- && cmake --build build --target llama-server -j
+ && cmake --build build --target llama-server --parallel "${BUILD_JOBS}"
 
 # Materialize an ORIGIN-local layout so the server resolves its .so neighbours
 # at runtime without LD_LIBRARY_PATH or system installs.
