@@ -22,12 +22,11 @@ A published candidate is not evidence of GPU inference acceptance.
 - Dedicated administrator and gateway tunnel keys. The role requires
   distinct Ed25519 keys and the controller key among the administrator keys.
 - SOPS access to the fleet secrets in `ansible/vars/vault.yml`.
-- A GHCR read-only pull credential available on the controller. Confirm it
-  is provisioned in the intended secret store before creating the rental;
-  the committed fleet vault currently has no `vast_ghcr_pull_token` entry.
+- The published candidate currently permits anonymous GHCR pulls; no pull
+  token is needed for this digest. If package visibility is later made
+  private, provision a separate read-only `vast_ghcr_pull_token`.
 - For CI: `TPE_AI_STACK_PAT` with read-only Contents access to the private
-  stack repository. GHCR publishing uses the workflow's `GITHUB_TOKEN`;
-  Vast pulls use the separate read-only `vast_ghcr_pull_token`.
+  stack repository. GHCR publishing uses the workflow's `GITHUB_TOKEN`.
 
 ## 1. Select a published candidate
 
@@ -111,7 +110,6 @@ inner quotes around the public key because it contains spaces.
 ```sh
 vastai create instance <GPU_OFFER_ID> \
   --image ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a \
-  --login '-u <GHCR_USER> -p <READ_PAT> ghcr.io' \
   --disk 50 \
   --link-volume <VOLUME_ID> --mount-path /var/lib/tpe-ai \
   --env '-p 22:22 -e TPE_AI_BOOT_ROOT_PUBKEY="<CONTROLLER_PUBKEY>"' \
@@ -122,8 +120,13 @@ vastai create instance <GPU_OFFER_ID> \
 ```
 
 Replace the public-key placeholder with the contents of
-`~/.ssh/id_ed25519_tpe.pub`. Keep the actual pull token out of committed
-files and shell history.
+`~/.ssh/id_ed25519_tpe.pub`.
+
+Anonymous registry access to this exact candidate manifest returned HTTP
+200 on 2026-12-11. The launch therefore omits `--login`. If using a private
+package instead, add `--login '-u <GHCR_USER> -p <READ_PAT> ghcr.io'`
+with a read-only pull credential supplied securely on the controller.
+Keep credential values out of committed files and shell history.
 
 Wait for `vastai show instance <ID> --raw` to report running. Read the
 actual public mapping for **container port 22/tcp**; do not assume it is
