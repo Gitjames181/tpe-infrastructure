@@ -43,13 +43,27 @@ and copy its `ghcr.io/gitjames181/tpe-ai-worker@sha256:...` reference.
 Use this immutable reference for the rental and `tpe_ai_image_ref`.
 Keep `:stable` unchanged until production acceptance.
 
-The first image (content tag `74a267a0fc23`, amd64 digest beginning
-`7d96faac`) failed its live smoke test because it required the rejected
-mount target. **Do not deploy that digest.** The replacement must include
-`check-state-volume.py`, pass the GPU-free mounted-volume CI job, and use
-`--mount-path /workspace`. Copy the replacement digest from its successful
-build before launching another test. Live GPU/network acceptance remains
-pending.
+The corrected candidate was published on 2026-12-11 by
+[run #7](https://github.com/Gitjames181/tpe-infrastructure/actions/runs/48826056895),
+from infrastructure commit `029e5b302eee6748d94dac282e96643eb992d377`.
+Its content tag is `9ed9757118aa`; deploy this Linux amd64 manifest:
+
+```text
+ghcr.io/gitjames181/tpe-ai-worker@sha256:27e9a983b14981bc70888bea2967e4b9d44f9e21ac37a8365137d0548495ce70
+```
+
+The enclosing OCI index in the workflow summary is
+`sha256:0141bc06df695a087fafc2131bc8302af719063c49ea1b0724599207d51602a5`.
+CI passed real Docker volume/recreation checks. The published image was
+also inspected to confirm its state symlink, tested guard, `/init`
+entrypoint and anonymous registry access. Live GPU/network acceptance
+remains pending.
+
+The first image (tag `74a267a0fc23`, digest beginning `7d96faac`)
+failed at the rejected mount target. Do not reuse it. Start the retry from
+a fresh checkout of `main`: the old uncommitted smoke helper's
+`os.path.ismount(/var/lib/tpe-ai)` check is incompatible with the corrected
+state alias.
 
 A push affecting the Docker files or pinned defaults triggers CI. An empty
 commit does not match the workflow's path filter. A cold CUDA build can take
@@ -109,7 +123,7 @@ inner quotes around the public key because it contains spaces.
 
 ```sh
 vastai create instance <GPU_OFFER_ID> \
-  --image ghcr.io/gitjames181/tpe-ai-worker@sha256:<REPLACEMENT_DIGEST> \
+  --image ghcr.io/gitjames181/tpe-ai-worker@sha256:27e9a983b14981bc70888bea2967e4b9d44f9e21ac37a8365137d0548495ce70 \
   --disk 50 \
   --link-volume <VOLUME_ID> --mount-path /workspace \
   --env '-p 22:22 -e TPE_AI_BOOT_ROOT_PUBKEY="<CONTROLLER_PUBKEY>"' \
@@ -180,14 +194,14 @@ all:
           tpe_ai_bootstrap: true
           tpe_ai_runtime: container
           tpe_ai_hardware_profile: rtx_5090_x8
-          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:<REPLACEMENT_DIGEST>
+          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:27e9a983b14981bc70888bea2967e4b9d44f9e21ac37a8365137d0548495ce70
           tpe_ai_tunnel_public_key: "<DEDICATED_GATEWAY_ED25519_PUBLIC_KEY>"
           tpe_ai_worker:
             vast_instance_id: "<INSTANCE_ID>"
             vast_host_id: "<HOST_ID>"
             vast_machine_id: "<MACHINE_ID>"
             vast_volume_id: "<VOLUME_ID>"
-            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:<REPLACEMENT_DIGEST>
+            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:27e9a983b14981bc70888bea2967e4b9d44f9e21ac37a8365137d0548495ce70
 ```
 
 Run from the Ansible directory so its configuration and collection paths

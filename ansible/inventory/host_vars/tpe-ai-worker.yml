@@ -1,10 +1,10 @@
 ---
-# The first candidate failed the Vast mount-path smoke test.
-# Replacement digest is filled only after the corrected build passes CI.
+# Replacement candidate passed CI's Docker volume checks; live GPU/network
+# acceptance is still pending. Vast mounts its volume at /workspace.
 # Supply actual rental details through the local bootstrap inventory overlay.
 # This file does not activate a host in inventory/hosts.yml.
 tpe_ai_runtime: container
-tpe_ai_image_ref: ""  # Block deployment until the replacement image is published.
+tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:27e9a983b14981bc70888bea2967e4b9d44f9e21ac37a8365137d0548495ce70
 
 # Production profile. Do not run this profile on the single-GPU smoke rental.
 # Require eight RTX 5090s, at least 800 GiB allocated RAM and 32 vCPUs.
