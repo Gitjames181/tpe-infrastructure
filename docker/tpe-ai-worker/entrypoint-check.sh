@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # s6-rc oneshot: run before any longrun service.
 # Fail-closed guards:
-#   - /var/lib/tpe-ai must be a real mount (the Vast persistent volume).
+#   - /workspace must be a writable volume mount; /var/lib/tpe-ai must be
+#     the image's symlink to its real /workspace/tpe-ai-state directory.
 #   - On first boot, seed persistent state from the baked image defaults and
 #     the admin pubkey supplied via $TPE_AI_BOOT_ROOT_PUBKEY.
 #   - Choose the sshd config variant based on whether a prior enrollment
@@ -22,16 +23,17 @@ CUTOVER_MARKER="$STATE_DIR/cutover_complete"
 log() { printf '[entrypoint-check] %s\n' "$*" >&2; }
 die() { log "FATAL: $*"; exit 1; }
 
-# 1. Volume must be a mount. A non-mount means the operator forgot --link-volume
-#    or the container disk somehow absorbed the intended mount path.
-if ! mountpoint -q "$STATE_ROOT"; then
-  die "$STATE_ROOT is not a mount point — refusing to run without the Vast volume."
-fi
+# 1. Validate the actual volume mount before creating any persistent state.
+# Vast rejects /var/lib/* mount targets. The alias preserves the worker's
+# existing paths without requiring privileged bind mounts inside the image.
+python3 /opt/tpe-ai/bin/check-state-volume.py --prepare
 
 # 2. Create the on-volume layout idempotently.
 # sshd opens authorized_keys as the authenticating user. Public-key paths
 # must be traversable by tpe-ai-tunnel; private identity directories stay 0700.
-install -d -m 0755 -o root -g root "$STATE_ROOT" "$STATE_DIR" "$AK_DIR"
+# StrictModes checks the resolved authorized_keys parent chain, including
+# /workspace. Keep the dedicated volume root root-owned and non-writable.
+install -d -m 0755 -o root -g root /workspace "$STATE_ROOT" "$STATE_DIR" "$AK_DIR"
 install -d -m 0700 -o root -g root "$SSH_STATE_DIR" "$TS_STATE_DIR"
 install -d -m 0755 -o root -g root "$MODELS_DIR"
 
@@ -54,6 +56,10 @@ if [ "$need_keys" = "1" ]; then
     fi
   done
 fi
+# Public fingerprints let the operator pin the first SSH connection using
+# Vast's authenticated instance logs; private host keys never leave the volume.
+log "SSH host-key fingerprint (verify through the provider before first SSH):"
+ssh-keygen -lf "$SSH_STATE_DIR/ssh_host_ed25519_key.pub"
 install -d -m 0755 /etc/ssh
 for f in "$SSH_STATE_DIR"/ssh_host_*; do
   base="$(basename "$f")"
@@ -107,4 +113,4 @@ if ! nvidia-smi --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then
   die "nvidia-smi reports no GPUs — host missing nvidia-container-runtime or device whitelist."
 fi
 
-log "ready: variant=$variant mount=$STATE_ROOT"
+log "ready: variant=$variant mount=/workspace state=$STATE_ROOT"

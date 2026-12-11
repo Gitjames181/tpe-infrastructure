@@ -1,7 +1,8 @@
 ---
 # ── Runtime-specific authorized_keys target ──
 # KVM: /etc/ssh/authorized_keys (container disk — matches sshd_config.j2).
-# Container: /var/lib/tpe-ai/state/authorized_keys (Vast volume — persists
+# Container: /var/lib/tpe-ai/state/authorized_keys (via the image's symlink
+# into the /workspace volume — persists
 # across recreation and matches the baked sshd_config.private's
 # AuthorizedKeysFile directive).
 - name: Select authorized_keys directory by runtime

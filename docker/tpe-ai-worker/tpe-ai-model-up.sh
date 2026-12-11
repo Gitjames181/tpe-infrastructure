@@ -16,10 +16,7 @@ for required in /etc/tpe-ai/worker.json /opt/tpe-ai/model-manifest.json; do
   fi
 done
 
-if ! mountpoint -q /var/lib/tpe-ai; then
-  log "FATAL: /var/lib/tpe-ai is not a mount point"
-  exit 1
-fi
+python3 /opt/tpe-ai/bin/check-state-volume.py
 
 cd /opt/tpe-ai
 exec /usr/bin/python3 /opt/tpe-ai/bootstrap.py

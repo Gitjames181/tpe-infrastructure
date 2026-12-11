@@ -96,8 +96,8 @@
       NVIDIA driver and /dev/net/tun first. No public-SSH fallback is installed.
   when: tpe_ai_runtime == 'kvm'
 
-- name: Inspect the persistent-volume mount (container mode)
-  ansible.builtin.command: findmnt -n -o SOURCE,TARGET,FSTYPE /var/lib/tpe-ai
+- name: Inspect the persistent-volume mount and state alias (container mode)
+  ansible.builtin.command: python3 /opt/tpe-ai/bin/check-state-volume.py
   register: _ai_state_mount
   changed_when: false
   failed_when: false
@@ -121,13 +121,16 @@
       - _ai_gpu.stdout | length > 0
       - _ai_state_mount.rc == 0
       - _ai_state_mount.stdout | length > 0
-      - _ai_state_mount.stdout.split()[1] == '/var/lib/tpe-ai'
+      - (_ai_state_mount.stdout | from_json).mount == '/workspace'
+      - (_ai_state_mount.stdout | from_json).state == '/workspace/tpe-ai-state'
+      - (_ai_state_mount.stdout | from_json).alias == '/var/lib/tpe-ai'
       - _ai_source_pin.content is defined
       - (_ai_source_pin.content | b64decode) is search('sha:\\s*' + tpe_ai_llama_git_sha)
     fail_msg: >-
       This playbook's container mode requires: the tpe-ai-worker image booted with
       ENTRYPOINT control (not Vast --ssh), a Vast persistent volume mounted at
-      /var/lib/tpe-ai/, and the baked llama-server's SOURCE_PIN matching
+      /workspace with /var/lib/tpe-ai linked to /workspace/tpe-ai-state,
+      and the baked llama-server's SOURCE_PIN matching
       tpe_ai_llama_git_sha. Check launch command, --link-volume, and image tag.
   when: tpe_ai_runtime == 'container'
 

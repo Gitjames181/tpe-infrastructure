@@ -52,8 +52,9 @@ def verify_file(path, item):
 
 def run(manifest_path):
     manifest, item = read_manifest(manifest_path)
-    if not os.path.ismount(STATE):
-        raise RuntimeError("The persistent volume must be mounted at /var/lib/tpe-ai")
+    # The baked guard checks /workspace's real mount and the stable state
+    # alias. os.path.ismount cannot validate a subdirectory or every bind mount.
+    subprocess.run(["python3", "/opt/tpe-ai/bin/check-state-volume.py"], check=True)
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="0")
     subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], check=True, env=env)
     devices = subprocess.run([BINARY, "--list-devices"], check=True, env=env,

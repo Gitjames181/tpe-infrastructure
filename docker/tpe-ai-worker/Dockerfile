@@ -3,7 +3,8 @@
 #   /opt/tpe-ai/llama/<version>/llama-server   (CUDA 12.8 build, SM 89/90/120)
 #   /opt/tpe-ai/{bootstrap,serve,config,acceptance}.py + model-manifest.json
 #   Tailscale 1.98.9 (userspace mode), openssh-server, s6-overlay.
-# Per-host state lives on the Vast volume mounted at /var/lib/tpe-ai/.
+# Vast mounts the volume at /workspace; /var/lib/tpe-ai is a compatibility
+# symlink into /workspace/tpe-ai-state for the pinned worker and SSH helpers.
 
 ARG CUDA_IMAGE_TAG=12.8.1-cudnn-devel-ubuntu24.04
 ARG CUDA_RUNTIME_TAG=12.8.1-cudnn-runtime-ubuntu24.04
@@ -149,6 +150,7 @@ COPY helpers/config.py          /opt/tpe-ai/config.py
 COPY helpers/acceptance.py      /opt/tpe-ai/acceptance.py
 COPY helpers/model-manifest.json /opt/tpe-ai/model-manifest.json
 COPY entrypoint-check.sh        /opt/tpe-ai/bin/entrypoint-check.sh
+COPY check-state-volume.py      /opt/tpe-ai/bin/check-state-volume.py
 COPY tailscaled-up.sh           /opt/tpe-ai/bin/tailscaled-up.sh
 COPY tpe-ai-model-up.sh         /opt/tpe-ai/bin/tpe-ai-model-up.sh
 COPY sshd_config.bootstrap      /opt/tpe-ai/share/sshd_config.bootstrap
@@ -157,13 +159,15 @@ COPY s6-rc.d/                   /etc/s6-overlay/s6-rc.d/
 
 RUN set -eux; \
     chmod 0755 /opt/tpe-ai/bin/entrypoint-check.sh \
+               /opt/tpe-ai/bin/check-state-volume.py \
                /opt/tpe-ai/bin/tailscaled-up.sh \
                /opt/tpe-ai/bin/tpe-ai-model-up.sh \
                /opt/tpe-ai/llama/${LLAMA_VERSION}/llama-server; \
     groupadd --system tpe-ai; \
-    useradd --system --gid tpe-ai --home-dir /var/lib/tpe-ai \
+    useradd --system --no-create-home --gid tpe-ai --home-dir /var/lib/tpe-ai \
             --shell /usr/sbin/nologin tpe-ai; \
-    install -d -m 0755 /opt/tpe-ai /etc/tpe-ai /var/lib/tpe-ai /run/tpe-ai /run/sshd; \
+    install -d -m 0755 /opt/tpe-ai /etc/tpe-ai /workspace /run/tpe-ai /run/sshd; \
+    ln -s /workspace/tpe-ai-state /var/lib/tpe-ai; \
     # /etc/ssh/sshd_config is a symlink the entrypoint oneshot re-targets per boot.
     rm -f /etc/ssh/sshd_config; \
     ln -s /opt/tpe-ai/share/sshd_config.bootstrap /etc/ssh/sshd_config; \

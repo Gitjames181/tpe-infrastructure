@@ -5,10 +5,17 @@ Use the custom `ghcr.io/gitjames181/tpe-ai-worker` image in Vast's
 host; the image supplies Ubuntu 24.04, CUDA userspace libraries, the pinned
 llama-server build, s6 and Tailscale.
 
-Mount a Vast persistent volume at `/var/lib/tpe-ai`. It holds the model
-cache, Tailscale state, SSH host keys and authorized keys. Volumes are tied
-to their physical machine. A replacement machine needs a new volume and a
-fresh model download.
+Mount the Vast persistent volume at **`/workspace`**. The image links
+`/var/lib/tpe-ai` to `/workspace/tpe-ai-state`, preserving the worker
+helpers' existing paths while keeping models, Tailscale state, SSH host
+keys and authorized keys on the volume. The image refuses ordinary
+directories, read-only/temporary mounts and redirected state links.
+Volumes remain tied to their physical machine; another machine needs a
+new volume and a fresh model download. KVM keeps its existing directory.
+
+The first live smoke test confirmed Vast rejects `/var/lib/tpe-ai` as a
+mount target. Do not pass that path to `--mount-path` or try a second bind
+mount through `--env`: the latter was ignored in the live test.
 
 Image-pull, cache-reuse and warm-up timings are targets until measured.
 A published candidate is not evidence of GPU inference acceptance.
@@ -36,20 +43,13 @@ and copy its `ghcr.io/gitjames181/tpe-ai-worker@sha256:...` reference.
 Use this immutable reference for the rental and `tpe_ai_image_ref`.
 Keep `:stable` unchanged until production acceptance.
 
-The first successful candidate was published on 2026-12-11 by
-[run #6](https://github.com/Gitjames181/tpe-infrastructure/actions/runs/48803722431),
-from infrastructure commit `2d53ff0b994b6605fa30b5e3d1d444e4f8cb58cd`.
-Its content tag is `74a267a0fc23`. The pinned Linux amd64 image is:
-
-```text
-ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
-```
-
-The workflow summary reports the enclosing OCI index
-`sha256:31517baad7120afe02cf4713543de3dc1c385c9ee10da5befdfd67eb88976fe5`;
-the deployment pin above selects its Linux amd64 image manifest directly.
-Build publication has passed; the GPU/network smoke test and production
-acceptance remain pending.
+The first image (content tag `74a267a0fc23`, amd64 digest beginning
+`7d96faac`) failed its live smoke test because it required the rejected
+mount target. **Do not deploy that digest.** The replacement must include
+`check-state-volume.py`, pass the GPU-free mounted-volume CI job, and use
+`--mount-path /workspace`. Copy the replacement digest from its successful
+build before launching another test. Live GPU/network acceptance remains
+pending.
 
 A push affecting the Docker files or pinned defaults triggers CI. An empty
 commit does not match the workflow's path filter. A cold CUDA build can take
@@ -109,9 +109,9 @@ inner quotes around the public key because it contains spaces.
 
 ```sh
 vastai create instance <GPU_OFFER_ID> \
-  --image ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a \
+  --image ghcr.io/gitjames181/tpe-ai-worker@sha256:<REPLACEMENT_DIGEST> \
   --disk 50 \
-  --link-volume <VOLUME_ID> --mount-path /var/lib/tpe-ai \
+  --link-volume <VOLUME_ID> --mount-path /workspace \
   --env '-p 22:22 -e TPE_AI_BOOT_ROOT_PUBKEY="<CONTROLLER_PUBKEY>"' \
   --direct \
   --label tpe-ai-worker \
@@ -137,8 +137,9 @@ against the [Vast CLI source](https://github.com/vast-ai/vast-cli/blob/master/va
 
 ## 5. Prove bootstrap access
 
-Verify the worker's SSH host-key fingerprint through the provider console
-and pin it on the controller before the strict Ansible connection.
+The image prints its ED25519 host-key fingerprint in the instance logs.
+Read it through Vast's authenticated logs/console and pin the matching
+key on the controller before the strict Ansible connection.
 
 ```sh
 ssh -i ~/.ssh/id_ed25519_tpe -p <MAPPED_SSH_PORT> root@<PUBLIC_IP>
@@ -147,7 +148,8 @@ ssh -i ~/.ssh/id_ed25519_tpe -p <MAPPED_SSH_PORT> root@<PUBLIC_IP>
 Inside the container:
 
 ```sh
-mountpoint /var/lib/tpe-ai
+mountpoint /workspace
+python3 /opt/tpe-ai/bin/check-state-volume.py
 nvidia-smi --query-gpu=name --format=csv,noheader
 cat /opt/tpe-ai/llama/current/SOURCE_PIN
 /opt/tpe-ai/llama/current/llama-server --list-devices
@@ -178,14 +180,14 @@ all:
           tpe_ai_bootstrap: true
           tpe_ai_runtime: container
           tpe_ai_hardware_profile: rtx_5090_x8
-          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
+          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:<REPLACEMENT_DIGEST>
           tpe_ai_tunnel_public_key: "<DEDICATED_GATEWAY_ED25519_PUBLIC_KEY>"
           tpe_ai_worker:
             vast_instance_id: "<INSTANCE_ID>"
             vast_host_id: "<HOST_ID>"
             vast_machine_id: "<MACHINE_ID>"
             vast_volume_id: "<VOLUME_ID>"
-            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
+            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:<REPLACEMENT_DIGEST>
 ```
 
 Run from the Ansible directory so its configuration and collection paths
@@ -248,8 +250,8 @@ and inference result. Promote only the exact accepted digest to `:stable`.
 
 ## Rotation and restart
 
-For same-machine recreation, retain the volume and attach it to the new
-container. Persisted Tailscale state, SSH host keys and `cutover_complete`
+For same-machine recreation, retain the volume and attach it at
+`/workspace` in the new container. Persisted Tailscale state, SSH host keys and `cutover_complete`
 restore private SSH.
 
 **Re-run the playbook through the generated private inventory after a

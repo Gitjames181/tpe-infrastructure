@@ -1,9 +1,10 @@
 ---
-# Published container candidate; live GPU/network acceptance is still pending.
+# The first candidate failed the Vast mount-path smoke test.
+# Replacement digest is filled only after the corrected build passes CI.
 # Supply actual rental details through the local bootstrap inventory overlay.
 # This file does not activate a host in inventory/hosts.yml.
 tpe_ai_runtime: container
-tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
+tpe_ai_image_ref: ""  # Block deployment until the replacement image is published.
 
 # Production profile. Do not run this profile on the single-GPU smoke rental.
 # Require eight RTX 5090s, at least 800 GiB allocated RAM and 32 vCPUs.

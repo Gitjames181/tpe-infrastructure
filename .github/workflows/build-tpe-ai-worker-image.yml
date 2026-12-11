@@ -17,6 +17,8 @@ on:
       - 'docker/tpe-ai-worker/**'
       - 'ansible/roles/tpe_ai_worker/defaults/main.yml'
       - '.github/workflows/build-tpe-ai-worker-image.yml'
+      - 'tests/test_ai_volume.py'
+      - 'tests/run_ai_volume_container_test.sh'
   workflow_dispatch:
     inputs:
       promote_to_stable:
@@ -38,7 +40,18 @@ env:
   TPE_AI_STACK_REPO: Gitjames181/tpe-ai-stack
 
 jobs:
+  volume-contract:
+    name: Check the mounted-volume contract without a GPU
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check invalid paths and persistent state reuse
+        run: python3 -m unittest discover -s tests -p test_ai_volume.py
+      - name: Exercise real Docker mounts and recreation
+        run: bash tests/run_ai_volume_container_test.sh
+
   build:
+    needs: volume-contract
     runs-on: ubuntu-latest
     outputs:
       image_tag: ${{ steps.build.outputs.image_tag }}
@@ -106,6 +119,7 @@ jobs:
               sha256sum \
                 docker/tpe-ai-worker/Dockerfile \
                 docker/tpe-ai-worker/entrypoint-check.sh \
+                docker/tpe-ai-worker/check-state-volume.py \
                 docker/tpe-ai-worker/tailscaled-up.sh \
                 docker/tpe-ai-worker/tpe-ai-model-up.sh \
                 docker/tpe-ai-worker/sshd_config.bootstrap \

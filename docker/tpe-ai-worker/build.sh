@@ -69,6 +69,9 @@ hash_input=$(
     printf '%s\n' "$TAILSCALE_VERSION" "$STACK_REVISION"
     sha256sum "$SCRIPT_DIR/Dockerfile" \
               "$SCRIPT_DIR/entrypoint-check.sh" \
+              "$SCRIPT_DIR/check-state-volume.py" \
+              "$SCRIPT_DIR/tailscaled-up.sh" \
+              "$SCRIPT_DIR/tpe-ai-model-up.sh" \
               "$SCRIPT_DIR/sshd_config.bootstrap" \
               "$SCRIPT_DIR/sshd_config.private"
     find "$SCRIPT_DIR/s6-rc.d" -type f -print0 | sort -z | xargs -0 sha256sum
