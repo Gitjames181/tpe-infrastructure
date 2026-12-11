@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # TPE AI worker — container-mode image. Baked artifacts:
-#   /opt/tpe-ai/llama/<sha>/bin/llama-server   (CUDA 12.8 build, SM 89/90/120)
+#   /opt/tpe-ai/llama/<version>/llama-server   (CUDA 12.8 build, SM 89/90/120)
 #   /opt/tpe-ai/{bootstrap,serve,config,acceptance}.py + model-manifest.json
 #   Tailscale 1.98.9 (userspace mode), openssh-server, s6-overlay.
 # Per-host state lives on the Vast volume mounted at /var/lib/tpe-ai/.
@@ -43,13 +43,16 @@ RUN cd llama.cpp \
 
 # Materialize an ORIGIN-local layout so the server resolves its .so neighbours
 # at runtime without LD_LIBRARY_PATH or system installs.
+# The binary lives alongside its .so's directly under the version dir — matches
+# worker/config.py BINARY = /opt/tpe-ai/llama/current/llama-server (no bin/
+# subdir), identical to the KVM role's artefact placement loop.
 RUN set -eux; \
-    install -d /out/bin; \
-    cp /src/llama.cpp/build/bin/llama-server /out/bin/; \
-    find /src/llama.cpp/build -maxdepth 4 -name 'lib*.so*' -exec cp -a {} /out/bin/ \; ; \
+    install -d /out; \
+    cp /src/llama.cpp/build/bin/llama-server /out/; \
+    find /src/llama.cpp/build -maxdepth 4 -name 'lib*.so*' -exec cp -a {} /out/ \; ; \
     printf 'sha: %s\ncuda: 12.8.1\narchs: %s\nversion: %s\n' \
       "$(cat /src/llama.sha)" "$CUDA_ARCHS" "$LLAMA_VERSION" > /out/SOURCE_PIN; \
-    ls -la /out/bin
+    ls -la /out
 
 # ─── runtime ───────────────────────────────────────────────────────────────
 FROM nvidia/cuda:${CUDA_RUNTIME_TAG}
@@ -99,8 +102,7 @@ RUN set -eux; \
 
 # Baked llama-server + helpers. Helpers are copied from the CI-staged
 # tpe-ai-stack checkout (see .github/workflows/build-tpe-ai-worker-image.yml).
-COPY --from=builder /out/bin/ /opt/tpe-ai/llama/${LLAMA_VERSION}/bin/
-COPY --from=builder /out/SOURCE_PIN /opt/tpe-ai/llama/${LLAMA_VERSION}/SOURCE_PIN
+COPY --from=builder /out/ /opt/tpe-ai/llama/${LLAMA_VERSION}/
 RUN ln -s "${LLAMA_VERSION}" /opt/tpe-ai/llama/current
 
 COPY helpers/bootstrap.py       /opt/tpe-ai/bootstrap.py
@@ -118,8 +120,8 @@ COPY s6-rc.d/                   /etc/s6-overlay/s6-rc.d/
 RUN set -eux; \
     chmod 0755 /opt/tpe-ai/bin/entrypoint-check.sh \
                /opt/tpe-ai/bin/tailscaled-up.sh \
-               /opt/tpe-ai/bin/tpe-ai-model-up.sh; \
-    chmod 0755 /opt/tpe-ai/llama/${LLAMA_VERSION}/bin/llama-server; \
+               /opt/tpe-ai/bin/tpe-ai-model-up.sh \
+               /opt/tpe-ai/llama/${LLAMA_VERSION}/llama-server; \
     groupadd --system tpe-ai; \
     useradd --system --gid tpe-ai --home-dir /var/lib/tpe-ai \
             --shell /usr/sbin/nologin tpe-ai; \

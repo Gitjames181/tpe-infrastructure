@@ -74,11 +74,12 @@ jobs:
           repository: ${{ env.TPE_AI_STACK_REPO }}
           ref: ${{ steps.pins.outputs.STACK_REVISION }}
           path: tpe-ai-stack
-          # When the stack repo is public, the default GITHUB_TOKEN is enough.
-          # If the stack repo goes private, add a fine-grained PAT with
-          # contents:read on Gitjames181/tpe-ai-stack as TPE_AI_STACK_PAT
-          # and swap the next line to `token: ${{ secrets.TPE_AI_STACK_PAT }}`.
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # Cross-repo read requires a fine-grained PAT when the stack repo
+          # is private. Set `TPE_AI_STACK_PAT` under this repo's Actions
+          # secrets (fine-grained, scoped to Gitjames181/tpe-ai-stack with
+          # Contents: read-only). If the stack repo is public and the PAT
+          # secret is unset, the default GITHUB_TOKEN is used.
+          token: ${{ secrets.TPE_AI_STACK_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Stage worker helpers into the build context
         run: |
