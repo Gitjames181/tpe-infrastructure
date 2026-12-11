@@ -1,42 +1,20 @@
 ---
-# Vast.ai 8x RTX 5090 KVM instance provisioning
-# This is a disposable, swappable worker. Update instance details when rotating.
+# Published container candidate; live GPU/network acceptance is still pending.
+# Supply actual rental details through the local bootstrap inventory overlay.
+# This file does not activate a host in inventory/hosts.yml.
+tpe_ai_runtime: container
+tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
 
-# VPN IP assigned by Headscale at enrollment (placeholder; updates after enrollment)
-vpn_ip: "100.64.0.11"
-
-# AI Worker runtime configuration
-tpe_ai_worker:
-  # Vast.ai instance metadata (UPDATE THESE WHEN ROTATING INSTANCES)
-  vast_instance_id: "65162941"
-  vast_host_id: "254465"
-  vast_machine_id: "48714"
-
-  # GPU specs for validation and monitoring
-  gpu_model: "8x RTX 5090"
-  vram_gb: 256
-  max_cuda_version: "13.4"
-
-  # Model serving constraints
-  max_context_tokens: 131072
-
-  # Runtime environment — Vast ships this image as a KVM VM template using
-  # the dated tag vastai/kvm:ubuntu_cli_22.04-2025-05-16 via template_hash
-  # b7942f6bbc4374893ff66eb78145bbac (the :latest tag does not exist on
-  # Docker Hub); the guest is upgraded in-place to Ubuntu 24.04 after first
-  # boot to match the CUDA 12.8 build host of the pinned llama.cpp runtime.
-  image_expected: "docker.io/vastai/kvm:ubuntu_cli_22.04-2025-05-16"
-
-# Hardware profile — this host is 8x RTX 5090 Blackwell 32 GB. ~255 GB of
-# combined VRAM holds attention and a slice of FFN experts; the remaining
-# experts live in host RAM once the page cache warms. 1133 GB of host RAM
-# comfortably holds the full 850 GB weight set.
+# Production profile. Do not run this profile on the single-GPU smoke rental.
+# Require eight RTX 5090s, at least 800 GiB allocated RAM and 32 vCPUs.
 tpe_ai_hardware_profile: rtx_5090_x8
 
-# Vast's KVM NAT only advertises one DHCP resolver (10.0.2.3), but the fleet's
-# dns_client role requires exactly two proven non-VPN fallbacks before closing
-# public SSH. Cloudflare is the explicit manual override; both get probed over
-# UDP/53 before being written to /etc/resolv.conf, so a bad value here fails
-# the run rather than bricking DNS on the box.
-dns_fallback_resolvers:
-  - 1.1.1.1
+tpe_ai_worker:
+  vast_instance_id: ""
+  vast_host_id: ""
+  vast_machine_id: ""
+  vast_volume_id: ""
+  image_expected: "{{ tpe_ai_image_ref }}"
+
+# Headscale enrollment records the actual vpn_ip at runtime. Do not retain
+# the destroyed rental's address, IDs or KVM image in this container baseline.

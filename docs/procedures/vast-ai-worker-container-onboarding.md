@@ -37,6 +37,21 @@ and copy its `ghcr.io/gitjames181/tpe-ai-worker@sha256:...` reference.
 Use this immutable reference for the rental and `tpe_ai_image_ref`.
 Keep `:stable` unchanged until production acceptance.
 
+The first successful candidate was published on 2026-12-11 by
+[run #6](https://github.com/Gitjames181/tpe-infrastructure/actions/runs/48803722431),
+from infrastructure commit `2d53ff0b994b6605fa30b5e3d1d444e4f8cb58cd`.
+Its content tag is `74a267a0fc23`. The pinned Linux amd64 image is:
+
+```text
+ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
+```
+
+The workflow summary reports the enclosing OCI index
+`sha256:31517baad7120afe02cf4713543de3dc1c385c9ee10da5befdfd67eb88976fe5`;
+the deployment pin above selects its Linux amd64 image manifest directly.
+Build publication has passed; the GPU/network smoke test and production
+acceptance remain pending.
+
 A push affecting the Docker files or pinned defaults triggers CI. An empty
 commit does not match the workflow's path filter. A cold CUDA build can take
 about an hour on the hosted runner; subsequent builds can reuse its cache.
@@ -95,7 +110,7 @@ inner quotes around the public key because it contains spaces.
 
 ```sh
 vastai create instance <GPU_OFFER_ID> \
-  --image ghcr.io/gitjames181/tpe-ai-worker@sha256:<DIGEST> \
+  --image ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a \
   --login '-u <GHCR_USER> -p <READ_PAT> ghcr.io' \
   --disk 50 \
   --link-volume <VOLUME_ID> --mount-path /var/lib/tpe-ai \
@@ -160,14 +175,14 @@ all:
           tpe_ai_bootstrap: true
           tpe_ai_runtime: container
           tpe_ai_hardware_profile: rtx_5090_x8
-          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:<DIGEST>
+          tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
           tpe_ai_tunnel_public_key: "<DEDICATED_GATEWAY_ED25519_PUBLIC_KEY>"
           tpe_ai_worker:
             vast_instance_id: "<INSTANCE_ID>"
             vast_host_id: "<HOST_ID>"
             vast_machine_id: "<MACHINE_ID>"
             vast_volume_id: "<VOLUME_ID>"
-            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:<DIGEST>
+            image_expected: ghcr.io/gitjames181/tpe-ai-worker@sha256:7d96faac67bb70bb36a96ef2e799e7a7ee385ae8c539d9ab4c6af7922cb9052a
 ```
 
 Run from the Ansible directory so its configuration and collection paths
@@ -254,6 +269,19 @@ Use a single RTX 4090 and a 50 GB volume on the same machine. SM89 is
 included in the image; RTX 3090's SM86 is not. Target less than $1/hour and
 keep the total GPU, storage and transfer cost within the agreed smoke
 budget.
+
+Search without creating a rental:
+
+```sh
+vastai search offers \
+  'gpu_name=RTX_4090 num_gpus=1 cpu_arch=amd64 cuda_vers>=12.8 rentable=true verified=true direct_port_count>=1 dph_total<1' \
+  --type on-demand --storage 50 --order dph_total --limit 5 --raw
+```
+
+The search price includes the requested container storage; inspect separate
+volume and transfer charges before choosing an offer. Use the returned
+machine ID to search for a 50 GB volume on the same machine. Launch with
+the pinned image above and label the disposable instance `tpe-ai-smoke`.
 
 Use `search volumes` for that machine and then:
 
