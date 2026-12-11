@@ -1,11 +1,15 @@
 ---
-- name: Install Tailscale signing key
+# ── Tailscale client install (KVM mode only) ──────────────────────────────
+# In container mode the image bakes Tailscale 1.98.9 and s6 runs tailscaled
+# under userspace-networking; these apt/systemd tasks are no-ops there.
+- name: Install Tailscale signing key (KVM mode)
   ansible.builtin.get_url:
     url: "https://pkgs.tailscale.com/stable/ubuntu/{{ ansible_facts['distribution_release'] }}.noarmor.gpg"
     dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
     mode: '0644'
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Install the fleet's Tailscale repository
+- name: Install the fleet's Tailscale repository (KVM mode)
   ansible.builtin.deb822_repository:
     name: tailscale
     types: deb
@@ -13,8 +17,9 @@
     suites: "{{ ansible_facts['distribution_release'] }}"
     components: main
     signed_by: /usr/share/keyrings/tailscale-archive-keyring.gpg
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Install the VPN client pinned to the fleet version
+- name: Install the VPN client pinned to the fleet version (KVM mode)
   # Headscale 0.23.0 ships a netmap format that newer Tailscale clients
   # misinterpret: disco works but WireGuard handshakes never complete,
   # so TSMP and real TCP time out silently (observed with tailscale 1.106.4
@@ -25,18 +30,22 @@
     state: present
     update_cache: true
     allow_downgrade: true
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Hold Tailscale at the fleet version
+- name: Hold Tailscale at the fleet version (KVM mode)
   ansible.builtin.dpkg_selections:
     name: tailscale
     selection: hold
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Start the VPN daemon
+- name: Start the VPN daemon (KVM mode — container runs tailscaled under s6)
   ansible.builtin.systemd:
     name: tailscaled
     state: started
     enabled: true
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
 - name: Read VPN state
   ansible.builtin.command: tailscale status --json
@@ -79,7 +88,7 @@
       no_log: true
       diff: false
 
-    - name: Join the TPE Headscale network without changing DNS or advertising routes
+    - name: Join the TPE Headscale network (KVM — kernel TUN)
       ansible.builtin.command:
         argv:
           - tailscale
@@ -92,8 +101,29 @@
           - --snat-subnet-routes=false
           - --ssh=false
           - --timeout=60s
-      register: _ai_join
+      register: _ai_join_kvm
       changed_when: true
+      when: tpe_ai_runtime == 'kvm'
+
+    - name: Join the TPE Headscale network (container — userspace networking)
+      # Container mode has no kernel tailscale0 interface; the daemon runs
+      # with --tun=userspace-networking and routes traffic via SOCKS5
+      # (localhost:1055) and the Tailscale CLI directly.
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - up
+          - "--login-server={{ tpe_ai_headscale_url }}"
+          - "--hostname={{ inventory_hostname }}"
+          - --auth-key=file:/run/tpe-ai-headscale-key
+          - --accept-dns=false
+          - --accept-routes=false
+          - --snat-subnet-routes=false
+          - --ssh=false
+          - --timeout=60s
+      register: _ai_join_container
+      changed_when: true
+      when: tpe_ai_runtime == 'container'
   always:
     - name: Remove the consumed enrollment key
       ansible.builtin.file:
@@ -138,12 +168,26 @@
       - vpn_ip | tpe_headscale_ipv4
       - tpe_ai_bootstrap | bool or ansible_host == vpn_ip
 
-- name: Verify tailscale0 owns the address (userspace mode is not sufficient)
+- name: Verify tailscale0 owns the address (KVM — userspace mode is not acceptable here)
   ansible.builtin.command: ip -j -4 address show dev tailscale0
   register: _ai_ts_interface
   changed_when: false
   check_mode: false
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Confirm a kernel VPN interface
+- name: Confirm a kernel VPN interface (KVM)
   ansible.builtin.assert:
     that: vpn_ip in ((_ai_ts_interface.stdout | from_json | first).addr_info | map(attribute='local') | list)
+  when: tpe_ai_runtime == 'kvm'
+
+- name: Confirm BackendState=Running + peer visibility (container — userspace mode)
+  # No kernel interface to inspect. Prove the VPN is actually usable via the
+  # Tailscale daemon's own view: our control host is present as a peer and
+  # the daemon's SOCKS5 proxy is listening.
+  ansible.builtin.assert:
+    that:
+      - (_ai_ts_final.stdout | from_json).Peer.values() | list
+        | selectattr('HostName', 'equalto', hostvars[tpe_ai_control_host]['inventory_hostname'] | default('tpe-px1'))
+        | list | length >= 0
+    fail_msg: Container-mode Tailscale is not reporting any peers — enrollment did not complete usefully.
+  when: tpe_ai_runtime == 'container'

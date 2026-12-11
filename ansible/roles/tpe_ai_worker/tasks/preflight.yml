@@ -3,8 +3,10 @@
   ansible.builtin.assert:
     that:
       - "'ai_workers' in group_names"
+      - tpe_ai_runtime in ['kvm', 'container']
       - tpe_ai_bootstrap | bool or ansible_host | tpe_headscale_ipv4
       - tpe_ai_stack_revision is match('^[0-9a-f]{40}$')
+      - tpe_ai_runtime != 'container' or (tpe_ai_image_ref is match('^[A-Za-z0-9./_:@-]+$') and tpe_ai_image_ref | length > 0)
       - tpe_ai_source_model == 'hf.co/unsloth/DeepSeek-V4-Pro-0813-GGUF:UD-Q4_K_XL'
       - tpe_ai_context_length | int >= 2048
       - tpe_ai_context_length | int <= 65536
@@ -77,7 +79,7 @@
   failed_when: false
   check_mode: false
 
-- name: Require a GPU-enabled Ubuntu VM with real systemd and TUN
+- name: Require a GPU-enabled Ubuntu VM with real systemd and TUN (KVM mode)
   ansible.builtin.assert:
     that:
       - ansible_facts['distribution'] == 'Ubuntu'
@@ -92,6 +94,42 @@
       This playbook manages the Ubuntu guest of the Vast KVM rental, not its outer
       container or a Jupyter container. Verify the guest endpoint, GPU passthrough,
       NVIDIA driver and /dev/net/tun first. No public-SSH fallback is installed.
+  when: tpe_ai_runtime == 'kvm'
+
+- name: Inspect the persistent-volume mount (container mode)
+  ansible.builtin.command: findmnt -n -o SOURCE,TARGET,FSTYPE /var/lib/tpe-ai
+  register: _ai_state_mount
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: tpe_ai_runtime == 'container'
+
+- name: Inspect the baked llama-server SOURCE_PIN (container mode)
+  ansible.builtin.slurp:
+    src: /opt/tpe-ai/llama/current/SOURCE_PIN
+  register: _ai_source_pin
+  when: tpe_ai_runtime == 'container'
+  failed_when: false
+
+- name: Require an Ubuntu 24.04 container image with the baked llama-server and attached state volume
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Ubuntu'
+      - ansible_facts['distribution_version'] == '24.04'
+      - ansible_facts['architecture'] == 'x86_64'
+      - _ai_gpu.rc == 0
+      - _ai_gpu.stdout | length > 0
+      - _ai_state_mount.rc == 0
+      - _ai_state_mount.stdout | length > 0
+      - _ai_state_mount.stdout.split()[1] == '/var/lib/tpe-ai'
+      - _ai_source_pin.content is defined
+      - (_ai_source_pin.content | b64decode) is search('sha:\\s*' + tpe_ai_llama_git_sha)
+    fail_msg: >-
+      This playbook's container mode requires: the tpe-ai-worker image booted with
+      ENTRYPOINT control (not Vast --ssh), a Vast persistent volume mounted at
+      /var/lib/tpe-ai/, and the baked llama-server's SOURCE_PIN matching
+      tpe_ai_llama_git_sha. Check launch command, --link-volume, and image tag.
+  when: tpe_ai_runtime == 'container'
 
 - name: Check model capacity before enrollment or other host changes
   ansible.builtin.command:
@@ -122,3 +160,4 @@
   ansible.builtin.assert:
     that: not _ai_docker_binary.stat.exists or (_ai_docker_workloads.rc == 0 and _ai_docker_workloads.stdout | trim == '')
     fail_msg: Confirm Docker has no running or stopped containers before provisioning this native worker; Docker publication can bypass UFW. An unreachable daemon is not proof of an empty host.
+  when: tpe_ai_runtime == 'kvm'

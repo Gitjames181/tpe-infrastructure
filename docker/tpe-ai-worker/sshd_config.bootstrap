@@ -1,0 +1,40 @@
+# TPE AI worker — sshd config, BOOTSTRAP variant.
+# Active only on first boot (no /var/lib/tpe-ai/state/cutover_complete yet).
+# Listens on 0.0.0.0:22 so Ansible can reach the container via Vast's
+# --direct port mapping and perform the Headscale enrollment that lets
+# us switch to the PRIVATE variant.
+#
+# This file is baked into the image and is read-only at runtime. The
+# entrypoint oneshot symlinks /etc/ssh/sshd_config at it on first boot.
+
+Port 22
+AddressFamily inet
+ListenAddress 0.0.0.0
+
+# Host keys and admin keys live on the persistent volume (the oneshot
+# symlinks /etc/ssh/ssh_host_* at /var/lib/tpe-ai/state/ssh/*).
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+AuthorizedKeysFile /var/lib/tpe-ai/state/authorized_keys/%u
+
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+ChallengeResponseAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+
+# Only the operator's root key exists on first boot; no tpe-ai-tunnel yet.
+AllowUsers root
+
+X11Forwarding no
+PrintMotd no
+AcceptEnv LANG LC_*
+
+# Keep this listener up long enough to run Ansible once; after cutover the
+# PRIVATE variant replaces it and this file is no longer referenced.
+ClientAliveInterval 60
+ClientAliveCountMax 3
+
+Subsystem sftp /usr/lib/openssh/sftp-server

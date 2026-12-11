@@ -1,0 +1,5 @@
+#!/command/execlineb -P
+# sshd longrun. The config target is chosen by the entrypoint-check oneshot
+# (symlinks /etc/ssh/sshd_config at either bootstrap or private variant).
+fdmove -c 2 1
+/usr/sbin/sshd -D -e -f /etc/ssh/sshd_config

@@ -1,0 +1,10 @@
+#!/command/execlineb -P
+# tailscaled longrun, userspace-networking mode (no /dev/net/tun required).
+# State persists on the Vast volume so re-auth happens automatically on
+# container recreation.
+fdmove -c 2 1
+/usr/sbin/tailscaled
+  --state=/var/lib/tpe-ai/state/tailscaled/tailscaled.state
+  --socket=/var/run/tailscale/tailscaled.sock
+  --tun=userspace-networking
+  --socks5-server=localhost:1055

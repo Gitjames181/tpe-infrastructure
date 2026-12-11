@@ -12,44 +12,53 @@
 - ansible.builtin.meta: end_host
   when: ansible_check_mode and tpe_ai_bootstrap | bool
 
-- name: Apply the fleet base configuration
+- name: Apply the fleet base configuration (KVM mode)
   ansible.builtin.include_role:
     name: common
   vars:
     common_upgrade_packages: false
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Establish proven VPN-independent DNS before enrollment
+- name: Establish proven VPN-independent DNS before enrollment (KVM mode)
   ansible.builtin.include_role:
     name: dns_client
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Require two proven fallback resolvers
+- name: Require two proven fallback resolvers (KVM mode)
   ansible.builtin.assert:
     that: dns_chosen_fallbacks | length == 2
     fail_msg: Two working non-VPN DNS resolvers are required before private-only access.
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
 - ansible.builtin.import_tasks: headscale.yml
 - ansible.builtin.import_tasks: private_access.yml
 
-- name: Apply the AI worker firewall profile
+- name: Apply the AI worker firewall profile (KVM mode)
   ansible.builtin.include_role:
     name: ufw
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Apply fleet SSH abuse detection
+- name: Apply fleet SSH abuse detection (KVM mode)
   ansible.builtin.include_role:
     name: fail2ban
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Apply fleet intrusion detection
+- name: Apply fleet intrusion detection (KVM mode)
   ansible.builtin.include_role:
     name: crowdsec
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Apply fleet monitoring over the VPN
+- name: Apply fleet monitoring over the VPN (KVM mode)
   ansible.builtin.include_role:
     name: netdata
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Reconcile DNS last, following the fleet role order
+- name: Reconcile DNS last, following the fleet role order (KVM mode)
   ansible.builtin.include_role:
     name: dns_client
+  when: tpe_ai_runtime == 'kvm'
 
 - name: Apply pending service configuration
   ansible.builtin.meta: flush_handlers
@@ -65,10 +74,15 @@
   delegate_to: "{{ tpe_ai_gateway_host }}"
   when: not ansible_check_mode
 
-- name: Prove the enrolled Headscale identity before downloading or starting inference
+- name: Prove the enrolled Headscale identity before downloading or starting inference (KVM mode)
+  # KVM-mode-only: /usr/local/sbin/tpe-ai-wait-vpn is installed by
+  # private_access.yml in KVM mode. Container-mode runs an equivalent s6
+  # oneshot (tailscaled-up) and the enrollment is verified in headscale.yml.
   ansible.builtin.command: /usr/local/sbin/tpe-ai-wait-vpn
   changed_when: false
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
 - ansible.builtin.import_tasks: network_verify.yml
 

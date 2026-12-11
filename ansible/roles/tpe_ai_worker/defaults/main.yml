@@ -1,4 +1,23 @@
 ---
+# ── Runtime selection ──────────────────────────────────────────────────────
+# `kvm` is the legacy Vast KVM path (full in-guest install + build).
+# `container` is the pivoted path — the worker runs as a Vast container from
+# a pre-baked Docker image published by docker/tpe-ai-worker/, with model
+# state and TLS/SSH identity on a same-host Vast persistent volume mounted
+# at /var/lib/tpe-ai/. The container image bakes Ubuntu 24.04 + CUDA 12.8 +
+# llama-server + Tailscale 1.98.9, so the role skips the OS/driver/build
+# work that KVM mode performs in-guest.
+tpe_ai_runtime: container
+tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker:stable
+# Optional pin by digest. When set, overrides :<tag> at launch time and is
+# asserted by preflight against the live image reference. Leave empty to
+# follow whatever :stable points at today.
+tpe_ai_image_digest: ""
+# Short-lived Headscale pre-auth key, read from vault in container mode. In
+# KVM mode the role performs its own interactive enrollment flow and this is
+# unused.
+tpe_ai_tailscale_authkey: ""
+
 tpe_ai_bootstrap: false
 tpe_ai_control_host: "{{ groups['control'][0] }}"
 tpe_ai_gateway_host: "{{ groups['compute'][0] }}"

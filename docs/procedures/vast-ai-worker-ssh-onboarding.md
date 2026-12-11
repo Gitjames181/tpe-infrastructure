@@ -1,4 +1,10 @@
-# Vast.ai AI worker — SSH onboarding procedure
+# Vast.ai AI worker — SSH onboarding procedure (KVM mode)
+
+> **Container-mode is the primary path now.** See
+> [`vast-ai-worker-container-onboarding.md`](vast-ai-worker-container-onboarding.md)
+> for rotating the worker as a Vast container with a baked GHCR image + a
+> persistent Vast volume (`tpe_ai_runtime: container`). This runbook covers
+> the legacy KVM escape hatch (`tpe_ai_runtime: kvm`).
 
 This is the official, reproducible procedure for getting SSH working on a fresh
 Vast.ai GPU instance before anything else (Ansible bootstrap, Headscale

@@ -1,9 +1,10 @@
 ---
 - name: Restart private AI SSH
-  # Reload systemd so new drop-ins (ssh.socket ListenStream pin, ssh.service
-  # VPN wait) are picked up, then cycle the socket first so the new bind takes
-  # effect, then the service so sshd re-reads its config. On 24.04 the socket
-  # owns the listener; on 22.04 the service does — handling both covers it.
+  # KVM: reload systemd so new drop-ins (ssh.socket ListenStream pin,
+  # ssh.service VPN wait) are picked up, then cycle socket+service.
+  # Container: s6-overlay supervises sshd directly; send it SIGTERM via
+  # s6-svc -r so it re-exec's with the new /etc/ssh/sshd_config symlink
+  # target. daemon_reload / socket activation does not exist in-container.
   ansible.builtin.systemd:
     name: "{{ item }}"
     state: restarted
@@ -13,7 +14,18 @@
     - ssh.socket
     - ssh
   failed_when: false
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
+
+- name: Restart private AI SSH (container)
+  ansible.builtin.command: s6-svc -r /run/service/sshd
+  changed_when: true
+  failed_when: false
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'container'
+  listen: Restart private AI SSH
 
 - name: Reconcile AI runtime
   ansible.builtin.include_tasks: "{{ role_path }}/tasks/reconcile.yml"

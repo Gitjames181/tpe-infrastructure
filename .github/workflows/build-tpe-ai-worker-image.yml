@@ -1,0 +1,197 @@
+name: build-tpe-ai-worker-image
+
+# Builds and publishes the TPE AI worker container image to GHCR.
+# The image tag is a 12-char content hash of the Dockerfile + llama.cpp SHA +
+# CUDA version + Tailscale version + worker-helper bytes from the pinned
+# tpe-ai-stack checkout. Pin bumps in ansible/roles/tpe_ai_worker/defaults/main.yml
+# trigger a rebuild even when nothing under docker/ changes.
+#
+# Only :candidate is pushed automatically. Promotion of :stable to a digest is
+# manual via workflow_dispatch with `promote_to_stable: true`, after a smoke
+# rental has validated the image.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docker/tpe-ai-worker/**'
+      - 'ansible/roles/tpe_ai_worker/defaults/main.yml'
+      - '.github/workflows/build-tpe-ai-worker-image.yml'
+  workflow_dispatch:
+    inputs:
+      promote_to_stable:
+        description: 'Promote the built tag to :stable (requires smoke rental to have passed)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-tpe-ai-worker-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: gitjames181/tpe-ai-worker
+  TPE_AI_STACK_REPO: Gitjames181/tpe-ai-stack
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.build.outputs.image_tag }}
+      image_digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout tpe-infrastructure
+        uses: actions/checkout@v4
+
+      - name: Read pinned versions from defaults/main.yml
+        id: pins
+        run: |
+          set -euo pipefail
+          DEFAULTS=ansible/roles/tpe_ai_worker/defaults/main.yml
+          read_pin() {
+            grep -E "^$1:" "$DEFAULTS" | head -n 1 \
+              | sed -E 's/^[^:]+:[[:space:]]*"?([^"]+)"?.*$/\1/'
+          }
+          LLAMA_SHA="$(read_pin tpe_ai_llama_git_sha)"
+          LLAMA_VERSION="$(read_pin tpe_ai_llama_version)"
+          LLAMA_REPO="$(read_pin tpe_ai_llama_git_repo)"
+          TAILSCALE_VERSION="$(read_pin tpe_ai_tailscale_version)"
+          STACK_REVISION="$(read_pin tpe_ai_stack_revision)"
+          for n in LLAMA_SHA LLAMA_VERSION LLAMA_REPO TAILSCALE_VERSION STACK_REVISION; do
+            v="${!n}"
+            [ -n "$v" ] || { echo "::error::missing $n in defaults/main.yml"; exit 1; }
+            echo "$n=$v" >> "$GITHUB_OUTPUT"
+            echo "$n=$v"
+          done
+
+      - name: Checkout pinned tpe-ai-stack revision
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TPE_AI_STACK_REPO }}
+          ref: ${{ steps.pins.outputs.STACK_REVISION }}
+          path: tpe-ai-stack
+          # When the stack repo is public, the default GITHUB_TOKEN is enough.
+          # If the stack repo goes private, add a fine-grained PAT with
+          # contents:read on Gitjames181/tpe-ai-stack as TPE_AI_STACK_PAT
+          # and swap the next line to `token: ${{ secrets.TPE_AI_STACK_PAT }}`.
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage worker helpers into the build context
+        run: |
+          set -euo pipefail
+          mkdir -p docker/tpe-ai-worker/helpers
+          for f in bootstrap.py serve.py config.py acceptance.py model-manifest.json; do
+            cp "tpe-ai-stack/worker/$f" "docker/tpe-ai-worker/helpers/$f"
+          done
+          ls -la docker/tpe-ai-worker/helpers/
+
+      - name: Compute the content-hash image tag
+        id: tag
+        run: |
+          set -euo pipefail
+          # The tag binds Dockerfile + pins + staged helpers to the image.
+          HASH_INPUT=$(
+            {
+              printf '%s\n' \
+                "${{ steps.pins.outputs.LLAMA_SHA }}" \
+                "${{ steps.pins.outputs.LLAMA_VERSION }}" \
+                "${{ steps.pins.outputs.LLAMA_REPO }}" \
+                "${{ steps.pins.outputs.TAILSCALE_VERSION }}" \
+                "${{ steps.pins.outputs.STACK_REVISION }}"
+              sha256sum \
+                docker/tpe-ai-worker/Dockerfile \
+                docker/tpe-ai-worker/entrypoint-check.sh \
+                docker/tpe-ai-worker/tailscaled-up.sh \
+                docker/tpe-ai-worker/tpe-ai-model-up.sh \
+                docker/tpe-ai-worker/sshd_config.bootstrap \
+                docker/tpe-ai-worker/sshd_config.private
+              find docker/tpe-ai-worker/s6-rc.d -type f -print0 \
+                | sort -z | xargs -0 sha256sum
+              for f in docker/tpe-ai-worker/helpers/*; do
+                sha256sum "$f"
+              done
+            }
+          )
+          TAG=$(printf '%s' "$HASH_INPUT" | sha256sum | cut -c1-12)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${REGISTRY}/${IMAGE_NAME}:${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Image tag: $TAG"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push :<tag> and :candidate
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/tpe-ai-worker
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            LLAMA_GIT_REPO=${{ steps.pins.outputs.LLAMA_REPO }}
+            LLAMA_GIT_SHA=${{ steps.pins.outputs.LLAMA_SHA }}
+            LLAMA_VERSION=${{ steps.pins.outputs.LLAMA_VERSION }}
+            TAILSCALE_VERSION=${{ steps.pins.outputs.TAILSCALE_VERSION }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.tag }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:candidate
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record image reference
+        id: push
+        run: |
+          echo "digest=${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## tpe-ai-worker image"
+            echo
+            echo "- Tag: \`${{ steps.tag.outputs.tag }}\`"
+            echo "- Candidate ref: \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:candidate\`"
+            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo "- llama.cpp SHA: \`${{ steps.pins.outputs.LLAMA_SHA }}\`"
+            echo "- Tailscale: \`${{ steps.pins.outputs.TAILSCALE_VERSION }}\`"
+            echo "- Stack revision: \`${{ steps.pins.outputs.STACK_REVISION }}\`"
+            echo
+            echo 'Pin a specific deploy with:'
+            echo
+            echo '```yaml'
+            echo "tpe_ai_image_ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Promote to :stable
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_to_stable
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the built digest as :stable
+        run: |
+          set -euo pipefail
+          IMAGE=${REGISTRY}/${IMAGE_NAME}
+          DIGEST="${{ needs.build.outputs.image_digest }}"
+          docker buildx imagetools create \
+            --tag "${IMAGE}:stable" \
+            "${IMAGE}@${DIGEST}"
+          echo "Promoted ${IMAGE}@${DIGEST} to ${IMAGE}:stable"

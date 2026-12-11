@@ -1,0 +1,210 @@
+"""Static structural checks for the tpe_ai_runtime=container branch of the role.
+
+These tests do not render Ansible plays; they parse the YAML sources and
+assert that each KVM-specific task is gated under `tpe_ai_runtime == 'kvm'`,
+that the container-specific tasks exist, and that the image's s6 service
+tree is consistent. Keeping these cheap means we catch runtime-conditional
+regressions in CI without needing a live Vast rental.
+"""
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+ROLE = ROOT / "ansible/roles/tpe_ai_worker"
+IMAGE = ROOT / "docker/tpe-ai-worker"
+
+
+def load(path):
+    return yaml.safe_load(path.read_text()) or []
+
+
+def task_name(task):
+    return task.get("name", "") or ""
+
+
+def task_when(task):
+    w = task.get("when")
+    if w is None:
+        return []
+    if isinstance(w, list):
+        return [str(item) for item in w]
+    return [str(w)]
+
+
+def all_tasks(paths):
+    out = []
+    for path in paths:
+        for task in load(path):
+            out.append((path.name, task))
+    return out
+
+
+class DefaultsTests(unittest.TestCase):
+    def setUp(self):
+        self.defaults = load(ROLE / "defaults/main.yml")
+
+    def test_runtime_declares_container_default_and_image_ref(self):
+        self.assertEqual(self.defaults["tpe_ai_runtime"], "container")
+        self.assertRegex(self.defaults["tpe_ai_image_ref"], r"^ghcr\.io/.+/tpe-ai-worker:")
+
+    def test_image_digest_default_is_empty_string(self):
+        # Empty means "follow the mutable tag"; a sha256@ can be pasted here
+        # by inventory for an immutable deploy without changing defaults.
+        self.assertEqual(self.defaults["tpe_ai_image_digest"], "")
+
+
+class RuntimeGatingTests(unittest.TestCase):
+    KVM_ONLY_TASK_SUBSTRINGS = [
+        "Install Tailscale signing key",
+        "Install the fleet's Tailscale repository",
+        "Install the VPN client pinned",
+        "Hold Tailscale at the fleet version",
+        "Start the VPN daemon",
+        "Install native inference prerequisites",
+        "Install llama.cpp source-build prerequisites",
+        "Fetch the NVIDIA CUDA keyring",
+        "Install the NVIDIA CUDA keyring",
+        "Install the pinned CUDA toolkit",
+        "Build llama-server from the pinned source",
+        "Clone the pinned llama.cpp source",
+        "Create SSH boot-order override directory",
+        "Install VPN readiness guard",
+        "Apply a complete SSH policy",
+        "Install native inference units",
+        "Verify tailscale0 owns the address",
+    ]
+
+    def test_kvm_only_tasks_gate_on_tpe_ai_runtime_kvm(self):
+        tasks = all_tasks(sorted((ROLE / "tasks").glob("*.yml")))
+        hits = {}
+        for substring in self.KVM_ONLY_TASK_SUBSTRINGS:
+            hits[substring] = False
+        for _file, task in tasks:
+            name = task_name(task)
+            for substring in self.KVM_ONLY_TASK_SUBSTRINGS:
+                if substring in name:
+                    hits[substring] = True
+                    whens = " ".join(task_when(task))
+                    self.assertIn(
+                        "tpe_ai_runtime == 'kvm'", whens,
+                        f"task {name!r} missing tpe_ai_runtime == 'kvm' gate "
+                        f"(found when: {whens!r})",
+                    )
+        missing = [k for k, v in hits.items() if not v]
+        self.assertFalse(missing, f"expected task substrings not found: {missing}")
+
+    def test_container_cutover_tasks_gate_on_tpe_ai_runtime_container(self):
+        private = load(ROLE / "tasks/private_access.yml")
+        found = {
+            "tailscale serve": False,
+            "cutover_complete": False,
+            "sshd_config.private": False,
+        }
+        for task in private:
+            name = task_name(task).lower()
+            whens = " ".join(task_when(task))
+            if "tailscale userspace serve" in name:
+                found["tailscale serve"] = True
+                self.assertIn("tpe_ai_runtime == 'container'", whens)
+            if "cutover_complete" in name:
+                found["cutover_complete"] = True
+                self.assertIn("tpe_ai_runtime == 'container'", whens)
+            if "private variant" in name:
+                found["sshd_config.private"] = True
+                self.assertIn("tpe_ai_runtime == 'container'", whens)
+        missing = [k for k, v in found.items() if not v]
+        self.assertFalse(missing, f"expected container cutover tasks not found: {missing}")
+
+
+class VramFloorTests(unittest.TestCase):
+    def test_vram_gate_uses_per_profile_floor_not_hardcoded_32768(self):
+        verify_text = (ROLE / "tasks/verify.yml").read_text()
+        # The old shared ">32768" threshold is impossible on 32 GB RTX 5090s
+        # and must be gone.
+        self.assertNotIn("| min) > 32768", verify_text)
+        # Per-profile floor via a fact dict.
+        self.assertIn("rtx_5090_x8", verify_text)
+        self.assertIn("_ai_vram_floor_mib", verify_text)
+        self.assertRegex(
+            verify_text,
+            r"rtx_5090_x8.*?25000",
+            msg="rtx_5090_x8 threshold must be set (~25000 MiB) to be achievable on 32 GB cards",
+        )
+
+
+class HandlerDualRuntimeTests(unittest.TestCase):
+    def test_restart_private_ai_ssh_has_kvm_and_container_handlers(self):
+        handlers = load(ROLE / "handlers/main.yml")
+        kvm = container = False
+        for handler in handlers:
+            whens = " ".join(task_when(handler))
+            name = task_name(handler)
+            listen = handler.get("listen", "") or ""
+            # KVM handler uses systemd module; container uses s6-svc command.
+            if name == "Restart private AI SSH" and "ansible.builtin.systemd" in str(handler):
+                self.assertIn("tpe_ai_runtime == 'kvm'", whens)
+                kvm = True
+            if "container" in name.lower() or listen == "Restart private AI SSH":
+                if "s6-svc" in str(handler):
+                    self.assertIn("tpe_ai_runtime == 'container'", whens)
+                    container = True
+        self.assertTrue(kvm, "KVM Restart private AI SSH handler not found")
+        self.assertTrue(container, "container Restart private AI SSH handler not found")
+
+
+class ImageSkeletonTests(unittest.TestCase):
+    def test_dockerfile_targets_blackwell_and_covers_ada_hopper(self):
+        dockerfile = (IMAGE / "Dockerfile").read_text()
+        # SM120 is the arch for RTX 5090 / RTX PRO 6000 (Blackwell). Must be
+        # baked into the build alongside SM89 (Ada) and SM90 (Hopper).
+        self.assertIn('CUDA_ARCHS=89;90;120', dockerfile)
+        self.assertIn('CMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}"', dockerfile)
+
+    def test_entrypoint_is_s6_init_directly(self):
+        dockerfile = (IMAGE / "Dockerfile").read_text()
+        # Reviewer caught: don't nest tini on top of s6-overlay.
+        self.assertIn('ENTRYPOINT ["/init"]', dockerfile)
+
+    def test_s6_default_bundle_does_not_include_model_chain(self):
+        # The model chain must stay out of the default boot path so Ansible
+        # can gate activation on cutover + worker.json emission.
+        user = IMAGE / "s6-rc.d/user/contents.d"
+        model_chain = IMAGE / "s6-rc.d/model-chain/contents.d"
+        user_services = {p.name for p in user.iterdir()}
+        chain_services = {p.name for p in model_chain.iterdir()}
+        self.assertEqual(user_services,
+                         {"entrypoint-check", "sshd", "tailscaled", "tailscaled-up"})
+        self.assertEqual(chain_services, {"tpe-ai-model", "tpe-ai-llama"})
+        self.assertFalse(user_services & chain_services,
+                         "model-chain services must not also be in the default user bundle")
+
+    def test_oneshots_and_longruns_are_correctly_typed(self):
+        types = {}
+        for svc in (IMAGE / "s6-rc.d").iterdir():
+            type_file = svc / "type"
+            if type_file.is_file():
+                types[svc.name] = type_file.read_text().strip()
+        self.assertEqual(types["entrypoint-check"], "oneshot")
+        self.assertEqual(types["tailscaled-up"], "oneshot")
+        self.assertEqual(types["tpe-ai-model"], "oneshot")
+        self.assertEqual(types["sshd"], "longrun")
+        self.assertEqual(types["tailscaled"], "longrun")
+        self.assertEqual(types["tpe-ai-llama"], "longrun")
+        self.assertEqual(types["user"], "bundle")
+        self.assertEqual(types["model-chain"], "bundle")
+
+    def test_sshd_bootstrap_listens_public_and_private_listens_loopback(self):
+        boot = (IMAGE / "sshd_config.bootstrap").read_text()
+        private = (IMAGE / "sshd_config.private").read_text()
+        self.assertIn("ListenAddress 0.0.0.0", boot)
+        self.assertIn("ListenAddress 127.0.0.1", private)
+        # Both variants must point AuthorizedKeysFile at the persistent volume.
+        for cfg in (boot, private):
+            self.assertIn("AuthorizedKeysFile /var/lib/tpe-ai/state/authorized_keys/%u", cfg)
+
+
+if __name__ == "__main__":
+    unittest.main()

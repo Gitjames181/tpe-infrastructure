@@ -6,23 +6,41 @@
   changed_when: false
   when: not ansible_check_mode
 
-- name: Identify the current inference service invocation
+- name: Identify the current inference service invocation (KVM)
   ansible.builtin.command: systemctl show tpe-ai-llama --property=InvocationID --value
   register: _ai_invocation
   changed_when: false
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
-- name: Require a concrete service invocation before inspecting residency
+- name: Require a concrete service invocation before inspecting residency (KVM)
   ansible.builtin.assert:
     that: _ai_invocation.stdout | trim is match('^[0-9a-f]{32}$')
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
-- name: Inspect GPU offload evidence from only this service invocation
+- name: Inspect GPU offload evidence from only this service invocation (KVM)
   ansible.builtin.command:
     argv: [journalctl, "--output=cat", --no-pager, "_SYSTEMD_INVOCATION_ID={{ _ai_invocation.stdout | trim }}"]
   register: _ai_runtime_log
   changed_when: false
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
+
+- name: Inspect GPU offload evidence from s6-log (container)
+  # s6-log stashes stdout for every longrun under /var/log/<service>/current.
+  # The llama.cpp "offloaded N/M layers to GPU" banner appears on startup.
+  ansible.builtin.command:
+    argv: [tail, -n, '20000', /var/log/tpe-ai-llama/current]
+  register: _ai_runtime_log
+  changed_when: false
+  failed_when: false
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'container'
 
 - name: Parse the runtime's actual layer placement
   ansible.builtin.set_fact:
@@ -58,15 +76,26 @@
     - not ansible_check_mode
     - tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8']
 
+- name: Determine the per-profile VRAM residency floor
+  # Per-card total VRAM differs by profile (PRO 6000: 96 GiB, 5090: 32 GiB,
+  # 4090: 24 GiB, H200: 80 GiB). A shared ">32 GiB used" threshold is
+  # unachievable on 32 GiB RTX 5090s, so each profile sets its own floor.
+  ansible.builtin.set_fact:
+    _ai_vram_floor_mib: >-
+      {{ {'rtx_pro_6000_x8': 60000, 'rtx_5090_x8': 25000, 'hybrid_4x_rtx4090': 18000, 'h200': 65000}[tpe_ai_hardware_profile] }}
+  when:
+    - not ansible_check_mode
+    - tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8']
+
 - name: Require all eight cards hold meaningful weight residency
   ansible.builtin.assert:
     that:
       - _ai_rtx_pro_vram_mib | length == 8
-      - (_ai_rtx_pro_vram_mib | min) > 32768
+      - (_ai_rtx_pro_vram_mib | min) > (_ai_vram_floor_mib | int)
     fail_msg: >-
-      rtx_pro_6000_x8 expects every card to hold tens of GB of weights after load; at least one
-      card shows <32 GiB VRAM in use ({{ _ai_rtx_pro_vram_mib }} MiB). Refusing a lopsided or
-      mostly-CPU run.
+      {{ tpe_ai_hardware_profile }} expects every card to hold at least
+      {{ _ai_vram_floor_mib }} MiB of weights after load; min used VRAM
+      {{ _ai_rtx_pro_vram_mib | min }} MiB falls short ({{ _ai_rtx_pro_vram_mib }} MiB).
   when:
     - not ansible_check_mode
     - tpe_ai_hardware_profile in ['rtx_pro_6000_x8', 'rtx_5090_x8']

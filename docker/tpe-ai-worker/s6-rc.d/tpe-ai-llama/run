@@ -1,0 +1,7 @@
+#!/command/execlineb -P
+# tpe-ai-llama longrun. serve.py validates /etc/tpe-ai/worker.json, builds
+# the argv (profile-aware tensor-split / fit / overrides), probes --list-devices
+# to confirm GPU count, then execve()'s llama-server. No fallback to CPU.
+fdmove -c 2 1
+cd /opt/tpe-ai
+/usr/bin/python3 /opt/tpe-ai/serve.py

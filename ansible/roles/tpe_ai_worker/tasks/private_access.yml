@@ -1,4 +1,14 @@
 ---
+# ── Runtime-specific authorized_keys target ──
+# KVM: /etc/ssh/authorized_keys (container disk — matches sshd_config.j2).
+# Container: /var/lib/tpe-ai/state/authorized_keys (Vast volume — persists
+# across recreation and matches the baked sshd_config.private's
+# AuthorizedKeysFile directive).
+- name: Select authorized_keys directory by runtime
+  ansible.builtin.set_fact:
+    _ai_authorized_keys_dir: >-
+      {{ '/var/lib/tpe-ai/state/authorized_keys' if tpe_ai_runtime == 'container' else '/etc/ssh/authorized_keys' }}
+
 - name: Read the worker's public SSH host key over the verified existing connection
   ansible.builtin.slurp:
     src: /etc/ssh/ssh_host_ed25519_key.pub
@@ -12,19 +22,26 @@
   delegate_to: localhost
   become: false
 
-- name: Select the private endpoint for all remaining tasks
+- name: Select the private endpoint for all remaining tasks (KVM)
+  # In KVM mode the kernel tailscale0 interface exposes vpn_ip:22 the moment
+  # Tailscale is up; container mode has no such interface until
+  # `tailscale serve --tcp=22 tcp://127.0.0.1:22` runs later in this file.
   ansible.builtin.set_fact:
     ansible_host: "{{ vpn_ip }}"
     ansible_port: 22
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Discard the bootstrap SSH connection
+- name: Discard the bootstrap SSH connection (KVM)
   ansible.builtin.meta: reset_connection
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Prove a new authenticated private connection before any lockdown
+- name: Prove a new authenticated private connection before any lockdown (KVM)
   ansible.builtin.wait_for_connection:
     timeout: 60
     connect_timeout: 10
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
 - name: Read the authenticated controller peer address
   ansible.builtin.shell: printf '%s\n' "$SSH_CONNECTION"
@@ -32,16 +49,24 @@
   changed_when: false
   check_mode: false
 
-- name: Verify the controller reached the VPN interface
+- name: Verify the controller reached the VPN interface (KVM)
   ansible.builtin.assert:
     that:
       - _ai_private_ssh_connection.stdout.split() | length == 4
       - _ai_private_ssh_connection.stdout.split()[0] | tpe_headscale_ipv4
       - _ai_private_ssh_connection.stdout.split()[2] == vpn_ip
+  when: tpe_ai_runtime == 'kvm'
 
 - name: Record allowed administrators and the gateway
+  # In container mode we're still on the Vast public --direct connection, so
+  # SSH_CONNECTION reflects the Vast NAT, not a VPN peer. Use the pre-declared
+  # admin VPN IPs + control host directly; the cutover block below exposes
+  # sshd via Tailscale serve, and subsequent plays pick up the private path.
   ansible.builtin.set_fact:
-    _ai_admin_ips: "{{ (tpe_ai_admin_vpn_ips + [_ai_private_ssh_connection.stdout.split()[0], hostvars[tpe_ai_control_host]['vpn_ip']]) | unique | list }}"
+    _ai_admin_ips: >-
+      {{ (tpe_ai_admin_vpn_ips + [hostvars[tpe_ai_control_host]['vpn_ip']]
+          + ([_ai_private_ssh_connection.stdout.split()[0]] if tpe_ai_runtime == 'kvm' else []))
+         | unique | list }}
     _ai_gateway_ip: "{{ hostvars[tpe_ai_gateway_host]['vpn_ip'] }}"
 
 - name: Create the controller's private-inventory output directory
@@ -77,21 +102,27 @@
 
 - name: Create the managed authorized-key directory
   ansible.builtin.file:
-    path: /etc/ssh/authorized_keys
+    path: "{{ _ai_authorized_keys_dir }}"
     state: directory
-    mode: '0755'
+    mode: '0700'
+    owner: root
+    group: root
 
 - name: Install explicit administrator keys
   ansible.builtin.copy:
     content: "{{ tpe_ai_admin_authorized_keys | map('trim') | join('\n') }}\n"
-    dest: /etc/ssh/authorized_keys/root
+    dest: "{{ _ai_authorized_keys_dir }}/root"
     mode: '0600'
+    owner: root
+    group: root
 
 - name: Install the forwarding-only key constrained to the gateway and loopback inference
   ansible.builtin.copy:
     content: 'restrict,port-forwarding,from="{{ _ai_gateway_ip }}",permitopen="127.0.0.1:11434" {{ tpe_ai_tunnel_public_key | trim }}'
-    dest: /etc/ssh/authorized_keys/tpe-ai-tunnel
+    dest: "{{ _ai_authorized_keys_dir }}/tpe-ai-tunnel"
     mode: '0644'
+    owner: root
+    group: root
 
 - name: Confirm the controller key matches an installed administrator key
   ansible.builtin.command:
@@ -128,29 +159,36 @@
 
 - ansible.builtin.import_tasks: acl.yml
 
-- name: Prove the gateway TCP data path after the Headscale policy is active
-  # Discovery pongs do not prove that TCP crosses the WireGuard data path.
+- name: Prove the gateway TCP data path after the Headscale policy is active (KVM)
+  # In KVM mode kernel Tailscale exposes vpn_ip:22 immediately. In container
+  # mode the Tailscale userspace listener is published by the cutover block
+  # below, so this probe runs at the tail end of container-mode as well.
   ansible.builtin.wait_for:
     host: "{{ vpn_ip }}"
     port: 22
     connect_timeout: 5
     timeout: 60
   delegate_to: "{{ tpe_ai_gateway_host }}"
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
-- name: Create SSH boot-order override directory
+# ── KVM private-SSH cutover (systemd ssh.service + ssh.socket drop-ins) ──
+- name: Create SSH boot-order override directory (KVM)
   ansible.builtin.file:
     path: /etc/systemd/system/ssh.service.d
     state: directory
     mode: '0755'
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Install VPN readiness guard
+- name: Install VPN readiness guard (KVM)
   ansible.builtin.template:
     src: wait-vpn.sh.j2
     dest: /usr/local/sbin/tpe-ai-wait-vpn
     mode: '0755'
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Keep SSH private after reboot and retry while VPN is unavailable
+- name: Keep SSH private after reboot and retry while VPN is unavailable (KVM)
   ansible.builtin.copy:
     dest: /etc/systemd/system/ssh.service.d/tpe-ai-vpn.conf
     mode: '0644'
@@ -165,25 +203,29 @@
       RestartSec=10
       TimeoutStartSec=100
   notify: Restart private AI SSH
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Inspect SSH socket activation support
+- name: Inspect SSH socket activation support (KVM)
   ansible.builtin.stat:
     path: /lib/systemd/system/ssh.socket
   register: _ai_ssh_socket
+  when: tpe_ai_runtime == 'kvm'
 
 # On Ubuntu 24.04 ssh.service is socket-activated via ssh.socket; masking the
 # socket leaves nothing listening and bricks remote access. Instead, pin the
 # socket's ListenStream to the VPN address so socket-activation keeps working
 # but no wildcard listener is reopened. On 22.04 the drop-in is harmless
 # (ssh.service has its own listener and the socket is not in use by default).
-- name: Create ssh.socket drop-in directory
+- name: Create ssh.socket drop-in directory (KVM)
   ansible.builtin.file:
     path: /etc/systemd/system/ssh.socket.d
     state: directory
     mode: '0755'
-  when: _ai_ssh_socket.stat.exists
+  when:
+    - tpe_ai_runtime == 'kvm'
+    - _ai_ssh_socket.stat.exists | default(false)
 
-- name: Bind ssh.socket to the VPN address only
+- name: Bind ssh.socket to the VPN address only (KVM)
   ansible.builtin.copy:
     dest: /etc/systemd/system/ssh.socket.d/tpe-ai-vpn.conf
     mode: '0644'
@@ -192,10 +234,12 @@
       ListenStream=
       ListenStream={{ vpn_ip }}:22
       BindIPv6Only=both
-  when: _ai_ssh_socket.stat.exists
+  when:
+    - tpe_ai_runtime == 'kvm'
+    - _ai_ssh_socket.stat.exists | default(false)
   notify: Restart private AI SSH
 
-- name: Apply a complete SSH policy with no inherited Match blocks or drop-ins
+- name: Apply a complete SSH policy with no inherited Match blocks or drop-ins (KVM)
   ansible.builtin.template:
     src: sshd_config.j2
     dest: /etc/ssh/sshd_config
@@ -203,58 +247,113 @@
     backup: true
     validate: /usr/sbin/sshd -t -f %s
   notify: Restart private AI SSH
+  when: tpe_ai_runtime == 'kvm'
+
+# ── Container private-SSH cutover (tailscale serve + marker + sshd re-exec) ──
+- name: Expose loopback sshd via Tailscale userspace serve (container)
+  # Validate exact CLI syntax at implementation time against pinned 1.98.9;
+  # the --tcp=<port> tcp://<local>:<port> form is the documented shape for
+  # publishing a non-HTTP service via Tailscale's userspace listener.
+  ansible.builtin.command: tailscale serve --bg --tcp=22 tcp://127.0.0.1:22
+  register: _ai_ts_serve
+  changed_when: _ai_ts_serve.rc == 0
+  failed_when:
+    - _ai_ts_serve.rc != 0
+    - "'already configured' not in (_ai_ts_serve.stderr | default(''))"
+  when:
+    - tpe_ai_runtime == 'container'
+    - not ansible_check_mode
+
+- name: Write cutover_complete marker on volume (container)
+  ansible.builtin.copy:
+    dest: /var/lib/tpe-ai/state/cutover_complete
+    mode: '0600'
+    owner: root
+    group: root
+    content: |
+      {"timestamp": "{{ ansible_date_time.iso8601 }}",
+       "vpn_ip": "{{ vpn_ip }}",
+       "image_ref": "{{ tpe_ai_image_ref }}"}
+  when: tpe_ai_runtime == 'container'
+
+- name: Repoint /etc/ssh/sshd_config at the private variant (container)
+  ansible.builtin.file:
+    src: /opt/tpe-ai/share/sshd_config.private
+    dest: /etc/ssh/sshd_config
+    state: link
+    force: true
+  when: tpe_ai_runtime == 'container'
+  notify: Restart private AI SSH
 
 - name: Activate private-only SSH
   ansible.builtin.meta: flush_handlers
+
+- name: Switch to the private endpoint before verification (container)
+  ansible.builtin.set_fact:
+    ansible_host: "{{ vpn_ip }}"
+    ansible_port: 22
+  when: tpe_ai_runtime == 'container'
 
 - name: Force another fresh connection after closing the public listener
   ansible.builtin.meta: reset_connection
 
 - name: Verify private administration survived the cutover
   ansible.builtin.wait_for_connection:
-    timeout: 90
+    timeout: 120
+    connect_timeout: 10
   when: not ansible_check_mode
 
-- name: Stop legacy public application services if installed
+# ── Legacy-service masking (KVM only — not applicable inside a container) ──
+- name: Stop legacy public application services if installed (KVM)
   ansible.builtin.service_facts:
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Disable legacy services on this dedicated inference VM
+- name: Disable legacy services on this dedicated inference VM (KVM)
   ansible.builtin.systemd:
     name: "{{ item }}.service"
     state: stopped
     enabled: false
   loop: "{{ tpe_ai_legacy_services }}"
-  when: (item + '.service') in ansible_facts.services
+  when:
+    - tpe_ai_runtime == 'kvm'
+    - (item + '.service') in (ansible_facts.services | default({}))
 
-- name: Inspect local legacy unit files before masking them
+- name: Inspect local legacy unit files before masking them (KVM)
   ansible.builtin.stat:
     path: "/etc/systemd/system/{{ item }}.service"
     follow: false
   loop: "{{ tpe_ai_legacy_services }}"
   register: _ai_legacy_unit_files
+  when: tpe_ai_runtime == 'kvm'
 
-- name: Preserve local legacy unit definitions for deliberate console recovery
+- name: Preserve local legacy unit definitions for deliberate console recovery (KVM)
   ansible.builtin.copy:
     src: "{{ item.stat.path }}"
     dest: "{{ item.stat.path }}.tpe-ai-disabled"
     remote_src: true
     mode: '0600'
-  loop: "{{ _ai_legacy_unit_files.results }}"
-  when: item.stat.isreg | default(false)
+  loop: "{{ _ai_legacy_unit_files.results | default([]) }}"
+  when:
+    - tpe_ai_runtime == 'kvm'
+    - item.stat.isreg | default(false)
   diff: false
 
-- name: Remove archived local definitions so systemd can mask their names
+- name: Remove archived local definitions so systemd can mask their names (KVM)
   ansible.builtin.file:
     path: "{{ item.stat.path }}"
     state: absent
-  loop: "{{ _ai_legacy_unit_files.results }}"
-  when: item.stat.isreg | default(false)
+  loop: "{{ _ai_legacy_unit_files.results | default([]) }}"
+  when:
+    - tpe_ai_runtime == 'kvm'
+    - item.stat.isreg | default(false)
   diff: false
 
-- name: Mask legacy applications and container daemons across reboots
+- name: Mask legacy applications and container daemons across reboots (KVM)
   ansible.builtin.systemd:
     name: "{{ item }}.service"
     masked: true
     daemon_reload: true
   loop: "{{ tpe_ai_legacy_services }}"
-  when: item == 'tpe-ai-ollama' or (item + '.service') in ansible_facts.services
+  when:
+    - tpe_ai_runtime == 'kvm'
+    - item == 'tpe-ai-ollama' or (item + '.service') in (ansible_facts.services | default({}))

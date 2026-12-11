@@ -8,7 +8,7 @@ vpn_ip: "100.64.0.11"
 # AI Worker runtime configuration
 tpe_ai_worker:
   # Vast.ai instance metadata (UPDATE THESE WHEN ROTATING INSTANCES)
-  vast_instance_id: "65162211"
+  vast_instance_id: "65162941"
   vast_host_id: "254465"
   vast_machine_id: "48714"
 
@@ -20,11 +20,12 @@ tpe_ai_worker:
   # Model serving constraints
   max_context_tokens: 131072
 
-  # Runtime environment — Vast ships this image as a KVM VM template
-  # (vastai/kvm:latest via template_hash eb81138672b619694cbce2fda9414035);
-  # the guest is upgraded in-place to Ubuntu 24.04 after first boot to match
-  # the CUDA 12.8 build host of the pinned llama.cpp runtime.
-  image_expected: "docker.io/vastai/kvm:latest"
+  # Runtime environment — Vast ships this image as a KVM VM template using
+  # the dated tag vastai/kvm:ubuntu_cli_22.04-2025-05-16 via template_hash
+  # b7942f6bbc4374893ff66eb78145bbac (the :latest tag does not exist on
+  # Docker Hub); the guest is upgraded in-place to Ubuntu 24.04 after first
+  # boot to match the CUDA 12.8 build host of the pinned llama.cpp runtime.
+  image_expected: "docker.io/vastai/kvm:ubuntu_cli_22.04-2025-05-16"
 
 # Hardware profile — this host is 8x RTX 5090 Blackwell 32 GB. ~255 GB of
 # combined VRAM holds attention and a slice of FFN experts; the remaining

@@ -1,0 +1,36 @@
+# TPE AI worker — sshd config, PRIVATE variant.
+# Active after Ansible has completed cutover and written
+# /var/lib/tpe-ai/state/cutover_complete. Listens only on loopback;
+# Tailscale's userspace listener (tailscale serve --tcp=22 tcp://127.0.0.1:22)
+# fronts it so the admin controller reaches sshd over the Headscale VPN.
+#
+# Userspace Tailscale can present a loopback source address to sshd, so
+# peer identity is enforced via Headscale ACL + username+key, NOT via
+# sshd `from=` or `AllowUsers user@<vpn-ip>` restrictions.
+
+Port 22
+AddressFamily inet
+ListenAddress 127.0.0.1
+
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+AuthorizedKeysFile /var/lib/tpe-ai/state/authorized_keys/%u
+
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+ChallengeResponseAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+
+AllowUsers root tpe-ai-tunnel
+
+X11Forwarding no
+PrintMotd no
+AcceptEnv LANG LC_*
+
+ClientAliveInterval 60
+ClientAliveCountMax 3
+
+Subsystem sftp /usr/lib/openssh/sftp-server

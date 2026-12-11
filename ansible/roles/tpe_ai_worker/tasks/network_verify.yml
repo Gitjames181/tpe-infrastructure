@@ -9,7 +9,9 @@
   ansible.builtin.command:
     argv: [/usr/local/sbin/tpe-ai-audit-listeners, "{{ vpn_ip }}"]
   changed_when: false
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 
 - name: Inspect the effective forwarding-account policy
   ansible.builtin.command:
@@ -26,5 +28,7 @@
       - "'maxsessions 0' in _ai_effective_ssh.stdout_lines"
       - "'passwordauthentication no' in _ai_effective_ssh.stdout_lines"
       - "('listenaddress ' + vpn_ip + ':22') in _ai_effective_ssh.stdout_lines"
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'kvm'
 

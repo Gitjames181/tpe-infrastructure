@@ -1,0 +1,13 @@
+{
+  "_": "Diagnostic manifest for the ≤$1 Vast smoke rental. Points at a small, valid, pinned Qwen 0.5B Q4_K_M GGUF so bootstrap.py can run against real bytes without downloading the full 850 GB production weight set. NOT for production use — the stack's config.py validator rejects any model_alias other than DeepSeek-V4-Pro-0813-UD-Q4_K_XL, so a smoke run needs a parallel code path or an explicit skip of the activation chain. See docs/procedures/vast-ai-worker-container-onboarding.md for the smoke-rental checklist.",
+  "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+  "revision": "TBD-PIN-AT-SMOKE-TIME",
+  "entrypoint": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+  "files": [
+    {
+      "path": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "size": 0,
+      "sha256": "TBD-PIN-AT-SMOKE-TIME"
+    }
+  ]
+}
