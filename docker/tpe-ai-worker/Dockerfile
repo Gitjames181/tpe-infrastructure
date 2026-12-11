@@ -36,12 +36,17 @@ RUN git init llama.cpp \
  && git checkout --detach FETCH_HEAD \
  && git rev-parse HEAD | tee /src/llama.sha
 
+# The worker serves the API; OpenWebUI runs separately on rmt1.
+# Disable both UI build and remote UI downloads. Validate this cheap target
+# before CUDA compilation so asset failures cannot waste a full compile.
 RUN cd llama.cpp \
  && cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
       -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
       -DLLAMA_CURL=OFF \
+      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+ && cmake --build build --target llama-ui-assets \
  && cmake --build build --target llama-server --parallel "${BUILD_JOBS}"
 
 # Materialize an ORIGIN-local layout so the server resolves its .so neighbours
