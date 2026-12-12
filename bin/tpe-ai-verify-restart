@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Post-restart verification for the tpe-ai-worker rental.
+#
+# Checks (per the operator spec):
+#   - instance identity matches (65324415 / 44790 / 295624)
+#   - volume 65324245 attached
+#   - 8 GPUs visible
+#   - private SSH works
+#   - public SSH is closed
+#   - corrected serve.py is still installed
+#   - model cache is reused (no re-download)
+#   - model-chain activation actually ran (tpe-ai-llama + tpe-ai-model up)
+#   - /health = 200
+#   - fresh CLI inference succeeds
+#
+# Exit 0 if every check passes; non-zero otherwise. The output is a
+# compact PASS/FAIL table.
+
+set -u
+
+INST=65324415
+MACH=44790
+HOST=295624
+VOL=65324245
+VPN=100.64.0.13
+PUBLIC_IP=61.220.187.38   # retired from inventory but still the host-level VM pub IP
+EXPECT_SERVE_SHA=495f1edfbba13e6c7b90b15e117615283a289f3983b6aa4520374a4823a9b0ab
+MODEL_REV=6d053616d152293da72569f56b861466f10ace7d
+MODEL_BYTES=849683927055
+SSH_OPTS=(-i "$HOME/.ssh/id_ed25519_tpe" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=6 -o BatchMode=yes)
+CA="$HOME/.config/opencode/tpe-internal.crt"
+KEY_FILE="$HOME/.config/opencode/tpe-ai.key"
+MODEL=DeepSeek-V4-Pro-0813-UD-Q4_K_XL
+
+fails=0
+pass() { printf '  [PASS] %s\n' "$1"; }
+fail() { printf '  [FAIL] %s — %s\n' "$1" "$2"; fails=$((fails+1)); }
+
+# 1. instance identity
+read -r id mach host status <<<"$(vastai show instance "$INST" --raw 2>/dev/null | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+print('%s %s %s %s' % (d.get('id'), d.get('machine_id'), d.get('host_id'), d.get('actual_status','?')))
+" 2>/dev/null)"
+if [[ "$id" == "$INST" && "$mach" == "$MACH" && "$host" == "$HOST" ]]; then
+  pass "instance identity ($id / $mach / $host)"
+else
+  fail "instance identity" "got '$id/$mach/$host', expected $INST/$MACH/$HOST"
+fi
+[[ "$status" == "running" ]] && pass "instance running" || fail "instance running" "status=$status"
+
+# 2. volume attached
+if vastai show volumes --raw 2>/dev/null | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sys.exit(0 if any(v.get('id')==$VOL for v in d) else 1)
+"; then
+  pass "volume $VOL present"
+else
+  fail "volume $VOL present" "not in vastai show volumes"
+fi
+
+# 3. 8 GPUs visible
+gpus=$(ssh "${SSH_OPTS[@]}" "root@$VPN" 'nvidia-smi --query-gpu=index --format=csv,noheader | wc -l' 2>/dev/null)
+[[ "$gpus" == "8" ]] && pass "8 GPUs visible" || fail "8 GPUs visible" "saw $gpus"
+
+# 4. private SSH works — implied by #3; separately check it responds
+ssh "${SSH_OPTS[@]}" "root@$VPN" true 2>/dev/null \
+  && pass "private SSH ($VPN:22) accepts the TPE key" \
+  || fail "private SSH" "ssh to $VPN failed"
+
+# 5. public SSH closed
+if nc -z -G 4 -w 4 "$PUBLIC_IP" 22 2>/dev/null; then
+  fail "public SSH closed" "$PUBLIC_IP:22 accepted a connection — investigate"
+else
+  pass "public SSH closed ($PUBLIC_IP:22 unreachable)"
+fi
+
+# 6. corrected serve.py
+live_sha=$(ssh "${SSH_OPTS[@]}" "root@$VPN" 'sha256sum /opt/tpe-ai/serve.py 2>/dev/null | awk "{print \$1}"' 2>/dev/null)
+[[ "$live_sha" == "$EXPECT_SERVE_SHA" ]] && pass "serve.py sha matches post-fix" || fail "serve.py sha" "live=$live_sha expected=$EXPECT_SERVE_SHA"
+
+# 7. model cache reused (no re-download). Validate shard count + total bytes.
+shards_bytes=$(ssh "${SSH_OPTS[@]}" "root@$VPN" "printf '%s %s' \$(ls /var/lib/tpe-ai/models/$MODEL_REV/UD-Q4_K_XL/*.gguf 2>/dev/null | wc -l) \$(du -b /var/lib/tpe-ai/models/$MODEL_REV/UD-Q4_K_XL 2>/dev/null | awk '{print \$1}')" 2>/dev/null)
+read -r shards bytes <<<"$shards_bytes"
+[[ "$shards" == "20" ]] && pass "20 shards present" || fail "20 shards present" "got '$shards'"
+[[ "$bytes" == "$MODEL_BYTES" ]] && pass "model byte-exact ($MODEL_BYTES)" || fail "model bytes" "live='$bytes' expected=$MODEL_BYTES"
+
+# 8. model activation ran — tpe-ai-model + tpe-ai-llama are in the active list
+active=$(ssh "${SSH_OPTS[@]}" "root@$VPN" '/command/s6-rc -a list 2>/dev/null' 2>/dev/null)
+if grep -q '^tpe-ai-model$' <<<"$active" && grep -q '^tpe-ai-llama$' <<<"$active"; then
+  pass "model-chain activated (tpe-ai-model + tpe-ai-llama up)"
+else
+  fail "model-chain activated" "missing bundle: $(echo "$active" | paste -sd ',' -)"
+fi
+
+# 9. /health = 200
+if ssh "${SSH_OPTS[@]}" "root@$VPN" 'curl -sf --max-time 5 http://127.0.0.1:11434/health' 2>/dev/null | grep -q '"status":"ok"'; then
+  pass "/health = 200 ok"
+else
+  fail "/health = 200 ok" "worker not healthy"
+fi
+
+# 10. fresh CLI inference through the gateway (direct, so this doesn't depend on OpenCode)
+if [[ -r "$KEY_FILE" && -r "$CA" ]]; then
+  key=$(cat "$KEY_FILE")
+  resp=$(curl -sS --cacert "$CA" --max-time 60 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+    "https://ai-api.tpe/v1/chat/completions" \
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: pingpong\"}],\"max_tokens\":64,\"temperature\":0}")
+  if echo "$resp" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if 'pingpong' in d['choices'][0]['message']['content'] else 1)" 2>/dev/null; then
+    pass "fresh CLI inference via gateway returns 'pingpong'"
+  else
+    fail "fresh CLI inference" "response did not contain 'pingpong'"
+  fi
+else
+  fail "fresh CLI inference" "missing CA or key file"
+fi
+
+echo
+if (( fails == 0 )); then
+  echo "VERIFY PASS (all 11 checks)"
+  exit 0
+else
+  echo "VERIFY FAIL ($fails failed)"
+  exit 1
+fi

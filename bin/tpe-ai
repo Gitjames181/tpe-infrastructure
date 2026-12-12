@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Daily helper for the single tpe-ai-worker rental.
+#
+# Commands: status | resume | develop | pause
+#
+# Preservation guarantees:
+#   * Never destroys instance 65324415 or volume 65324245.
+#   * Never spins up a second rental, picks a different machine, or
+#     migrates the model.
+#   * Resume is idempotent: it does not duplicate an active model-chain
+#     activation; it reuses CACHED_REUSE and the on-volume shards.
+#   * Pause stops the container only; volume + enrolment + host keys stay.
+#
+# Env overrides (rarely needed):
+#   TPE_AI_INSTANCE_ID (default 65324415)
+#   TPE_AI_VOLUME_ID   (default 65324245)
+#   TPE_AI_VPN_IP      (default 100.64.0.13)
+#   TPE_AI_MODEL       (default DeepSeek-V4-Pro-0813-UD-Q4_K_XL)
+#   TPE_AI_GATEWAY     (default https://ai-api.tpe)
+#   TPE_AI_CA          (default $HOME/.config/opencode/tpe-internal.crt)
+#   TPE_AI_KEY_FILE    (default $HOME/.config/opencode/tpe-ai.key)
+#   TPE_AI_SSH_KEY     (default $HOME/.ssh/id_ed25519_tpe)
+#   TPE_AI_RESUME_MAX  (default 2400 seconds — Scheduling + boot + activation budget)
+#
+# Exit codes: 0 ok; non-zero means the bounded wait was exhausted or a
+# preservation check tripped. The caller inspects status again by hand
+# rather than retrying blindly.
+
+set -o pipefail
+
+INST="${TPE_AI_INSTANCE_ID:-65324415}"
+VOL="${TPE_AI_VOLUME_ID:-65324245}"
+VPN="${TPE_AI_VPN_IP:-100.64.0.13}"
+GATEWAY_VPN="${TPE_AI_GATEWAY_VPN:-100.64.0.2}"
+MODEL="${TPE_AI_MODEL:-DeepSeek-V4-Pro-0813-UD-Q4_K_XL}"
+GW="${TPE_AI_GATEWAY:-https://ai-api.tpe}"
+CA="${TPE_AI_CA:-$HOME/.config/opencode/tpe-internal.crt}"
+KEY_FILE="${TPE_AI_KEY_FILE:-$HOME/.config/opencode/tpe-ai.key}"
+SSH_KEY="${TPE_AI_SSH_KEY:-$HOME/.ssh/id_ed25519_tpe}"
+MAX="${TPE_AI_RESUME_MAX:-2400}"
+
+SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=6 -o BatchMode=yes)
+
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+need() { command -v "$1" >/dev/null || die "missing: $1"; }
+
+require_identity() {
+  local actual
+  actual=$(vastai show instance "$INST" --raw 2>/dev/null | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(2)
+print('%s|%s|%s|%s' % (d.get('id'), d.get('machine_id'), d.get('host_id'), d.get('actual_status','?')))
+")
+  [[ -n "$actual" ]] || die "cannot fetch Vast instance $INST"
+  local id mach host status
+  IFS='|' read -r id mach host status <<<"$actual"
+  [[ "$id" == "$INST" ]] || die "Vast returned instance $id, not $INST — refusing"
+  [[ "$mach" == "44790" ]] || die "machine drifted to $mach; refusing (expected 44790)"
+  [[ "$host" == "295624" ]] || die "host drifted to $host; refusing (expected 295624)"
+  echo "$status"
+}
+
+vast_volume_present() {
+  vastai show volumes --raw 2>/dev/null | VOL="$VOL" python3 -c '
+import json,sys,os
+d=json.load(sys.stdin); want=int(os.environ["VOL"])
+print("yes" if any(v.get("id")==want for v in d) else "no")
+'
+}
+
+gateway_ok() {
+  local key
+  [[ -r "$KEY_FILE" ]] || return 3
+  key=$(cat "$KEY_FILE")
+  curl -sS --cacert "$CA" --max-time 8 \
+    -H "Authorization: Bearer $key" "$GW/v1/models" \
+    -o /dev/null -w '%{http_code}'
+}
+
+worker_health() {
+  ssh "${SSH_OPTS[@]}" "root@$VPN" 'curl -sf --max-time 5 http://127.0.0.1:11434/health' 2>/dev/null
+}
+
+cmd_status() {
+  need vastai
+  local st; st=$(require_identity)
+  printf 'instance:  %s (machine 44790, host 295624) — %s\n' "$INST" "$st"
+  printf 'volume:    %s present? %s\n' "$VOL" "$(vast_volume_present)"
+  local http; http=$(gateway_ok || true)
+  printf 'gateway:   %s /v1/models → http %s\n' "$GW" "$http"
+  if [[ "$st" == "running" ]]; then
+    printf 'health:    %s\n' "$(worker_health || echo 'unreachable')"
+    ssh "${SSH_OPTS[@]}" "root@$VPN" '
+      LLPID=$(pgrep -f llama-server | head -1)
+      if [ -n "$LLPID" ]; then
+        rss=$(grep VmRSS /proc/$LLPID/status | awk "{print \$2}")
+        printf "llama pid: %s  VmRSS: %s kB\n" "$LLPID" "$rss"
+        nvidia-smi --query-gpu=memory.used --format=csv,noheader | paste -sd " " -
+      fi
+    ' 2>/dev/null
+  fi
+}
+
+cmd_resume() {
+  need vastai
+  local st; st=$(require_identity)
+  if [[ "$st" == "running" ]]; then
+    echo "already running; waiting for /health only."
+  else
+    [[ "$(vast_volume_present)" == "yes" ]] || die "volume $VOL missing — refusing to resume"
+    echo "starting instance $INST (volume $VOL preserved)..."
+    vastai start instance "$INST" >/dev/null || die "vast start refused"
+  fi
+  # Bounded wait: Vast may report 'scheduling' when GPUs aren't free on
+  # machine 44790. We DO NOT create another rental or migrate; we wait.
+  local deadline=$(( $(date +%s) + MAX ))
+  local phase="wait-running"
+  local activated=0
+  while (( $(date +%s) < deadline )); do
+    st=$(require_identity)
+    case "$st" in
+      running)
+        # The container's default s6-rc up list brings up tailscaled +
+        # sshd + entrypoint-check only. The model-chain bundle
+        # (tpe-ai-model oneshot → tpe-ai-llama longrun) must be
+        # activated explicitly by SSH after the container is reachable.
+        # This mirrors what the Ansible role's _activate_model_chain.yml
+        # does, but as a single idempotent transition so prior async
+        # status does not cause activation to be skipped.
+        if [[ "$activated" -eq 0 ]] && ssh "${SSH_OPTS[@]}" "root@$VPN" true 2>/dev/null; then
+          echo "SSH up; activating model-chain (idempotent)..."
+          if ssh "${SSH_OPTS[@]}" "root@$VPN" '/command/s6-rc -u change model-chain' 2>&1; then
+            activated=1
+            echo "model-chain activated; waiting for /health..."
+            phase=wait-health
+          else
+            echo "s6-rc activation refused; will retry..."
+          fi
+        fi
+        if [[ "$activated" -eq 1 ]] && worker_health | grep -q '"status":"ok"'; then
+          echo "worker healthy."
+          # The ai-stack tunnel's SSH session is pinned to the worker's
+          # loopback 11434 and its known-hosts record is static; after a
+          # worker reboot the forward refuses with "Connection refused"
+          # until the tunnel is restarted (and the gateway, which shares
+          # its netns, re-recreated so it picks up the fresh forward).
+          # Without this, 'tpe-ai status' reads http 200 /v1/models (nginx
+          # alone) but every /v1/chat/completions times out.
+          echo "bouncing ai-stack tunnel + gateway (netns rebind)..."
+          ssh "${SSH_OPTS[@]}" root@"$GATEWAY_VPN" 'cd /opt/stacks/tpe-ai && docker compose restart tunnel >/dev/null 2>&1 && sleep 3 && docker compose up -d --force-recreate --no-deps gateway >/dev/null 2>&1' \
+            && echo "gateway stack bounced." \
+            || echo "gateway stack bounce refused — verify manually before using the CLI."
+          return 0
+        fi
+        [[ "$phase" == "wait-running" ]] && { echo "running; waiting for SSH..."; phase=wait-ssh; }
+        ;;
+      scheduling|loading|created|offline)
+        [[ "$phase" == "wait-running" ]] || phase=wait-running
+        echo "status=$st (not a reason to migrate; waiting...)"
+        ;;
+      exited|stopped)
+        echo "status=$st; nudging start..."
+        vastai start instance "$INST" >/dev/null || true
+        ;;
+      *)
+        echo "status=$st; waiting..."
+        ;;
+    esac
+    sleep 20
+  done
+  die "resume bounded wait ($MAX s) exhausted; worker not healthy. Leave it; check 'vastai show instance $INST' and do not create a second rental."
+}
+
+cmd_pause() {
+  need vastai
+  local st; st=$(require_identity)
+  if [[ "$st" == "stopped" || "$st" == "exited" ]]; then
+    echo "already $st; volume $VOL retained."
+    return 0
+  fi
+  [[ "$(vast_volume_present)" == "yes" ]] || die "volume $VOL missing — refusing to pause (would lose cache)"
+  echo "stopping instance $INST (preserving volume $VOL + enrolment + host keys)..."
+  vastai stop instance "$INST" >/dev/null || die "vast stop refused"
+  local deadline=$(( $(date +%s) + 180 ))
+  while (( $(date +%s) < deadline )); do
+    st=$(require_identity)
+    case "$st" in
+      stopped|exited|offline) echo "status=$st."; return 0 ;;
+      *) echo "status=$st; waiting..."; sleep 10 ;;
+    esac
+  done
+  die "pause bounded wait exhausted; status=$st"
+}
+
+cmd_develop() {
+  need opencode
+  export NODE_EXTRA_CA_CERTS="$CA"
+  local st; st=$(require_identity)
+  [[ "$st" == "running" ]] || die "instance not running ($st); run 'tpe-ai resume' first"
+  gateway_ok | grep -q '^200$' || die "gateway not responding (auth or tunnel); check 'tpe-ai status'"
+  exec opencode -m "tpe-local/$MODEL" "$@"
+}
+
+usage() { cat <<EOF
+tpe-ai  —  daily helper for instance $INST / volume $VOL
+
+  tpe-ai status             # what state is everything in?
+  tpe-ai resume             # start if stopped; wait up to $MAX s for /health
+  tpe-ai develop [project]  # open OpenCode TUI targeted at $GW
+  tpe-ai pause              # stop container only (volume + enrolment retained)
+
+Env overrides: TPE_AI_INSTANCE_ID TPE_AI_VOLUME_ID TPE_AI_VPN_IP
+              TPE_AI_MODEL TPE_AI_GATEWAY TPE_AI_CA TPE_AI_KEY_FILE
+              TPE_AI_SSH_KEY TPE_AI_RESUME_MAX
+EOF
+}
+
+case "${1:-}" in
+  status)  shift; cmd_status "$@" ;;
+  resume)  shift; cmd_resume "$@" ;;
+  pause)   shift; cmd_pause "$@" ;;
+  develop) shift; cmd_develop "$@" ;;
+  ''|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac
