@@ -1,0 +1,56 @@
+---
+# Decide whether a prior model-chain activation is still in flight.
+# Sets:
+#   _ai_activation_identity       sha256(manifest || worker.json)
+#   _ai_prior_job                 {} or {job_id, identity, started_at}
+#   _ai_reuse_prior_activation    true iff job_id matches current identity
+#                                 AND async_status reports started+unfinished
+#
+# Callers (reconcile.yml, runtime.yml) use `_ai_reuse_prior_activation` to
+# skip destructive stops and relaunches when a valid job is still running.
+
+- name: Read the model manifest for activation identity
+  ansible.builtin.slurp:
+    src: "{{ _ai_manifest_path | default('/opt/tpe-ai/model-manifest.json') }}"
+  register: _ai_manifest_blob
+  changed_when: false
+
+- name: Read worker config for activation identity
+  ansible.builtin.slurp:
+    src: "{{ _ai_worker_config_path | default('/etc/tpe-ai/worker.json') }}"
+  register: _ai_worker_config_blob
+  changed_when: false
+
+- name: Compute the activation-identity fingerprint
+  ansible.builtin.set_fact:
+    _ai_activation_identity: "{{ (_ai_manifest_blob.content + _ai_worker_config_blob.content) | hash('sha256') }}"
+
+- name: Read any persisted model-chain activation record
+  ansible.builtin.slurp:
+    src: "{{ _ai_job_record_path | default('/var/lib/tpe-ai/state/model-chain.job') }}"
+  register: _ai_prior_job_blob
+  failed_when: false
+  changed_when: false
+
+- name: Parse the persisted activation record (empty when absent)
+  ansible.builtin.set_fact:
+    _ai_prior_job: >-
+      {{ (_ai_prior_job_blob.content | b64decode | from_json)
+         if ((_ai_prior_job_blob.content | default('')) | length > 0) else {} }}
+
+- name: Probe a matching in-flight activation job
+  ansible.builtin.async_status:
+    jid: "{{ _ai_prior_job.job_id }}"
+    mode: status
+  register: _ai_prior_job_status
+  failed_when: false
+  changed_when: false
+  when:
+    - _ai_prior_job.job_id is defined
+    - (_ai_prior_job.identity | default('')) == _ai_activation_identity
+
+- name: Decide whether to reuse the prior activation job
+  ansible.builtin.set_fact:
+    _ai_reuse_prior_activation: >-
+      {{ (_ai_prior_job_status.started | default(false))
+         and (not (_ai_prior_job_status.finished | default(true))) }}

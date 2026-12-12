@@ -7,7 +7,7 @@
 
 - name: Check actual listening sockets, not only firewall configuration
   ansible.builtin.command:
-    argv: [/usr/local/sbin/tpe-ai-audit-listeners, "{{ vpn_ip }}"]
+    argv: [/usr/local/sbin/tpe-ai-audit-listeners, "{{ vpn_ip }}", "{{ tpe_ai_runtime }}"]
   changed_when: false
   when:
     - not ansible_check_mode

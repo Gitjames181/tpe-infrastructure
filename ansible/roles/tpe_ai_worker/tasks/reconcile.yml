@@ -25,14 +25,22 @@
 # Bring the entire chain down first so updates re-run preparation and so
 # failed preparation cannot leave the old inference process serving.
 # Do not prune the database: SSH and Tailscale must remain available.
-- name: Stop inference and reset model preparation (container)
-  ansible.builtin.command:
-    argv: [s6-rc, -d, change, model-chain]
-  changed_when: true
+# Reconnect-not-restart: when a prior async activation for the same
+# (manifest, worker.json) is still running on the worker (e.g. the
+# previous controller lost its SSH session mid-wait), skip the stop and
+# resume polling its existing job_id instead of restarting the download.
+- name: Detect any in-flight model-chain activation (container)
+  ansible.builtin.include_tasks: _detect_model_chain_job.yml
   when: tpe_ai_runtime == 'container'
 
-- name: Prepare the model before restarting inference (container)
+- name: Stop inference and reset model preparation (container)
   ansible.builtin.command:
-    argv: [s6-rc, -u, change, model-chain]
+    argv: ["{{ _ai_s6_rc }}", -d, change, model-chain]
   changed_when: true
+  when:
+    - tpe_ai_runtime == 'container'
+    - not (_ai_reuse_prior_activation | default(false))
+
+- name: Prepare the model before restarting inference (container)
+  ansible.builtin.include_tasks: _activate_model_chain.yml
   when: tpe_ai_runtime == 'container'

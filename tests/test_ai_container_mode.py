@@ -163,7 +163,7 @@ class HandlerDualRuntimeTests(unittest.TestCase):
 class ReconcileLifecycleTests(unittest.TestCase):
     """Execute the real handler tasks; only the s6 executable is a test double."""
 
-    def reconcile(self, fail_direction=""):
+    def reconcile(self, fail_direction="", seed_job_record=None):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             log = directory / "calls.jsonl"
@@ -176,6 +176,13 @@ class ReconcileLifecycleTests(unittest.TestCase):
                 "sys.exit(1 if sys.argv[1] == os.environ['S6_FAIL_DIRECTION'] else 0)\n"
             )
             executable.chmod(0o755)
+            manifest_path = directory / "manifest.json"
+            manifest_path.write_text(json.dumps({"repository": "x", "revision": "r", "files": []}))
+            worker_config_path = directory / "worker.json"
+            worker_config_path.write_text(json.dumps({"source_model": "x"}))
+            job_record_path = directory / "model-chain.job"
+            if seed_job_record is not None:
+                job_record_path.write_text(json.dumps(seed_job_record))
             play = [{
                 "hosts": "localhost",
                 "connection": "local",
@@ -183,6 +190,12 @@ class ReconcileLifecycleTests(unittest.TestCase):
                 "vars": {
                     "tpe_ai_runtime": "container",
                     "ansible_python_interpreter": sys.executable,
+                    "_ai_s6_rc": "s6-rc",
+                    "_ai_manifest_path": str(manifest_path),
+                    "_ai_worker_config_path": str(worker_config_path),
+                    "_ai_job_record_path": str(job_record_path),
+                    "_ai_job_record_owner": os.environ.get("USER", "root"),
+                    "_ai_job_record_group": __import__("grp").getgrgid(os.getgid()).gr_name,
                 },
                 "environment": {
                     "PATH": str(directory) + os.pathsep + os.environ["PATH"],
@@ -197,30 +210,51 @@ class ReconcileLifecycleTests(unittest.TestCase):
             play_path.write_text(yaml.safe_dump(play))
             result = subprocess.run(
                 [shutil.which("ansible-playbook"), "-i", "localhost,", str(play_path)],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=60,
                 env=dict(os.environ, ANSIBLE_NOCOLOR="1"),
             )
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-            return result, calls
+            job_record = json.loads(job_record_path.read_text()) if job_record_path.exists() else None
+            return result, calls, job_record
 
     def test_container_reconcile_resets_model_oneshot_before_start(self):
-        result, calls = self.reconcile()
+        result, calls, job = self.reconcile()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(calls, [
             ["-d", "change", "model-chain"], ["-u", "change", "model-chain"],
         ])
+        self.assertIsNotNone(job, "job record must be persisted on fresh activation")
+        self.assertIn("job_id", job)
+        self.assertIn("identity", job)
+        self.assertIn("started_at", job)
 
     def test_failed_stop_prevents_model_or_server_start(self):
-        result, calls = self.reconcile("-d")
+        result, calls, _ = self.reconcile("-d")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(calls, [["-d", "change", "model-chain"]])
 
     def test_failed_model_preparation_is_a_fatal_deployment_failure(self):
-        result, calls = self.reconcile("-u")
+        result, calls, _ = self.reconcile("-u")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(calls, [
             ["-d", "change", "model-chain"], ["-u", "change", "model-chain"],
         ])
+
+    def test_stale_job_record_with_mismatched_identity_is_rejected(self):
+        # A record from a previous (manifest, worker.json) pair must not
+        # cause this run to reconnect to a now-irrelevant background job.
+        result, calls, job = self.reconcile(seed_job_record={
+            "job_id": "stale-does-not-exist",
+            "identity": "sha256-of-a-different-pair",
+            "started_at": "2020-01-01T00:00:00Z",
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Fresh stop + start must still fire; no reuse.
+        self.assertEqual(calls, [
+            ["-d", "change", "model-chain"], ["-u", "change", "model-chain"],
+        ])
+        # Record is overwritten with the new job_id (not the stale one).
+        self.assertNotEqual(job["job_id"], "stale-does-not-exist")
 
 
 class PrivateSshPolicyTests(unittest.TestCase):

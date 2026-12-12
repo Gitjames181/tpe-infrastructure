@@ -9,6 +9,11 @@
 # llama-server + Tailscale 1.98.9, so the role skips the OS/driver/build
 # work that KVM mode performs in-guest.
 tpe_ai_runtime: container
+# s6-overlay's `s6-rc` lives under /command in the image. sshd's login
+# PATH doesn't include it, so unqualified `s6-rc` resolves to ENOENT;
+# role tasks address it with this absolute path. Tests override to a
+# PATH-relative name so a dummy in a tempdir can intercept the call.
+_ai_s6_rc: /command/s6-rc
 tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker:stable
 # Optional pin by digest. When set, overrides :<tag> at launch time and is
 # asserted by preflight against the live image reference. Leave empty to

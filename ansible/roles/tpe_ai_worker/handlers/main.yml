@@ -19,7 +19,10 @@
     - tpe_ai_runtime == 'kvm'
 
 - name: Restart private AI SSH (container)
-  ansible.builtin.command: s6-svc -r /run/service/sshd
+  # Absolute path: sshd's login PATH does not include /command (where
+  # s6-overlay installs its tools), so bare `s6-svc` fails with
+  # [Errno 2] No such file or directory.
+  ansible.builtin.command: /command/s6-svc -r /run/service/sshd
   changed_when: true
   when:
     - not ansible_check_mode

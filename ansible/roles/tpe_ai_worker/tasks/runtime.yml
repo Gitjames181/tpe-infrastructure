@@ -250,17 +250,21 @@
     - not ansible_check_mode
     - tpe_ai_runtime == 'kvm'
 
-- name: Activate the s6 model-chain bundle (container — supervises tpe-ai-model → tpe-ai-llama)
+- name: Detect any in-flight model-chain activation (container)
   # The image's default bundle brings up entrypoint-check, sshd, and
   # tailscaled only. Once Ansible has written /etc/tpe-ai/worker.json and
   # proven private connectivity (above), the model chain bundle starts
-  # bootstrap.py and then llama-server.
-  ansible.builtin.command: s6-rc -u change model-chain
-  register: _ai_s6_change
-  changed_when: _ai_s6_change.rc == 0
-  failed_when:
-    - _ai_s6_change.rc != 0
-    - "'already-up' not in (_ai_s6_change.stderr | default(''))"
+  # bootstrap.py and then llama-server. The s6-rc transaction blocks
+  # until bootstrap finishes (hours for DeepSeek-V4-Pro), so we drive it
+  # as an async job and poll via _activate_model_chain.yml instead of
+  # holding one SSH session open for the whole download.
+  ansible.builtin.include_tasks: _detect_model_chain_job.yml
+  when:
+    - not ansible_check_mode
+    - tpe_ai_runtime == 'container'
+
+- name: Activate the s6 model-chain bundle (container — supervises tpe-ai-model → tpe-ai-llama)
+  ansible.builtin.include_tasks: _activate_model_chain.yml
   when:
     - not ansible_check_mode
     - tpe_ai_runtime == 'container'

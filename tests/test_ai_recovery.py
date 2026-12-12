@@ -134,8 +134,19 @@ class SequenceTests(unittest.TestCase):
                           ("tpe-ai-llama", "started")])
 
     def test_bootstrap_example_is_explicit_and_unconfigured(self):
-        data = yaml.safe_load((ROOT / "ansible/inventory/ai-worker-bootstrap.example.yml").read_text())
-        hosts = data["all"]["children"]["ai_workers"]["hosts"]
+        # The separate inventory/ai-worker-bootstrap.example.yml was folded
+        # into the operator runbook so one tracked file describes the shape
+        # of a fresh enrolment overlay. The embedded fenced snippet must
+        # still use RFC 5737 TEST-NET-1 (192.0.2.10) as the placeholder
+        # endpoint and keep tpe_ai_bootstrap: true on display, so operators
+        # cannot copy-paste the example into production without edits.
+        runbook = (ROOT / "docs/tpe-ai-worker-runbook.md").read_text()
+        start = runbook.index(".local/ai-worker-bootstrap.yml")
+        block = runbook[start:]
+        fence = block.index("```yaml")
+        end = block.index("```", fence + 7)
+        snippet = yaml.safe_load(block[fence + len("```yaml"):end])
+        hosts = snippet["all"]["children"]["ai_workers"]["hosts"]
         self.assertEqual(len(hosts), 1)
         host = next(iter(hosts.values()))
         self.assertTrue(host["tpe_ai_bootstrap"])

@@ -1,0 +1,57 @@
+---
+# Idempotent async activation of the container model-chain bundle.
+#
+# The s6-rc `-u change model-chain` transaction blocks until the
+# `tpe-ai-model` oneshot's bootstrap.py finishes downloading the full
+# model (hours for DeepSeek-V4-Pro). Holding a single SSH session open
+# for that long over Tailscale userspace networking is unreliable, so
+# the task is fired with `async: 43200 poll: 0` and polled via
+# `async_status` every ~30 s for up to 12 h.
+#
+# Reconnect-not-restart: a prior controller connection that died mid-wait
+# leaves the s6 transaction (and bootstrap.py) running on the worker. We
+# record (job_id, identity) at launch in /var/lib/tpe-ai/state/model-chain.job,
+# where identity is sha256(manifest || worker.json). _detect_model_chain_job.yml
+# sets `_ai_reuse_prior_activation` so the caller can skip a destructive
+# stop; this sub-tasks file then either reconnects or launches fresh.
+
+- name: Launch a fresh async model-chain activation when no valid job is in flight
+  ansible.builtin.command:
+    argv: ["{{ _ai_s6_rc }}", -u, change, model-chain]
+  async: 43200
+  poll: 0
+  register: _ai_new_activation
+  changed_when: true
+  when: not _ai_reuse_prior_activation
+
+- name: Persist the new activation job identity so later runs can reconnect
+  ansible.builtin.copy:
+    content: |
+      {{ {
+            'job_id': _ai_new_activation.ansible_job_id,
+            'identity': _ai_activation_identity,
+            'started_at': now(utc=true).isoformat()
+         } | to_nice_json }}
+    dest: "{{ _ai_job_record_path | default('/var/lib/tpe-ai/state/model-chain.job') }}"
+    owner: "{{ _ai_job_record_owner | default('root') }}"
+    group: "{{ _ai_job_record_group | default(_ai_job_record_owner) | default('root') }}"
+    mode: '0644'
+  when:
+    - not _ai_reuse_prior_activation
+    - _ai_new_activation.ansible_job_id is defined
+
+- name: Select which activation job to poll
+  ansible.builtin.set_fact:
+    _ai_activation_job_id: "{{ _ai_new_activation.ansible_job_id | default(_ai_prior_job.job_id) }}"
+
+- name: Wait for model-chain activation to finish (polls every 30 s, up to 12 h)
+  ansible.builtin.async_status:
+    jid: "{{ _ai_activation_job_id }}"
+  register: _ai_activation_result
+  until: _ai_activation_result.finished
+  retries: 1440
+  delay: 30
+  failed_when:
+    - _ai_activation_result.finished | default(false)
+    - (_ai_activation_result.rc | default(1)) != 0
+    - "'already-up' not in (_ai_activation_result.stderr | default(''))"

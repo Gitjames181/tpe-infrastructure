@@ -94,7 +94,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(first, acl.build(data))
 
 class ListenerTests(unittest.TestCase):
-    def line(self, endpoint): return f"LISTEN 0 128 {endpoint} *:*"
+    def line(self, endpoint, process="*:*"):
+        return f"LISTEN 0 128 {endpoint} 0.0.0.0:* {process}"
     def test_private_and_loopback_listeners_are_accepted(self):
         lines = "\n".join(self.line(x) for x in ("127.0.0.1:11434", "127.0.0.53:53", "[::1]:631", "100.64.0.10:22", "100.64.0.10:19999"))
         self.assertEqual(listeners.audit(lines, "100.64.0.10"), [])
@@ -104,6 +105,103 @@ class ListenerTests(unittest.TestCase):
                 self.assertEqual(listeners.audit(self.line(endpoint), "100.64.0.10"), [endpoint])
     def test_unparseable_audit_fails_closed(self):
         with self.assertRaises(ValueError): listeners.audit("unexpected format", "100.64.0.10")
+
+    def _status(self, **overrides):
+        base = {
+            "BackendState": "Running",
+            "TUN": False,
+            "Self": {
+                "TailscaleIPs": ["100.64.0.13"],
+                "PeerAPIURL": ["http://100.64.0.13:43119"],
+            },
+        }
+        base.update({k: v for k, v in overrides.items() if k not in ("Self",)})
+        if "Self" in overrides:
+            base["Self"] = {**base["Self"], **overrides["Self"]}
+        return base
+
+    def _peerapi_line(self, port=43119, pid=906):
+        return self.line(f"0.0.0.0:{port}",
+                         f'users:(("tailscaled",pid={pid},fd=14))')
+
+    def test_container_userspace_peerapi_is_permitted_with_verified_evidence(self):
+        exe_calls = []
+        def exe_fn(pid):
+            exe_calls.append(pid)
+            return "tailscaled"
+        self.assertEqual(
+            listeners.audit(self._peerapi_line(), "100.64.0.13", runtime="container",
+                            status_fn=self._status, exe_fn=exe_fn),
+            [],
+        )
+        self.assertEqual(exe_calls, [906])
+
+    def test_container_kvm_wildcard_tailscaled_still_rejected(self):
+        line = self._peerapi_line()
+        self.assertEqual(
+            listeners.audit(line, "100.64.0.13", runtime="kvm",
+                            status_fn=lambda: (_ for _ in ()).throw(AssertionError("must not call")),
+                            exe_fn=lambda pid: (_ for _ in ()).throw(AssertionError("must not call"))),
+            ["0.0.0.0:43119"],
+        )
+
+    def test_container_peerapi_wrong_port_is_rejected(self):
+        # Port :22 claimed by "tailscaled" bind on 0.0.0.0 must not slip
+        # through — peerapi publishes a different port in status.
+        line = self._peerapi_line(port=22)
+        self.assertEqual(
+            listeners.audit(line, "100.64.0.13", runtime="container",
+                            status_fn=self._status,
+                            exe_fn=lambda pid: "tailscaled"),
+            ["0.0.0.0:22"],
+        )
+
+    def test_container_peerapi_wrong_process_is_rejected(self):
+        line = self.line("0.0.0.0:43119", 'users:(("evil",pid=100,fd=3))')
+        self.assertEqual(
+            listeners.audit(line, "100.64.0.13", runtime="container",
+                            status_fn=lambda: (_ for _ in ()).throw(AssertionError("must not call")),
+                            exe_fn=lambda pid: (_ for _ in ()).throw(AssertionError("must not call"))),
+            ["0.0.0.0:43119"],
+        )
+
+    def test_container_peerapi_exe_mismatch_fails_closed(self):
+        with self.assertRaises(ValueError):
+            listeners.audit(self._peerapi_line(), "100.64.0.13", runtime="container",
+                            status_fn=self._status,
+                            exe_fn=lambda pid: "bash")
+
+    def test_container_peerapi_backend_not_running_fails_closed(self):
+        with self.assertRaises(ValueError):
+            listeners.audit(self._peerapi_line(), "100.64.0.13", runtime="container",
+                            status_fn=lambda: self._status(BackendState="Stopped"),
+                            exe_fn=lambda pid: "tailscaled")
+
+    def test_container_peerapi_tun_true_fails_closed(self):
+        with self.assertRaises(ValueError):
+            listeners.audit(self._peerapi_line(), "100.64.0.13", runtime="container",
+                            status_fn=lambda: self._status(TUN=True),
+                            exe_fn=lambda pid: "tailscaled")
+
+    def test_container_peerapi_vpn_ip_mismatch_fails_closed(self):
+        with self.assertRaises(ValueError):
+            listeners.audit(self._peerapi_line(), "100.64.0.99", runtime="container",
+                            status_fn=self._status,
+                            exe_fn=lambda pid: "tailscaled")
+
+    def test_container_peerapi_missing_peerapiurl_fails_closed(self):
+        with self.assertRaises(ValueError):
+            listeners.audit(self._peerapi_line(), "100.64.0.13", runtime="container",
+                            status_fn=lambda: self._status(Self={"PeerAPIURL": []}),
+                            exe_fn=lambda pid: "tailscaled")
+
+    def test_container_peerapi_status_unavailable_fails_closed(self):
+        def bad_status():
+            raise ValueError("tailscale not running")
+        with self.assertRaises(ValueError):
+            listeners.audit(self._peerapi_line(), "100.64.0.13", runtime="container",
+                            status_fn=bad_status,
+                            exe_fn=lambda pid: "tailscaled")
 
 @unittest.skipUnless(shutil.which("sshd") and shutil.which("ssh-keygen"), "OpenSSH is required")
 class EffectiveSSHTests(unittest.TestCase):
@@ -142,8 +240,20 @@ class ConfigurationTests(unittest.TestCase):
         for value in ("ssh-ed25519 invalid", 'command="sh" ssh-ed25519 AAAA', "ssh-ed25519 AAAA\nssh-ed25519 AAAA"):
             self.assertFalse(validators.ssh_public_key(value))
     def test_main_inventory_cannot_target_the_public_worker(self):
+        # The tracked inventory may carry the live rental under ai_workers.hosts
+        # but only via its private Headscale address; no public bootstrap IP
+        # and no tpe_ai_bootstrap=true may ever be committed, and ai_workers
+        # must stay out of tpe_all so --limit tpe_all cannot reach a worker.
         inventory = yaml.safe_load((ROOT / "ansible/inventory/hosts.yml").read_text())
-        self.assertEqual(inventory["all"]["children"]["ai_workers"]["hosts"], {})
+        hosts = inventory["all"]["children"]["ai_workers"]["hosts"] or {}
         self.assertNotIn("ai_workers", inventory["all"]["children"]["tpe_all"]["children"])
+        for name, host in hosts.items():
+            with self.subTest(host=name):
+                self.assertTrue(validators.headscale_ipv4(host["ansible_host"]),
+                    f"{name}.ansible_host {host['ansible_host']!r} is not a private Headscale IPv4")
+                self.assertEqual(host.get("vpn_ip"), host["ansible_host"],
+                    f"{name}.vpn_ip must equal ansible_host (both private)")
+                self.assertFalse(host.get("tpe_ai_bootstrap", False),
+                    f"{name} must not ship tpe_ai_bootstrap=true in tracked inventory")
 
 if __name__ == "__main__": unittest.main()
