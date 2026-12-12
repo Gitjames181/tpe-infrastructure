@@ -1,21 +1,17 @@
 ---
-# Replacement candidate passed CI's Docker volume checks; live GPU/network
-# acceptance is still pending. Vast mounts its volume at /workspace.
-# Supply actual rental details through the local bootstrap inventory overlay.
-# This file does not activate a host in inventory/hosts.yml.
+# Fleet-wide baseline for any tpe-ai-worker rental. Rental-scoped identity
+# (ansible_host, vpn_ip, vast_* IDs, tpe_ai_worker dict, admin VPN list,
+# tunnel pubkey) lives in the local overlay at
+# .local/ai-worker-production.yml and is passed to ansible via -i.
+#
+# Do NOT declare an empty tpe_ai_worker: dict here. inventory/host_vars/*
+# has higher precedence than inline inventory host vars, so an empty dict
+# here silently blanks the live rental IDs supplied by the local overlay.
+# Vast mounts its persistent volume at /workspace. The role expects
+# /workspace/tpe-ai-state with the compat symlink at /var/lib/tpe-ai.
 tpe_ai_runtime: container
 tpe_ai_image_ref: ghcr.io/gitjames181/tpe-ai-worker@sha256:27e9a983b14981bc70888bea2967e4b9d44f9e21ac37a8365137d0548495ce70
 
 # Production profile. Do not run this profile on the single-GPU smoke rental.
 # Require eight RTX 5090s, at least 800 GiB allocated RAM and 32 vCPUs.
 tpe_ai_hardware_profile: rtx_5090_x8
-
-tpe_ai_worker:
-  vast_instance_id: ""
-  vast_host_id: ""
-  vast_machine_id: ""
-  vast_volume_id: ""
-  image_expected: "{{ tpe_ai_image_ref }}"
-
-# Headscale enrollment records the actual vpn_ip at runtime. Do not retain
-# the destroyed rental's address, IDs or KVM image in this container baseline.

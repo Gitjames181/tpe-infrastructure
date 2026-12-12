@@ -38,7 +38,24 @@ tpe_ai_admin_vpn_ips: []
 
 ## Single-playbook bootstrap and private cutover
 
-Copy the bootstrap example into `.local/ai-worker-bootstrap.yml` and edit the endpoint first.
+Create `.local/ai-worker-bootstrap.yml` (gitignored) with the new rental's public
+endpoint. The hostname must not collide with any live entry in
+`ansible/inventory/hosts.yml`:
+
+```yaml
+---
+all:
+  children:
+    ai_workers:
+      hosts:
+        tpe-ai-worker-h200:
+          ansible_host: 192.0.2.10          # replace with the rental's public IP
+          ansible_port: 22222               # replace with the rental's SSH port
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519_tpe
+          tpe_ai_bootstrap: true
+```
+
 From `tpe-infrastructure/ansible`:
 
 ```sh

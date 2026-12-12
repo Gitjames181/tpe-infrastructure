@@ -50,12 +50,25 @@ git -C ../tpe-ai-stack fetch origin fix/ai-worker-llama-recovery
 AI_WORKER_STACK_REVISION=$(awk -F'"' '/^tpe_ai_stack_revision:/{print $2}' ansible/roles/tpe_ai_worker/defaults/main.yml)
 git -C ../tpe-ai-stack worktree add --detach ../tpe-ai-stack-reviewed "$AI_WORKER_STACK_REVISION"
 mkdir -p .local
-cp ansible/inventory/ai-worker-bootstrap.example.yml .local/ai-worker-bootstrap.yml
 ```
 
-Edit that private bootstrap copy to contain the actual guest endpoint and an intentional
-worker name. The example address is documentation-only. Do not commit public targets into
-`ansible/inventory/hosts.yml`; its `ai_workers.hosts` stays empty.
+Create `.local/ai-worker-bootstrap.yml` (gitignored) with the new rental's public endpoint
+and an intentional worker name. Pick a hostname that does not collide with a live entry in
+`ansible/inventory/hosts.yml`; public bootstrap IPs stay out of tracked inventory.
+
+```yaml
+---
+all:
+  children:
+    ai_workers:
+      hosts:
+        tpe-ai-worker-h200:
+          ansible_host: 192.0.2.10          # replace with the rental's public IP
+          ansible_port: 22222               # replace with the rental's SSH port
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_ed25519_tpe
+          tpe_ai_bootstrap: true
+```
 
 Create `.local/ai-worker-vars.yml`:
 
